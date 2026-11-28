@@ -85,7 +85,7 @@ Each host can set `workdir`; relative paths on that host resolve there, and with
 
 The local host is called `local` in `target` by default. When runabout is installed directly on a machine that clients used to reach over ssh, set `local_name` to that machine's name (and `local_desc` for its `servers` description) so clients keep using the same `target`; `local` stays accepted as an alias, including where the config says `local` (`default_target`, `allowed_targets`, `target_deny_paths`, extension `target`).
 
-Hosts marked `approval: true` are probed only when `approval_check` exits 0; otherwise they show as needing approval. runabout does not implement approval — the ssh layer blocks until the user approves.
+Hosts marked `approval: true` are probed only when `approval_check` exits 0; otherwise they are skipped and shown as not probed. runabout does not implement approval — the ssh layer blocks until the user approves.
 
 Remote file writes overwrite in place (`cat > file`) so the inode does not change. Multi-file patches cannot be rolled back if the connection drops; the result lists what was written and what was not. Remote path deny rules match literally and do not resolve symlinks.
 

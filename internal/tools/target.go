@@ -136,11 +136,7 @@ func (d *Deps) serversTargetPropFor(p mcp.Principal) map[string]any {
 	}
 	var lines []string
 	for _, h := range d.allowedHosts(p) {
-		line := h.Name + "：" + h.Desc
-		if h.Approval {
-			line += "【需审批】"
-		}
-		lines = append(lines, line)
+		lines = append(lines, h.Name+"："+h.Desc)
 	}
 	return map[string]any{
 		"type":        "string",
@@ -268,7 +264,7 @@ func targetError(target string, err error) string {
 }
 
 func connectHint() string {
-	return "先用 servers 看它在不在线；如果是需审批的机器，可能是申请超时，请用户批准后重试。"
+	return "先用 servers 看它在不在线。"
 }
 
 func isConnectError(err error) bool {

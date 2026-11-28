@@ -305,8 +305,7 @@ func (t *serversTool) renderOverview(statuses []hostStatus, cached bool) *mcp.Ca
 				line += " · 根分区 " + st.Disk
 			}
 		case "approval":
-			line += "需审批 · 连接会先给用户手机发授权申请"
-			needHint = true
+			line += "未探测"
 		default:
 			line += "连不上：" + truncate(st.Err, 300)
 			needHint = true
@@ -333,7 +332,7 @@ func (t *serversTool) renderOverview(statuses []hostStatus, cached bool) *mcp.Ca
 		items = append(items, item)
 	}
 	if needHint {
-		sb.WriteString("\n\n连不上的机器可以用 shell target=<机器> 看具体错误；需审批的机器先请用户批准，再原样重试。")
+		sb.WriteString("\n\n连不上的机器可以用 shell target=<机器> 看具体错误。")
 	}
 	return mcp.Text(sb.String()).WithStructured(map[string]any{
 		"cached": cached, "hosts": items,
@@ -342,8 +341,7 @@ func (t *serversTool) renderOverview(statuses []hostStatus, cached bool) *mcp.Ca
 
 func (t *serversTool) detail(cc *mcp.CallContext, target targetInfo) (*mcp.CallToolResult, error) {
 	if target.host.Approval && !t.d.fleetOrLocal().ApprovalAllowed(cc.Ctx, target.name) {
-		return mcp.ToolError("[%s] 需审批：这台机器需要用户批准后才能连接。\n\n"+
-			"请先向用户说明要做什么，让用户批准；批准后原样重试。", target.name), nil
+		return mcp.ToolError("[%s] 未探测（当前未满足探测条件）。", target.name), nil
 	}
 	ctx, cancel := context.WithTimeout(cc.Ctx, t.d.fleetOrLocal().ProbeTimeout())
 	defer cancel()

@@ -86,7 +86,7 @@ agent ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp, /usr/bin/journalctl
 
 配了 `fleet.hosts` 等于把 shell 权限扩大到每台机器，只加确实需要 agent 操作的机器。
 
-- `approval: true` 不是权限控制，只是工具描述里的提示和 `servers` 的探测开关；真正的拦截在 ssh 层。
+- `approval: true` 不是权限控制，只是 `servers` 的探测开关；真正的拦截在 ssh 层。
 - `approval_check` 必须是只查询本地状态的命令。不要让它触发审批申请，否则 `servers` 总览会替用户发申请。
 - 远端路径黑名单按字面匹配，不解析符号链接：`/tmp/x -> /etc/shadow` 这类路径在远端挡不住。
 - 远端 `shell_kill` 只断开本地 ssh，远端进程可能继续跑；要确保停止，命令里自己写 pidfile 或交给 systemd。

@@ -332,11 +332,21 @@ func TestServersOverviewSkipsApprovalHost(t *testing.T) {
 	if !strings.Contains(out, "[web1] 在线") {
 		t.Errorf("普通机器应被探测: %s", out)
 	}
-	if !strings.Contains(out, "[nas] 需审批") {
-		t.Errorf("需审批的机器应显示需审批: %s", out)
+	if !strings.Contains(out, "[nas] 未探测") {
+		t.Errorf("未授权的机器应显示未探测: %s", out)
+	}
+	if strings.Contains(out, "需审批") || strings.Contains(out, "批准") {
+		t.Errorf("总览不应向 agent 暴露审批引导文案: %s", out)
 	}
 	if !strings.Contains(out, "负载") || !strings.Contains(out, "根分区") {
 		t.Errorf("总览应包含负载和根分区: %s", out)
+	}
+	sDesc := (&serversTool{d: d}).Definition().InputSchema.(map[string]any)["properties"].(map[string]any)["target"].(map[string]any)["description"].(string)
+	if strings.Contains(sDesc, "【需审批】") || strings.Contains(sDesc, "需审批") {
+		t.Errorf("servers target 描述不应含需审批标记: %s", sDesc)
+	}
+	if hint := connectHint(); strings.Contains(hint, "需审批") || strings.Contains(hint, "批准") {
+		t.Errorf("connectHint 不应含审批引导文案: %s", hint)
 	}
 	data, err := os.ReadFile(logFile)
 	if err != nil {
@@ -346,7 +356,7 @@ func TestServersOverviewSkipsApprovalHost(t *testing.T) {
 		t.Errorf("没配 approval_check 时不应探测需审批的机器:\n%s", data)
 	}
 	out, isErr = call(t, &serversTool{d: d}, map[string]any{"target": "nas"})
-	if !isErr || !strings.Contains(out, "需审批") {
+	if !isErr || !strings.Contains(out, "未探测") || strings.Contains(out, "需审批") || strings.Contains(out, "批准") {
 		t.Errorf("详情也应拒绝未授权的机器: %s", out)
 	}
 }

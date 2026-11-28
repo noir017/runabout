@@ -115,7 +115,7 @@ fleet:
       approval: true
 ```
 
-容器里要有 ssh 客户端和能用的 ssh_config。runabout 不实现审批：`approval: true` 只是提示和探测开关，真正的阻塞在 ssh 层。审批等待时长用 `tools.shell.env` 配，必须短于客户端的工具调用超时。不写 `hosts` 就是单机模式，工具里不会出现 `target`。
+容器里要有 ssh 客户端和能用的 ssh_config。runabout 不实现审批：`approval: true` 只是 `servers` 的探测开关，真正的阻塞在 ssh 层。审批等待时长用 `tools.shell.env` 配，必须短于客户端的工具调用超时。不写 `hosts` 就是单机模式，工具里不会出现 `target`。
 
 `.env` 与 `config.yaml` 都含密码哈希/令牌，**不入库**，权限收紧：
 

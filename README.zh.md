@@ -87,7 +87,7 @@ fleet:
 
 本机在 `target` 里默认叫 `local`。runabout 直接装在某台机器上、而客户端原来是经 ssh 操作这台机器时，可以用 `local_name` 沿用原来的名字（`local_desc` 是它在 `servers` 里的说明），客户端写的 `target` 不用改；`local` 仍作为本机的别名被接受，配置里写 `local` 的地方（`default_target`、`allowed_targets`、`target_deny_paths`、扩展的 `target`）也一样。
 
-标了 `approval: true` 的机器只有在 `approval_check` 退出 0 时才探测，否则显示"需审批"。runabout 不实现审批，审批由 ssh 层阻塞等待。
+标了 `approval: true` 的机器只有在 `approval_check` 退出 0 时才探测，否则跳过探测并显示"未探测"。runabout 不实现审批，审批由 ssh 层阻塞等待。
 
 远端文件写回是原地覆盖（`cat > 文件`），inode 不变；多文件补丁写到一半断线无法回滚，结果里会列出已写入和未写入的文件。远端路径黑名单按字面匹配，不解析符号链接。
 

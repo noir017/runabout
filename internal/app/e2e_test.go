@@ -720,7 +720,7 @@ func TestFleetOverMCP(t *testing.T) {
 	if isErr {
 		t.Fatalf("servers 失败: %s", out)
 	}
-	if !strings.Contains(out, "[web1] 在线") || !strings.Contains(out, "[nas] 需审批") {
+	if !strings.Contains(out, "[web1] 在线") || !strings.Contains(out, "[nas] 未探测") {
 		t.Errorf("总览状态不对: %s", out)
 	}
 	out, isErr = h.callTool("servers", map[string]any{"target": "web1"})

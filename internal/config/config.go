@@ -165,7 +165,7 @@ type FleetHost struct {
 	// Workdir 是这台机器的默认工作目录。留空表示登录用户的家目录（~）。
 	Workdir string `yaml:"workdir"`
 	// Approval 表示连接这台机器需要人工审批。runabout 不实现审批，
-	// 它只影响工具描述里的提示和 servers 总览是否主动去连。
+	// 它只影响 servers 是否主动去探测。
 	Approval bool `yaml:"approval"`
 	// DenyPaths 追加仅针对这台机器生效的敏感路径黑名单（glob，支持 ** 与 ~）。
 	DenyPaths []string `yaml:"deny_paths,omitempty"`

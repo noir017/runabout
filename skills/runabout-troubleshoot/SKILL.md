@@ -125,13 +125,13 @@ docker compose logs --tail=30
 二者只能选一个：要 sudo 就注释掉 `no-new-privileges`；要那层加固就
 `SUDO_NOPASSWD=false` 重新构建，然后靠挂载和 uid 授权而不是 sudo。
 
-### 某台机器连不上 / 一直显示需审批
+### 某台机器连不上 / 一直显示未探测
 
 先调 `servers`，每台机器一行，连不上的会直接带 ssh 报错。按顺序查：
 
 1. 报错是 `Connection refused` / `Could not resolve hostname`：查 ssh 别名和容器里的 ssh_config。
-2. 显示"需审批"：`approval_check` 退出码非 0。让用户批准，或检查命令里的 `{host}` 是否替换成了正确的机器名。
-3. 没配 `approval_check` 时，`approval: true` 的机器不会被探测，显示"需审批"是预期行为。
+2. 显示"未探测"：`approval_check` 退出码非 0。确认目标机器已获得连接授权，或检查命令里的 `{host}` 是否替换成了正确的机器名。
+3. 没配 `approval_check` 时，`approval: true` 的机器不会被探测，显示"未探测"是预期行为。
 4. 用 `shell target=<机器> command='true'` 单独试一条，报错比总览更直接。
 
 远端后台任务被 `shell_kill` 后，远端进程可能还在跑 —— kill 只断开本地 ssh。用
