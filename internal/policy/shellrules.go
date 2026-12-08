@@ -397,6 +397,8 @@ func builtinCmdRules() []cmdRule {
 					return ActionAllow, ""
 				}
 				// 源与目标都看，覆盖 /etc 和搬走 /etc 都危险。
+				// 但 cp/rsync/scp 的源只是被读取，变量解析不出来不该成为确认的理由。
+				unres = copySourcesReadOnly(c, unres)
 				act, hit := worstTarget(targets, unres, g.home)
 				if act == ActionAllow {
 					return ActionAllow, ""
@@ -583,6 +585,30 @@ func builtinCmdRules() []cmdRule {
 			},
 		},
 	}
+}
+
+// copySourcesReadOnly 对 cp/rsync/scp 把源操作数（除最后一个目标外的操作数）的
+// "无法解析"标记清掉：源只是被读，不会被改。目标照常保留标记。
+// 位置无法确定源和目标（cp -t）、或源会被删除（rsync --remove-source-files）时原样返回。
+func copySourcesReadOnly(c *Cmd, unres []bool) []bool {
+	switch c.Name() {
+	case "cp":
+		if c.HasFlag('t', "target-directory") {
+			return unres
+		}
+	case "rsync":
+		if c.HasFlag(0, "remove-source-files") {
+			return unres
+		}
+	case "scp":
+	default:
+		return unres
+	}
+	out := make([]bool, len(unres))
+	if n := len(unres); n > 0 {
+		out[n-1] = unres[n-1]
+	}
+	return out
 }
 
 func worstOne(target string, unresolved bool, home string) Action {
