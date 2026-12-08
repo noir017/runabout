@@ -349,7 +349,7 @@ The most commonly changed settings are:
 | Login accounts | `auth.users`, `auth.session_cookie_ttl` |
 | Client registration | `auth.allow_dynamic_registration`, `auth.registration_token`, `auth.allow_unauthenticated_initialize` |
 | MCP tools | `tools.disabled` |
-| Shell execution | `tools.shell.default_workdir`, timeouts, `max_background`, `env` |
+| Shell execution | `tools.shell.default_workdir`, timeouts, `max_background`, `env`, `env_strip_prefixes` |
 | Fleet | `fleet.hosts`, `fleet.ssh_command`, `fleet.probe_timeout`, `fleet.approval_check` |
 | Target scoping | `auth.static_tokens[].allowed_targets`, `auth.client_policies` |
 | File access | `policy.write_deny_paths`, `policy.read_deny_paths`, `policy.deny_paths`, `policy.target_deny_paths` |

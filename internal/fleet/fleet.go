@@ -87,12 +87,14 @@ type Fleet struct {
 	defaultTarget string
 	probeTimeout  time.Duration
 	approvalCheck string
+	stripEnv      []string
 	local         *Local
 	ssh           *SSH
 }
 
 // New 构造机群。cfg 为空时只有 local 一台，Enabled 返回 false。
-func New(cfg config.Fleet, shellPath string, shellEnv map[string]string) *Fleet {
+// shell 提供本机 shell、注入的环境变量与要从继承环境里剔除的前缀。
+func New(cfg config.Fleet, shell config.ShellCfg) *Fleet {
 	exposeLocal := cfg.LocalExposed()
 	localName := cfg.LocalTargetName()
 	defaultTarget := cfg.CanonTarget(cfg.DefaultTarget)
@@ -106,8 +108,9 @@ func New(cfg config.Fleet, shellPath string, shellEnv map[string]string) *Fleet 
 		defaultTarget: defaultTarget,
 		probeTimeout:  cfg.ProbeTimeout,
 		approvalCheck: cfg.ApprovalCheck,
-		local:         NewLocal(shellPath, shellEnv),
-		ssh:           NewSSH(cfg.SSHCommand, shellEnv),
+		stripEnv:      shell.EnvStripPrefixes,
+		local:         NewLocal(shell.Path, shell.Env, shell.EnvStripPrefixes),
+		ssh:           NewSSH(cfg.SSHCommand, shell.Env, shell.EnvStripPrefixes),
 	}
 	if f.probeTimeout <= 0 {
 		f.probeTimeout = 10 * time.Second
@@ -211,6 +214,7 @@ func (f *Fleet) ApprovalAllowed(ctx context.Context, host string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", strings.ReplaceAll(check, "{host}", Quote(host)))
+	cmd.Env = mergeEnv(f.stripEnv, nil, nil)
 	return cmd.Run() == nil
 }
 
@@ -280,10 +284,12 @@ func validEnvName(s string) bool {
 }
 
 // mergeEnv 合并进程环境与额外变量，同名时后者覆盖前者。
-func mergeEnv(base, extra map[string]string) []string {
+// 继承自 runabout 进程的变量先剔除名字带 strip 前缀的；base 与 extra 是显式配置或
+// 调用方传入的，原样保留。
+func mergeEnv(strip []string, base, extra map[string]string) []string {
 	m := make(map[string]string, len(base)+len(extra)+8)
 	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
+		if k, v, ok := strings.Cut(kv, "="); ok && !hasAnyPrefix(k, strip) {
 			m[k] = v
 		}
 	}
@@ -303,4 +309,14 @@ func mergeEnv(base, extra map[string]string) []string {
 		out = append(out, k+"="+m[k])
 	}
 	return out
+}
+
+// hasAnyPrefix 报告 name 是否以 prefixes 中任一非空前缀开头。
+func hasAnyPrefix(name string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
 }

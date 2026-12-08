@@ -95,6 +95,10 @@ tools:
     max_background: 16
     env: {}
     #  PATH: "/usr/local/bin:/usr/bin:/bin"
+    # runabout 自身环境里这些前缀的变量不传给命令（本机命令、ssh 进程、approval_check）。
+    # runabout 若是在某个 agent 会话里被重启的，会继承那个会话的令牌，传下去会让命令里
+    # 调用的 CLI 拿着失效令牌报错。只剔除继承来的，上面 env 里显式写的照常注入；[] 表示不剔除。
+    env_strip_prefixes: ["FLEETHERD_", "TALKCODE_"]
 
   fs:
     max_read_bytes: 4194304

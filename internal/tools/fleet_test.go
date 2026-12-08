@@ -65,7 +65,7 @@ func newFleetDepsWithSSH(t *testing.T, cfgFleet config.Fleet, env map[string]str
 	if cfgFleet.ProbeTimeout == 0 {
 		cfgFleet.ProbeTimeout = 3 * time.Second
 	}
-	d.Fleet = fleet.New(cfgFleet, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+	d.Fleet = fleet.New(cfgFleet, d.Cfg.Tools.Shell)
 	return d, dir
 }
 
@@ -323,7 +323,7 @@ func TestServersOverviewSkipsApprovalHost(t *testing.T) {
 			{Name: "web1", Desc: "测试机"},
 			{Name: "nas", Desc: "存储", Approval: true},
 		},
-	}, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+	}, d.Cfg.Tools.Shell)
 
 	out, isErr := call(t, &serversTool{d: d}, nil)
 	if isErr {
@@ -376,7 +376,7 @@ func TestServersApprovalCheckAllowsProbe(t *testing.T) {
 		SSHCommand:    []string{stubSSH(t)},
 		ApprovalCheck: "test -f " + filepath.Join(flagDir, "{host}"),
 		Hosts:         []config.FleetHost{{Name: "nas", Desc: "存储", Approval: true}},
-	}, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+	}, d.Cfg.Tools.Shell)
 
 	out, isErr := call(t, &serversTool{d: d}, nil)
 	if isErr {
@@ -446,7 +446,7 @@ printf 'host=%s\nload=0.10 0.20 0.30\nmem=20\ndisk=1/10 10%%\n' "$host"
 	d.Fleet = fleet.New(config.Fleet{
 		SSHCommand: []string{scriptPath},
 		Hosts:      hosts,
-	}, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+	}, d.Cfg.Tools.Shell)
 
 	tool := &serversTool{d: d, maxConc: 2}
 
@@ -515,7 +515,7 @@ exit 255
 	d.Fleet = fleet.New(config.Fleet{
 		SSHCommand: []string{scriptPath},
 		Hosts:      []config.FleetHost{{Name: "web1", Desc: "测试机"}},
-	}, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+	}, d.Cfg.Tools.Shell)
 
 	now := time.Now()
 	tool := &serversTool{d: d, now: func() time.Time { return now }}
@@ -802,7 +802,7 @@ func TestAuditRecordsTarget(t *testing.T) {
 		Fleet: fleet.New(config.Fleet{
 			SSHCommand: []string{stubSSH(t)},
 			Hosts:      []config.FleetHost{{Name: "web1"}},
-		}, cfg.Tools.Shell.Path, cfg.Tools.Shell.Env),
+		}, cfg.Tools.Shell),
 	}
 	if out, isErr := call(t, &shellTool{d: d}, map[string]any{"target": "web1", "command": "rm -rf /"}); !isErr {
 		t.Fatalf("拒绝级命令应失败: %s", out)

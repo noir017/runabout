@@ -522,7 +522,7 @@ runabout version                  显示版本信息
 | 身份认证 | `auth.users`、`auth.session_cookie_ttl` |
 | 客户端注册 | `auth.allow_dynamic_registration`、`auth.registration_token`、`auth.allow_unauthenticated_initialize` |
 | 禁用工具 | `tools.disabled` |
-| Shell | `tools.shell.default_workdir`、timeout、`max_background`、`env` |
+| Shell | `tools.shell.default_workdir`、timeout、`max_background`、`env`、`env_strip_prefixes` |
 | 机群 | `fleet.hosts`、`fleet.ssh_command`、`fleet.probe_timeout`、`fleet.approval_check` |
 | 目标白名单 | `auth.static_tokens[].allowed_targets`、`auth.client_policies` |
 | 文件访问 | `policy.write_deny_paths`、`policy.read_deny_paths`、`policy.deny_paths`、`policy.target_deny_paths` |

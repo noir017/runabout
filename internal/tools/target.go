@@ -26,7 +26,7 @@ func (d *Deps) fleetOrLocal() *fleet.Fleet {
 		return d.Fleet
 	}
 	d.localOnce.Do(func() {
-		d.localFleet = fleet.New(config.Fleet{}, d.Cfg.Tools.Shell.Path, d.Cfg.Tools.Shell.Env)
+		d.localFleet = fleet.New(config.Fleet{}, d.Cfg.Tools.Shell)
 	})
 	return d.localFleet
 }

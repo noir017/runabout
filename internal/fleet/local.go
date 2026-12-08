@@ -25,11 +25,13 @@ var defaultEnv = map[string]string{
 
 // Local 在本机用配置的 shell 执行命令，沿用独立进程组与超时处理。
 type Local struct {
-	shell   string
-	baseEnv map[string]string
+	shell    string
+	baseEnv  map[string]string
+	stripEnv []string
 }
 
-func NewLocal(shellPath string, shellEnv map[string]string) *Local {
+// NewLocal 构造本机执行器。stripEnv 是不从 runabout 自身环境继承的变量名前缀。
+func NewLocal(shellPath string, shellEnv map[string]string, stripEnv []string) *Local {
 	if shellPath == "" {
 		shellPath = "/bin/bash"
 	}
@@ -40,7 +42,7 @@ func NewLocal(shellPath string, shellEnv map[string]string) *Local {
 	for k, v := range shellEnv {
 		base[k] = v
 	}
-	return &Local{shell: shellPath, baseEnv: base}
+	return &Local{shell: shellPath, baseEnv: base, stripEnv: stripEnv}
 }
 
 func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, *CapWriter, *CapWriter) {
@@ -48,7 +50,7 @@ func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, 
 	if spec.Workdir != "" {
 		cmd.Dir = spec.Workdir
 	}
-	cmd.Env = mergeEnv(l.baseEnv, spec.Env)
+	cmd.Env = mergeEnv(l.stripEnv, l.baseEnv, spec.Env)
 	// 独立进程组：超时或 kill 时能连同 fork 出来的子进程一起收拾干净。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if spec.Stdin != "" {

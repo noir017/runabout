@@ -104,7 +104,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		Confirm:   policy.NewConfirmStore(cfg.Policy.ConfirmTTL),
 		Audit:     aud,
 		Procs:     tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
-		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell.Path, cfg.Tools.Shell.Env),
+		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell),
 		Upstreams: upMgr,
 		Log:       log,
 	}

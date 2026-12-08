@@ -268,6 +268,11 @@ type ShellCfg struct {
 	MaxBackground int `yaml:"max_background"`
 	// Env 是注入到每条命令的额外环境变量。
 	Env map[string]string `yaml:"env"`
+	// EnvStripPrefixes 列出不从 runabout 自身环境传给子进程（本机命令、ssh 进程、
+	// approval_check）的变量名前缀。runabout 若是在某个 agent 会话里被重启的，会继承
+	// 那个会话的令牌，再传给命令里调用的 CLI 就会拿着失效令牌报错。
+	// 只作用于继承来的变量，Env 与调用方显式传入的 env 不受影响；写 [] 表示不剔除。
+	EnvStripPrefixes []string `yaml:"env_strip_prefixes"`
 }
 
 type FSCfg struct {
@@ -396,6 +401,8 @@ func Default() *Config {
 				MaxTimeout:     time.Hour,
 				MaxOutputBytes: 200_000,
 				MaxBackground:  16,
+				// 会话级令牌（轮次令牌、远端 CLI 入口）只属于启动 runabout 的那个会话。
+				EnvStripPrefixes: []string{"FLEETHERD_", "TALKCODE_"},
 			},
 			FS: FSCfg{
 				MaxReadBytes:        4 << 20,
@@ -535,6 +542,14 @@ func (c *Config) Normalize() error {
 	if c.Tools.Shell.MaxTimeout < c.Tools.Shell.DefaultTimeout {
 		c.Tools.Shell.MaxTimeout = c.Tools.Shell.DefaultTimeout
 	}
+	// 空前缀会匹配所有变量（连 PATH 都剔掉），只当写错了忽略。
+	prefixes := c.Tools.Shell.EnvStripPrefixes[:0:0]
+	for _, p := range c.Tools.Shell.EnvStripPrefixes {
+		if p = strings.TrimSpace(p); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	c.Tools.Shell.EnvStripPrefixes = prefixes
 	if c.Tools.FS.MaxImageSourceBytes <= 0 {
 		c.Tools.FS.MaxImageSourceBytes = 32 << 20
 	}

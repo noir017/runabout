@@ -21,10 +21,12 @@ var defaultKeyRaceBackoffs = []time.Duration{
 type SSH struct {
 	prefix          []string
 	baseEnv         map[string]string
+	stripEnv        []string
 	keyRaceBackoffs []time.Duration
 }
 
-func NewSSH(prefix []string, shellEnv map[string]string) *SSH {
+// NewSSH 构造 ssh 执行器。stripEnv 是不从 runabout 自身环境继承给本地 ssh 进程的变量名前缀。
+func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH {
 	if len(prefix) == 0 {
 		prefix = []string{"ssh", "-o", "BatchMode=yes"}
 	}
@@ -39,6 +41,7 @@ func NewSSH(prefix []string, shellEnv map[string]string) *SSH {
 	return &SSH{
 		prefix:          prefix,
 		baseEnv:         base,
+		stripEnv:        stripEnv,
 		keyRaceBackoffs: defaultKeyRaceBackoffs,
 	}
 }
@@ -53,7 +56,7 @@ func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, *C
 	args = append(args, "--", spec.SSH, remote)
 	cmd := exec.CommandContext(ctx, s.prefix[0], args...)
 	// 远端 export 走命令字符串；本地只带 tools.shell.env，不把调用方的 env 泄漏给 ssh 本身。
-	cmd.Env = mergeEnv(s.baseEnv, nil)
+	cmd.Env = mergeEnv(s.stripEnv, s.baseEnv, nil)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)

@@ -227,7 +227,7 @@ func TestFleetherdTaskExtensionTool(t *testing.T) {
 		Cfg: cfg, Paths: policy.NewPathGuard(cfg.Policy, dir), Shell: sg,
 		Confirm: policy.NewConfirmStore(cfg.Policy.ConfirmTTL), Audit: aud,
 		Procs: NewProcManager(4), Log: log,
-		Fleet: fleet.New(cfg.Fleet, cfg.Tools.Shell.Path, cfg.Tools.Shell.Env),
+		Fleet: fleet.New(cfg.Fleet, cfg.Tools.Shell),
 	}
 
 	// 1. 启用 fleetherd_task 后，read 工具绝不能读取 web_bridge_dir 里的映射文件。
