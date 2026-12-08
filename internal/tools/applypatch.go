@@ -99,18 +99,24 @@ func (t *applyPatchTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 		return mcp.ToolError("补丁格式有问题: %s", err.Error()), nil
 	}
 
-	// 第一阶段：全部算清楚，一个都不写。
+	// 第一阶段：全部算清楚，一个都不写。某个文件出错也继续检查其余文件，
+	// 一次把所有问题报全，省得模型反复重交整份补丁。
 	plans := make([]plannedWrite, 0, len(ops))
+	var failures []string
 	for _, op := range ops {
 		plan, err := t.plan(cc, target, fsys, guard, op)
 		if err != nil {
 			if isConnectError(err) {
 				return mcp.ToolError("%s", targetError(target.name, err)), nil
 			}
-			return mcp.ToolError("%s处理 %s 时失败：%s\n\n（本次没有任何文件被改动）",
-				label(target), op.path, err.Error()), nil
+			failures = append(failures, fmt.Sprintf("处理 %s 时失败：%s", op.path, err.Error()))
+			continue
 		}
 		plans = append(plans, *plan)
+	}
+	if len(failures) > 0 {
+		return mcp.ToolError("%s%s\n\n（本次没有任何文件被改动）",
+			label(target), strings.Join(failures, "\n\n")), nil
 	}
 
 	if a.DryRun {
