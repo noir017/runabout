@@ -295,6 +295,9 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	return (&mcp.CallToolResult{
 		Content: []mcp.Content{mcp.TextContent(sb.String())},
 		IsError: res.ExitCode != 0 || res.TimedOut,
+		Audit: &mcp.CallAudit{
+			ExitCode: mcp.Ptr(res.ExitCode), TimedOut: mcp.Ptr(res.TimedOut), Truncated: mcp.Ptr(res.Truncated),
+		},
 	}).WithStructured(meta), nil
 }
 
@@ -343,7 +346,9 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 	if target.labeled {
 		meta["target"] = target.name
 	}
-	return mcp.Text(text).WithStructured(meta), nil
+	res := mcp.Text(text).WithStructured(meta)
+	res.Audit = &mcp.CallAudit{ProcessID: p.ID}
+	return res, nil
 }
 
 // adopt 把前台超时、仍在运行的进程登记成后台进程，返回登记结果与截至此刻的输出。
@@ -391,5 +396,9 @@ func (t *shellTool) handedOffResult(p *Proc, shown string, res fleet.Result, tar
 	if target.labeled {
 		meta["target"] = target.name
 	}
-	return mcp.Text(sb.String()).WithStructured(meta)
+	r := mcp.Text(sb.String()).WithStructured(meta)
+	r.Audit = &mcp.CallAudit{
+		TimedOut: mcp.Ptr(true), Truncated: mcp.Ptr(p.out.Truncated()), Backgrounded: true, ProcessID: p.ID,
+	}
+	return r
 }

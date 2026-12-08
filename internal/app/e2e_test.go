@@ -1233,3 +1233,51 @@ func TestImageURLRequiresBaseURLAtBuild(t *testing.T) {
 		t.Errorf("启用 image_url 但 base_url 为空时 Build 应报错，实际 %v", err)
 	}
 }
+
+// auditToolCalls 读审计日志里某个工具的 tool_call 记录。
+func (h *harness) auditToolCalls(tool string) []map[string]any {
+	h.t.Helper()
+	raw, err := os.ReadFile(h.auditPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) == nil && rec["event"] == "tool_call" && rec["tool"] == tool {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// TestShellAuditFields 验证 shell 调用（含成功的）在审计里记下退出码、超时、截断与转后台。
+func TestShellAuditFields(t *testing.T) {
+	h := newHarness(t)
+	h.authorize()
+	h.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "test-client", "version": "1.0"}})
+
+	h.callTool("shell", map[string]any{"command": "echo ok"})
+	h.callTool("shell", map[string]any{"command": "exit 3"})
+	out, _ := h.callTool("shell", map[string]any{"command": "sleep 1; echo late", "timeout_ms": 300})
+	if !strings.Contains(out, "已转后台") {
+		t.Fatalf("超时应转后台:\n%s", out)
+	}
+
+	recs := h.auditToolCalls("shell")
+	if len(recs) != 3 {
+		t.Fatalf("应有 3 条 shell 审计记录，得到 %d: %v", len(recs), recs)
+	}
+	ok := recs[0]
+	if ok["exit_code"] != float64(0) || ok["timed_out"] != false || ok["truncated"] != false || ok["is_error"] != nil {
+		t.Errorf("成功调用也应记退出码、超时与截断: %v", ok)
+	}
+	if recs[1]["exit_code"] != float64(3) || recs[1]["is_error"] != true {
+		t.Errorf("非零退出应记退出码: %v", recs[1])
+	}
+	bg := recs[2]
+	if bg["backgrounded"] != true || bg["timed_out"] != true || bg["process_id"] == nil || bg["exit_code"] != nil {
+		t.Errorf("转后台应记 backgrounded 与进程 id，不记退出码: %v", bg)
+	}
+}

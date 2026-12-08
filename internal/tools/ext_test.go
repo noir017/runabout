@@ -257,7 +257,7 @@ func TestFleetherdTaskExtensionTool(t *testing.T) {
 	}
 
 	// 审计日志中也绝不能出现明文 token。
-	aud.ToolCall(mcp.Principal{Subject: "tester"}, "s", "fleetherd_task", json.RawMessage(`{"action":"new","session_ref":"sess_1234abcd"}`), false, "", time.Millisecond)
+	aud.ToolCall(mcp.Principal{Subject: "tester"}, "s", "fleetherd_task", json.RawMessage(`{"action":"new","session_ref":"sess_1234abcd"}`), false, "", time.Millisecond, nil)
 	auditRaw, _ := os.ReadFile(cfg.Audit.File)
 	if strings.Contains(string(auditRaw), secretToken) {
 		t.Fatalf("审计日志绝不能记录明文 FLEETHERD_TURN_TOKEN")
