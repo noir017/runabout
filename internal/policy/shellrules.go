@@ -598,11 +598,10 @@ func builtinPipeRules() []pipeRule {
 		{
 			id:     "remote-pipe-shell",
 			reason: "把网络下载的内容直接交给解释器执行",
-			hint:   "先 curl -o /tmp/x.sh 落盘、看一眼内容再执行；管道直跑等于闭眼运行陌生代码",
+			hint: "先 curl -o /tmp/x.sh 落盘、看一眼内容再执行；管道直跑等于闭眼运行陌生代码。" +
+				"只是处理下载的数据的话，把代码写在参数里（python3 -c '…'、node -e '…'）即可",
 			match: func(p *Pipeline, g *ShellGuard) (Action, string) {
 				fetchers := map[string]bool{"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "httpie": true}
-				shells := map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true,
-					"python": true, "python3": true, "perl": true, "ruby": true, "node": true, "php": true}
 				fetchIdx := -1
 				for i, c := range p.Cmds {
 					if fetchers[c.Name()] {
@@ -613,8 +612,10 @@ func builtinPipeRules() []pipeRule {
 				if fetchIdx < 0 {
 					return ActionAllow, ""
 				}
+				// 代码来自参数或脚本文件（python3 -c、node -e、bash ./x.sh）时，
+				// 管道进去的只是数据；只拦会把标准输入当代码执行的解释器。
 				for _, c := range p.Cmds[fetchIdx+1:] {
-					if shells[c.Name()] {
+					if pipeInterpreters[c.Name()] && readsCodeFromStdin(c) {
 						return ActionConfirm, p.Cmds[fetchIdx].Text + " | … | " + c.Name()
 					}
 				}
