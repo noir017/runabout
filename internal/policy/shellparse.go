@@ -62,6 +62,8 @@ func parseInto(sc *Script, src string, depth int, home string) {
 		}
 		return
 	}
+	// 每段脚本（含 bash -c 的内层）各有自己的变量作用域。
+	vars := newVarScope(file, home)
 
 	// 只从最外层的管道节点开始展开，避免嵌套管道被重复登记。
 	innerPipes := map[*syntax.BinaryCmd]bool{}
@@ -71,7 +73,7 @@ func parseInto(sc *Script, src string, depth int, home string) {
 			if len(stmts) > 1 {
 				pl := &Pipeline{}
 				for _, st := range stmts {
-					pl.Cmds = append(pl.Cmds, buildCmd(st, src, depth, home))
+					pl.Cmds = append(pl.Cmds, buildCmd(st, src, depth, vars))
 				}
 				sc.Pipelines = append(sc.Pipelines, pl)
 			}
@@ -85,7 +87,7 @@ func parseInto(sc *Script, src string, depth int, home string) {
 			return true
 		}
 		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
-			c := buildCmd(st, src, depth, home)
+			c := buildCmd(st, src, depth, vars)
 			if len(c.Argv) == 0 && len(c.Redirects) == 0 {
 				return true
 			}
@@ -101,7 +103,7 @@ func parseInto(sc *Script, src string, depth int, home string) {
 		}
 		// 复合语句（如 while read ...; done < secret）或纯重定向语句同样可能带文件重定向。
 		if len(st.Redirs) > 0 {
-			c := buildCmd(st, src, depth, home)
+			c := buildCmd(st, src, depth, vars)
 			if len(c.Redirects) > 0 {
 				sc.Cmds = append(sc.Cmds, c)
 			}
@@ -137,7 +139,7 @@ func flattenPipe(b *syntax.BinaryCmd, inner map[*syntax.BinaryCmd]bool) []*synta
 	return out
 }
 
-func buildCmd(st *syntax.Stmt, src string, depth int, home string) *Cmd {
+func buildCmd(st *syntax.Stmt, src string, depth int, vars *varScope) *Cmd {
 	c := &Cmd{Depth: depth, Text: nodeText(st, src)}
 	if ce, ok := st.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range ce.Assigns {
@@ -146,7 +148,7 @@ func buildCmd(st *syntax.Stmt, src string, depth int, home string) *Cmd {
 			}
 		}
 		for _, w := range ce.Args {
-			lit, ok := wordLiteral(w, home)
+			lit, ok := wordLiteral(w, vars)
 			c.Argv = append(c.Argv, lit)
 			c.Unresolved = append(c.Unresolved, !ok)
 		}
@@ -155,7 +157,7 @@ func buildCmd(st *syntax.Stmt, src string, depth int, home string) *Cmd {
 		if r.Word == nil {
 			continue
 		}
-		lit, ok := wordLiteral(r.Word, home)
+		lit, ok := wordLiteral(r.Word, vars)
 		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok})
 	}
 	return c
@@ -170,8 +172,9 @@ func nodeText(n syntax.Node, src string) string {
 }
 
 // wordLiteral 尽力把一个词还原成字面字符串。返回的第二个值为 false 表示
-// 词里含变量、命令替换或算术展开，静态无法确定。
-func wordLiteral(w *syntax.Word, home string) (string, bool) {
+// 词里含变量、命令替换或算术展开，静态无法确定。变量只解析 $HOME 和
+// vars 里能证明取值的那些（见 varScope）。
+func wordLiteral(w *syntax.Word, vars *varScope) (string, bool) {
 	if w == nil {
 		return "", false
 	}
@@ -189,7 +192,7 @@ func wordLiteral(w *syntax.Word, home string) (string, bool) {
 				case *syntax.Lit:
 					sb.WriteString(q.Value)
 				case *syntax.ParamExp:
-					if v, ok := knownParam(q, home); ok {
+					if v, ok := vars.param(q, true); ok {
 						sb.WriteString(v)
 					} else {
 						resolved = false
@@ -200,7 +203,7 @@ func wordLiteral(w *syntax.Word, home string) (string, bool) {
 				}
 			}
 		case *syntax.ParamExp:
-			if v, ok := knownParam(p, home); ok {
+			if v, ok := vars.param(p, false); ok {
 				sb.WriteString(v)
 			} else {
 				resolved = false
@@ -212,8 +215,8 @@ func wordLiteral(w *syntax.Word, home string) (string, bool) {
 		}
 	}
 	s := sb.String()
-	if home != "" {
-		s = ExpandHome(s, home)
+	if vars != nil && vars.home != "" {
+		s = ExpandHome(s, vars.home)
 	}
 	return s, resolved
 }
@@ -223,20 +226,6 @@ func paramName(p *syntax.ParamExp) string {
 		return p.Param.Value
 	}
 	return "?"
-}
-
-// knownParam 只解析少数意义明确、且直接关系到危险判定的变量。
-func knownParam(p *syntax.ParamExp, home string) (string, bool) {
-	if p.Param == nil || p.Excl || p.Length || p.Index != nil || p.Slice != nil || p.Repl != nil || p.Exp != nil {
-		return "", false
-	}
-	switch p.Param.Value {
-	case "HOME":
-		if home != "" {
-			return home, true
-		}
-	}
-	return "", false
 }
 
 // wrapperCmds 是不改变"真正要执行什么"的前缀命令，判定风险时应剥掉。
