@@ -50,31 +50,38 @@ func NewProcManager(max int) *ProcManager {
 	return &ProcManager{max: max, procs: map[string]*Proc{}}
 }
 
-// Add 登记一个新进程；超过上限时先清理已结束的，仍超限则报错。
+// Add 登记一个新进程。上限只按运行中的进程算：表满时先回收已结束的记录
+// （最早结束的先回收），全都还在运行才报错。
 func (m *ProcManager) Add(p *Proc) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.procs) >= m.max {
-		m.reapLocked()
-	}
-	if len(m.procs) >= m.max {
-		return fmt.Errorf("后台进程已达上限 %d，请先用 shell_kill 结束一些，或等它们跑完", m.max)
+	for len(m.procs) >= m.max {
+		id := m.earliestFinishedLocked()
+		if id == "" {
+			return fmt.Errorf("后台进程已达上限：%d 个都还在运行，请先用 shell_kill 结束一些，或等它们跑完", m.max)
+		}
+		delete(m.procs, id)
 	}
 	m.procs[p.ID] = p
 	return nil
 }
 
-// reapLocked 清掉结束超过 30 分钟的记录，避免无限堆积。
-func (m *ProcManager) reapLocked() {
-	cutoff := time.Now().Add(-30 * time.Minute)
+// earliestFinishedLocked 返回最早结束的进程 id；没有已结束的返回空。
+func (m *ProcManager) earliestFinishedLocked() string {
+	var (
+		victim string
+		oldest time.Time
+	)
 	for id, p := range m.procs {
-		p.mu.Lock()
-		stale := p.finished && p.ended.Before(cutoff)
-		p.mu.Unlock()
-		if stale {
-			delete(m.procs, id)
+		running, _, _, ended := p.Status()
+		if running {
+			continue
+		}
+		if victim == "" || ended.Before(oldest) {
+			victim, oldest = id, ended
 		}
 	}
+	return victim
 }
 
 func (m *ProcManager) Get(id string) (*Proc, bool) {
