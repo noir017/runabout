@@ -354,8 +354,11 @@ func TestShellForegroundAndBackground(t *testing.T) {
 		t.Errorf("stdout 与 stderr 都应展示:\n%s", out)
 	}
 
+	// 关掉超时转后台时，超时照旧杀掉并明确标注。
+	d.Cfg.Tools.Shell.BackgroundOnTimeout = false
 	out, isErr = call(t, sh, map[string]any{"command": "sleep 5", "timeout_ms": 300})
-	if !isErr || !strings.Contains(out, "超时") {
+	d.Cfg.Tools.Shell.BackgroundOnTimeout = true
+	if !isErr || !strings.Contains(out, "超时") || !strings.Contains(out, "已被终止") {
 		t.Errorf("超时应被明确标注:\n%s", out)
 	}
 

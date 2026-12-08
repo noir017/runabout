@@ -63,7 +63,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 用法要点：
 - 支持管道、重定向、&&、for 循环等完整 bash 语法，命令在 %s -c 里执行。
 - 默认工作目录：%s；可用 workdir 指定，相对路径都相对于它。
-- 默认超时 %s，最长 %s；超时会连同子进程一起杀掉。
+- %s
 - 长任务（编译、备份、压测）请设 run_in_background=true，然后用 shell_output 拉输出、shell_kill 结束。
 - stdin 为空时命令的标准输入是 /dev/null，交互式命令会直接失败而不是卡住；需要喂输入就填 stdin。
 - 输出超过 %d 字节会保留头尾、省略中间。
@@ -74,7 +74,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
   confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
   token 一次性、限时，且只对签发它的那条命令和目标机器有效。`,
-			targetDoc, cfg.Path, workdirDoc, cfg.DefaultTimeout, cfg.MaxTimeout, cfg.MaxOutputBytes),
+			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), cfg.MaxOutputBytes),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
 			"workdir":           strProp("工作目录，默认 " + workdirDoc),
@@ -91,6 +91,17 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 			OpenWorldHint:   mcp.Ptr(true),
 		},
 	}
+}
+
+// timeoutDoc 是工具说明里关于超时的一条。
+func (t *shellTool) timeoutDoc() string {
+	cfg := t.d.Cfg.Tools.Shell
+	if !cfg.BackgroundOnTimeout {
+		return fmt.Sprintf("默认超时 %s，最长 %s；超时会连同子进程一起杀掉。", cfg.DefaultTimeout, cfg.MaxTimeout)
+	}
+	return fmt.Sprintf("默认超时 %s，最长 %s。超时的命令不会被杀，而是自动转为后台进程继续运行"+
+		"（返回进程 id，之后用 shell_output 取输出、shell_kill 结束）；后台进程已满时才连同子进程一起杀掉。",
+		cfg.DefaultTimeout, cfg.MaxTimeout)
 }
 
 func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -128,7 +139,7 @@ func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 	if a.RunInBackground {
 		return t.runBackground(cc, a, target, workdir)
 	}
-	return t.runForeground(cc, a, target, workdir, timeout)
+	return t.runForeground(cc, a, target, workdir, timeout, cfg.BackgroundOnTimeout)
 }
 
 // gate 执行策略判定与二次确认。返回非 nil 表示这次调用应当被拦下。
@@ -206,23 +217,43 @@ func (t *shellTool) resolveWorkdir(target targetInfo, dir string) (string, error
 	return abs, nil
 }
 
-func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targetInfo, workdir string, timeout time.Duration) (*mcp.CallToolResult, error) {
+// runForeground 执行命令并等结果。handoff 为 true 时，超时的命令转成后台进程而不是杀掉。
+func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targetInfo, workdir string, timeout time.Duration, handoff bool) (*mcp.CallToolResult, error) {
+	cfg := t.d.Cfg.Tools.Shell
 	ctx, cancel := context.WithTimeout(cc.Ctx, timeout)
 	defer cancel()
 
-	res, err := t.d.fleetOrLocal().Run(ctx, fleet.Spec{
+	spec := fleet.Spec{
 		Target:         target.name,
 		Command:        a.Command,
 		Workdir:        workdir,
 		Env:            a.Env,
 		Stdin:          a.Stdin,
-		MaxOutputBytes: t.d.Cfg.Tools.Shell.MaxOutputBytes,
-	})
+		MaxOutputBytes: cfg.MaxOutputBytes,
+	}
+	started := time.Now()
+	var (
+		handed       *Proc
+		shown        string
+		triedHandoff bool
+	)
+	// timeout 已经是上限时转后台也只能马上结束，不如照旧杀掉。
+	if handoff && timeout < cfg.MaxTimeout {
+		spec.Detach = func(proc fleet.Process) bool {
+			triedHandoff = true
+			handed, shown = t.adopt(proc, a, target, workdir, started)
+			return handed != nil
+		}
+	}
+	res, err := t.d.fleetOrLocal().Run(ctx, spec)
 	if err != nil {
 		if !target.labeled {
 			return mcp.ToolError("启动命令失败: %v", err), nil
 		}
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
+	}
+	if res.Detached {
+		return t.handedOffResult(handed, shown, res, target, workdir, timeout), nil
 	}
 
 	var sb strings.Builder
@@ -234,7 +265,11 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	} else {
 		fmt.Fprintf(&sb, "exit_code: %d\n工作目录: %s\n耗时: %s", res.ExitCode, workdir, res.Duration.Round(time.Millisecond))
 	}
-	if res.TimedOut {
+	switch {
+	case res.TimedOut && triedHandoff:
+		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s），后台进程已满没能转后台，已被终止；"+
+			"可先用 shell_kill 结束不再需要的后台进程", timeout)
+	case res.TimedOut:
 		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）已被终止；下次可调大 timeout_ms 或改用 run_in_background=true", timeout)
 	}
 	if res.Truncated {
@@ -292,12 +327,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 		_ = proc.Signal(syscall.SIGTERM)
 		return mcp.ToolError("%s", err.Error()), nil
 	}
-	go func() {
-		defer cancel()
-		code, waitErr := proc.Wait()
-		p.markDone(code, waitErr)
-		t.d.Log.Info("后台任务结束", "id", p.ID, "target", p.Target, "exit", code, "dur", time.Since(p.Started))
-	}()
+	p.watch(t.d.Log, 0, cancel)
 
 	var text string
 	if target.labeled {
@@ -314,4 +344,52 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 		meta["target"] = target.name
 	}
 	return mcp.Text(text).WithStructured(meta), nil
+}
+
+// adopt 把前台超时、仍在运行的进程登记成后台进程，返回登记结果与截至此刻的输出。
+// 后台进程表满了返回 nil，调用方照旧杀掉。
+func (t *shellTool) adopt(proc fleet.Process, a shellArgs, target targetInfo, workdir string, started time.Time) (*Proc, string) {
+	p := &Proc{
+		Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
+		Started: started, HandedOff: true, proc: proc, out: proc.Out(), done: make(chan struct{}),
+	}
+	// 截至此刻的输出随本次结果返回，only_new 从这之后算起，不重复交付。
+	shown, _, next := p.out.Since(0)
+	p.cursor = next
+	if err := t.d.Procs.Add(p); err != nil {
+		t.d.Log.Info("前台命令超时，后台进程已满，照旧终止", "target", target.name, "err", err)
+		return nil, ""
+	}
+	// 总运行时长仍以 max_timeout 为限，免得 tail -f 之类的命令转到后台后一直挂着。
+	limit := t.d.Cfg.Tools.Shell.MaxTimeout - time.Since(started)
+	if limit <= 0 {
+		limit = time.Second
+	}
+	p.watch(t.d.Log, limit, nil)
+	t.d.Log.Info("前台命令超时，已转后台", "id", p.ID, "target", target.name, "after", time.Since(started).Round(time.Millisecond))
+	return p, shown
+}
+
+// handedOffResult 是前台命令超时转后台后的返回。
+func (t *shellTool) handedOffResult(p *Proc, shown string, res fleet.Result, target targetInfo, workdir string, timeout time.Duration) *mcp.CallToolResult {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s命令运行超过 %s 仍未结束，已转为后台进程继续运行，没有被终止。\n", label(target), timeout)
+	fmt.Fprintf(&sb, "进程 id: %s\nPID: %d\n工作目录: %s\n\n", p.ID, p.proc.Pid(), workdir)
+	fmt.Fprintf(&sb, "已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。"+
+		"总运行时长仍以 %s 为限，到时会被结束。\n\n", t.d.Cfg.Tools.Shell.MaxTimeout)
+	sb.WriteString(section("output（截至目前，stdout 与 stderr 按时间合并）", shown))
+
+	meta := map[string]any{
+		"process_id":   p.ID,
+		"pid":          p.proc.Pid(),
+		"backgrounded": true,
+		"timed_out":    true,
+		"duration_ms":  res.Duration.Milliseconds(),
+		"workdir":      workdir,
+		"truncated":    p.out.Truncated(),
+	}
+	if target.labeled {
+		meta["target"] = target.name
+	}
+	return mcp.Text(sb.String()).WithStructured(meta)
 }

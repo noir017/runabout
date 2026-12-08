@@ -46,10 +46,10 @@ func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH
 	}
 }
 
-func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, *CapWriter, *CapWriter, error) {
+func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, outputs, error) {
 	remote, err := BuildRemoteCommand(spec)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, outputs{}, err
 	}
 	args := make([]string, 0, len(s.prefix)+3)
 	args = append(args, s.prefix[1:]...)
@@ -61,16 +61,7 @@ func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, *C
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)
 	}
-	limit := spec.MaxOutputBytes
-	out := newCapWriter(limit, spec.Binary)
-	var errOut *CapWriter
-	if merge {
-		errOut = out
-	} else {
-		errOut = newCapWriter(limit, spec.Binary)
-	}
-	cmd.Stdout, cmd.Stderr = out, errOut
-	return cmd, out, errOut, nil
+	return cmd, attachOutputs(cmd, spec, merge), nil
 }
 
 func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
@@ -90,33 +81,15 @@ func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
 }
 
 func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
-	cmd, out, errOut, err := s.command(ctx, spec, false)
+	// 进程的 context 独立于 ctx：超时后可能交给后台继续跑，由 runProcess 决定杀不杀。
+	pctx, stop := context.WithCancel(context.Background())
+	cmd, out, err := s.command(pctx, spec, false)
 	if err != nil {
+		stop()
 		return Result{}, err
 	}
-	cmd.Cancel = func() error { return killGroup(cmd) }
-	cmd.WaitDelay = 3 * time.Second
-
-	start := time.Now()
-	runErr := cmd.Run()
-	res := Result{
-		Stdout:    out.String(),
-		Stderr:    errOut.String(),
-		Duration:  time.Since(start),
-		TimedOut:  errors.Is(ctx.Err(), context.DeadlineExceeded),
-		Truncated: out.Truncated() || errOut.Truncated(),
-	}
-	if runErr == nil {
-		return res, nil
-	}
-	var ee *exec.ExitError
-	switch {
-	case errors.As(runErr, &ee):
-		res.ExitCode = exitCode(ee)
-	case ctx.Err() != nil:
-		res.ExitCode = 124
-		res.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-	default:
+	res, runErr := runProcess(ctx, spec, cmd, out, stop)
+	if runErr != nil || res.Detached {
 		return res, runErr
 	}
 	// ssh 自己失败时退出码是 255，和远端命令的退出码区分开。
@@ -127,16 +100,17 @@ func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
 }
 
 func (s *SSH) Start(ctx context.Context, spec Spec) (Process, error) {
-	cmd, out, _, err := s.command(ctx, spec, spec.MergeStderr)
+	pctx, stop := context.WithCancel(ctx)
+	cmd, out, err := s.command(pctx, spec, spec.MergeStderr)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	p, err := startProcess(cmd, out, stop)
 	if err != nil {
 		return nil, err
 	}
-	cmd.Cancel = func() error { return killGroup(cmd) }
-	cmd.WaitDelay = 3 * time.Second
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return &process{cmd: cmd, out: out}, nil
+	return p, nil
 }
 
 func looksLikeConnectError(stderr string) bool {

@@ -239,6 +239,12 @@ HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shel
 - **所有子进程放进独立进程组**（`Setpgid`），超时和 `shell_kill` 都对**整个进程组**发信号。
   只杀父进程会留下一堆孤儿——`npm`、`make`、`docker compose` 全都会 fork。
   超时的处理是先 `SIGTERM`、留 3 秒清理时间、再 `SIGKILL`。
+- **前台超时默认转后台而不是杀掉**（`tools.shell.background_on_timeout`）。网页端常不传
+  `timeout_ms`，长命令被默认 2 分钟杀掉后只能从头再跑。前台命令的进程同样用独立 context
+  启动，超时时 `fleet.Spec.Detach` 把仍在运行的进程交给 `ProcManager` 登记，返回进程 id 和
+  已有输出（另维护一份 stdout+stderr 按时间合并的输出，转后台后 `shell_output` 接着读）；
+  后台进程已满才照旧杀。转过去的进程总运行时长仍以 `max_timeout` 为限，免得 `tail -f`
+  之类的命令一直挂着。`query` 不转后台。
 
 输出用 `capWriter` 截断：**保留开头一半和结尾一半，省略中间**。命令输出通常"开头有报错、
 结尾有结论"，只留 head 或只留 tail 都会丢关键信息。

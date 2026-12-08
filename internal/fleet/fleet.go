@@ -44,6 +44,12 @@ type Spec struct {
 	MergeStderr bool
 	// Binary 按原始字节收集输出，不做 UTF-8 对齐；读取任意文件时用。
 	Binary bool
+	// Detach 只对 Run 有效：非 nil 时，ctx 因超时结束不再直接杀进程，而是先把仍在
+	// 运行的进程交给它。返回 true 表示调用方接手了进程（之后由它 Wait、收尾），
+	// Run 立即返回 Detached 结果，进程继续运行；返回 false 照旧杀掉。
+	// ctx 被取消（而不是超时）时不调用，直接杀掉。Process.Out 是 stdout 与 stderr
+	// 按到达顺序合并的输出，从进程启动起算。
+	Detach func(Process) bool
 }
 
 // Result 是一次前台执行的结果。
@@ -54,12 +60,19 @@ type Result struct {
 	Duration  time.Duration
 	TimedOut  bool
 	Truncated bool
+	// Canceled 表示 ctx 被取消（不是超时）而杀掉了进程，通常是调用方断开了。
+	Canceled bool
+	// Detached 表示超时后进程交给了 Spec.Detach，仍在运行；ExitCode 无意义。
+	Detached bool
 }
 
 // Process 是一个已启动、尚未结束的进程。
 type Process interface {
 	Pid() int
+	// Out 是 MergeStderr 时的合并输出；交给 Spec.Detach 的进程是 stdout 与 stderr
+	// 按到达顺序合并的一份；其余情况是 stdout。
 	Out() *CapWriter
+	// Wait 等进程结束，可以多次调用。
 	Wait() (int, error)
 	Signal(syscall.Signal) error
 }

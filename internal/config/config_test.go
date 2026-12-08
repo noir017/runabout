@@ -501,6 +501,25 @@ func TestShellEnvStripPrefixes(t *testing.T) {
 	}
 }
 
+func TestShellBackgroundOnTimeout(t *testing.T) {
+	if !Default().Tools.Shell.BackgroundOnTimeout {
+		t.Error("前台超时转后台默认应打开")
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	raw := "auth:\n  static_tokens: [{name: t, token: x}]\nserver:\n  base_url: https://mcp.example.com\n" +
+		"tools:\n  shell:\n    background_on_timeout: false\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tools.Shell.BackgroundOnTimeout {
+		t.Error("显式写 false 应关闭")
+	}
+}
+
 func TestImageURLRequiresBaseURL(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.StaticTokens = []StaticToken{{Name: "t", Token: "x"}}

@@ -264,8 +264,12 @@ type ShellCfg struct {
 	MaxTimeout     time.Duration `yaml:"max_timeout"`
 	DefaultWorkdir string        `yaml:"default_workdir"`
 	MaxOutputBytes int           `yaml:"max_output_bytes"`
-	// MaxBackground 限制同时存活的后台进程数。
+	// MaxBackground 限制同时运行的后台进程数。
 	MaxBackground int `yaml:"max_background"`
+	// BackgroundOnTimeout 为 true（默认）时，前台命令超时不杀，而是转成后台进程继续跑，
+	// 返回进程 id 供 shell_output / shell_kill 使用；后台进程已满时照旧杀掉。
+	// 转后台的进程总运行时长仍以 MaxTimeout 为限。
+	BackgroundOnTimeout bool `yaml:"background_on_timeout"`
 	// Env 是注入到每条命令的额外环境变量。
 	Env map[string]string `yaml:"env"`
 	// EnvStripPrefixes 列出不从 runabout 自身环境传给子进程（本机命令、ssh 进程、
@@ -401,6 +405,8 @@ func Default() *Config {
 				MaxTimeout:     time.Hour,
 				MaxOutputBytes: 200_000,
 				MaxBackground:  16,
+				// 网页端常不传 timeout_ms，被默认超时杀掉的长命令只能从头再跑一遍。
+				BackgroundOnTimeout: true,
 				// 会话级令牌（轮次令牌、远端 CLI 入口）只属于启动 runabout 的那个会话。
 				EnvStripPrefixes: []string{"FLEETHERD_", "TALKCODE_"},
 			},

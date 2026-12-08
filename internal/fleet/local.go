@@ -2,12 +2,9 @@ package fleet
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os/exec"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // defaultEnv 屏蔽交互式提示，避免命令在无人值守下卡死。
@@ -45,7 +42,7 @@ func NewLocal(shellPath string, shellEnv map[string]string, stripEnv []string) *
 	return &Local{shell: shellPath, baseEnv: base, stripEnv: stripEnv}
 }
 
-func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, *CapWriter, *CapWriter) {
+func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, outputs) {
 	cmd := exec.CommandContext(ctx, l.shell, "-c", spec.Command)
 	if spec.Workdir != "" {
 		cmd.Dir = spec.Workdir
@@ -56,104 +53,22 @@ func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, 
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)
 	}
-	limit := spec.MaxOutputBytes
-	out := newCapWriter(limit, spec.Binary)
-	var errOut *CapWriter
-	if merge {
-		errOut = out
-	} else {
-		errOut = newCapWriter(limit, spec.Binary)
-	}
-	cmd.Stdout, cmd.Stderr = out, errOut
-	return cmd, out, errOut
+	return cmd, attachOutputs(cmd, spec, merge)
 }
 
 func (l *Local) Run(ctx context.Context, spec Spec) (Result, error) {
-	cmd, out, errOut := l.command(ctx, spec, false)
-	cmd.Cancel = func() error { return killGroup(cmd) }
-	cmd.WaitDelay = 3 * time.Second
-
-	start := time.Now()
-	err := cmd.Run()
-	res := Result{
-		Stdout:    out.String(),
-		Stderr:    errOut.String(),
-		Duration:  time.Since(start),
-		TimedOut:  errors.Is(ctx.Err(), context.DeadlineExceeded),
-		Truncated: out.Truncated() || errOut.Truncated(),
-	}
-	if err == nil {
-		return res, nil
-	}
-	var ee *exec.ExitError
-	switch {
-	case errors.As(err, &ee):
-		res.ExitCode = exitCode(ee)
-	case ctx.Err() != nil:
-		// Cancel 没来得及生效时 Run 直接返回 context 错误，按超时处理。
-		res.ExitCode = 124
-		res.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-	default:
-		return res, err
-	}
-	return res, nil
+	// 进程的 context 独立于 ctx：超时后可能交给后台继续跑，由 runProcess 决定杀不杀。
+	pctx, stop := context.WithCancel(context.Background())
+	cmd, out := l.command(pctx, spec, false)
+	return runProcess(ctx, spec, cmd, out, stop)
 }
 
 func (l *Local) Start(ctx context.Context, spec Spec) (Process, error) {
-	cmd, out, _ := l.command(ctx, spec, spec.MergeStderr)
-	cmd.Cancel = func() error { return killGroup(cmd) }
-	cmd.WaitDelay = 3 * time.Second
-	if err := cmd.Start(); err != nil {
+	pctx, stop := context.WithCancel(ctx)
+	cmd, out := l.command(pctx, spec, spec.MergeStderr)
+	p, err := startProcess(cmd, out, stop)
+	if err != nil {
 		return nil, err
 	}
-	return &process{cmd: cmd, out: out}, nil
-}
-
-func killGroup(cmd *exec.Cmd) error {
-	if cmd.Process == nil {
-		return nil
-	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
-		return cmd.Process.Signal(syscall.SIGTERM)
-	}
-	return nil
-}
-
-func exitCode(ee *exec.ExitError) int {
-	code := ee.ExitCode()
-	if code < 0 {
-		return 128
-	}
-	return code
-}
-
-type process struct {
-	cmd *exec.Cmd
-	out *CapWriter
-}
-
-func (p *process) Pid() int { return p.cmd.Process.Pid }
-
-func (p *process) Out() *CapWriter { return p.out }
-
-func (p *process) Wait() (int, error) {
-	err := p.cmd.Wait()
-	if err == nil {
-		return 0, nil
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return exitCode(ee), err
-	}
-	return -1, err
-}
-
-func (p *process) Signal(sig syscall.Signal) error {
-	if p.cmd.Process == nil {
-		return fmt.Errorf("进程尚未启动")
-	}
-	if err := syscall.Kill(-p.cmd.Process.Pid, sig); err != nil {
-		return p.cmd.Process.Signal(sig)
-	}
-	return nil
+	return p, nil
 }

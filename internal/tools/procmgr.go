@@ -3,7 +3,9 @@ package tools
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 //
 // HTTP 请求有超时，长任务（编译、迁移、压测）不能占着一次工具调用不放，
 // 所以 shell 支持丢到后台，再用 shell_output / shell_kill 观察和收尾。
+// 前台命令超时后也会转成 Proc 继续跑（HandedOff 为 true）。
 type Proc struct {
 	ID      string
 	Target  string
@@ -24,17 +27,20 @@ type Proc struct {
 	Command string
 	Workdir string
 	Started time.Time
+	// HandedOff 表示这是前台超时后转过来的进程。
+	HandedOff bool
 
 	proc fleet.Process
 	out  *capWriter
 	done chan struct{}
 
-	mu       sync.Mutex
-	cursor   int // shell_output 已读到的绝对字节偏移，受 mu 保护
-	finished bool
-	ended    time.Time
-	exitCode int
-	runErr   error
+	mu         sync.Mutex
+	cursor     int // shell_output 已读到的绝对字节偏移，受 mu 保护
+	finished   bool
+	ended      time.Time
+	exitCode   int
+	runErr     error
+	stopReason string // 由 runabout 主动结束时的原因
 }
 
 // ProcManager 管理后台进程集合。
@@ -202,7 +208,48 @@ func (p *Proc) markDone(exitCode int, err error) {
 	p.ended = time.Now()
 	p.exitCode = exitCode
 	p.runErr = err
+	if p.stopReason != "" {
+		if err != nil {
+			p.runErr = fmt.Errorf("%s（%v）", p.stopReason, err)
+		} else {
+			p.runErr = errors.New(p.stopReason)
+		}
+	}
 	close(p.done)
+}
+
+// watch 在后台等进程结束并记下退出状态，之后调用 cleanup（可为 nil）。
+// limit > 0 时，进程从现在起运行满 limit 还没结束就结束它。
+func (p *Proc) watch(log *slog.Logger, limit time.Duration, cleanup func()) {
+	if limit > 0 {
+		go p.stopAfter(limit, fmt.Sprintf("运行总时长到达上限 %s，已被结束", (time.Since(p.Started)+limit).Round(time.Second)))
+	}
+	go func() {
+		if cleanup != nil {
+			defer cleanup()
+		}
+		code, err := p.proc.Wait()
+		p.markDone(code, err)
+		log.Info("后台任务结束", "id", p.ID, "target", p.Target, "exit", code, "dur", time.Since(p.Started))
+	}()
+}
+
+// stopAfter 等 d 之后进程还在就先 TERM、5 秒后仍未退出再 KILL 整个进程组。
+func (p *Proc) stopAfter(d time.Duration, reason string) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return
+	case <-timer.C:
+	}
+	p.mu.Lock()
+	p.stopReason = reason
+	p.mu.Unlock()
+	_ = p.Signal(syscall.SIGTERM)
+	if !p.Wait(5 * time.Second) {
+		_ = p.Signal(syscall.SIGKILL)
+	}
 }
 
 // Output 返回全部已捕获输出。
