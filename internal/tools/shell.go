@@ -284,7 +284,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 	}
 
 	p := &Proc{
-		ID: newProcID(), Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
+		Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
 		Started: time.Now(), proc: proc, out: proc.Out(), done: make(chan struct{}),
 	}
 	if err := t.d.Procs.Add(p); err != nil {

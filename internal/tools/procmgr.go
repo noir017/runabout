@@ -1,14 +1,16 @@
 package tools
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/noir017/runabout/internal/fleet"
-	"github.com/noir017/runabout/internal/idgen"
 )
 
 // Proc 是一个后台运行的 shell 进程。
@@ -50,7 +52,7 @@ func NewProcManager(max int) *ProcManager {
 	return &ProcManager{max: max, procs: map[string]*Proc{}}
 }
 
-// Add 登记一个新进程。上限只按运行中的进程算：表满时先回收已结束的记录
+// Add 登记一个新进程并给它分配 id。上限只按运行中的进程算：表满时先回收已结束的记录
 // （最早结束的先回收），全都还在运行才报错。
 func (m *ProcManager) Add(p *Proc) error {
 	m.mu.Lock()
@@ -62,8 +64,24 @@ func (m *ProcManager) Add(p *Proc) error {
 		}
 		delete(m.procs, id)
 	}
+	p.ID = m.newIDLocked()
 	m.procs[p.ID] = p
 	return nil
+}
+
+// newIDLocked 生成一个表里没有的 8 位十六进制 id。id 要让模型原样抄回来，
+// 越短越不容易抄错；同时存在的进程只有十几个，32 位随机数撞上了重抽即可。
+func (m *ProcManager) newIDLocked() string {
+	b := make([]byte, 4)
+	for {
+		if _, err := rand.Read(b); err != nil {
+			panic("procmgr: 系统随机源不可用: " + err.Error())
+		}
+		id := hex.EncodeToString(b)
+		if _, dup := m.procs[id]; !dup {
+			return id
+		}
+	}
 }
 
 // earliestFinishedLocked 返回最早结束的进程 id；没有已结束的返回空。
@@ -91,6 +109,52 @@ func (m *ProcManager) Get(id string) (*Proc, bool) {
 	return p, ok
 }
 
+// Find 按模型给的 id 查进程：先精确匹配，再按唯一前缀匹配。找不到或前缀有歧义时，
+// 错误里列出当前所有进程，模型抄错了 id 也能直接从里面挑。
+func (m *ProcManager) Find(id string) (*Proc, error) {
+	key := strings.ToLower(strings.TrimSpace(id))
+	if p, ok := m.Get(key); ok {
+		return p, nil
+	}
+	procs := m.List()
+	var matched []*Proc
+	if key != "" {
+		for _, p := range procs {
+			if strings.HasPrefix(p.ID, key) {
+				matched = append(matched, p)
+			}
+		}
+	}
+	switch {
+	case len(matched) == 1:
+		return matched[0], nil
+	case len(matched) > 1:
+		return nil, fmt.Errorf("进程 id 前缀 %q 对应多个后台进程，请写完整 id：\n%s", id, describeProcs(matched))
+	case len(procs) == 0:
+		return nil, fmt.Errorf("找不到后台进程 %q：当前没有任何后台进程（可能已被回收或服务重启过）", id)
+	default:
+		return nil, fmt.Errorf("找不到后台进程 %q。当前的后台进程：\n%s", id, describeProcs(procs))
+	}
+}
+
+// describeProcs 每个进程一行：id、状态、备注名与命令摘要。
+func describeProcs(procs []*Proc) string {
+	var sb strings.Builder
+	for _, p := range procs {
+		running, code, _, _ := p.Status()
+		state := "running"
+		if !running {
+			state = fmt.Sprintf("exited(%d)", code)
+		}
+		label := ""
+		if p.Label != "" {
+			label = " [" + p.Label + "]"
+		}
+		fmt.Fprintf(&sb, "· %s  %s%s  %s\n", p.ID, state, label, truncate(p.Command, 80))
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
 // List 返回按启动时间倒序排列的进程。
 func (m *ProcManager) List() []*Proc {
 	m.mu.Lock()
@@ -115,8 +179,6 @@ func (m *ProcManager) KillAll() {
 		_ = p.Signal(syscall.SIGTERM)
 	}
 }
-
-func newProcID() string { return idgen.New("proc") }
 
 // Running 报告进程是否仍在运行。
 func (p *Proc) Running() bool {

@@ -153,12 +153,7 @@ func TestShellRemoteBackground(t *testing.T) {
 	if !strings.Contains(out, "[web1]") {
 		t.Errorf("后台任务应标明机器: %s", out)
 	}
-	var procID string
-	for _, field := range strings.Fields(out) {
-		if strings.HasPrefix(field, "proc_") {
-			procID = field
-		}
-	}
+	procID := procIDOf(out)
 	if procID == "" {
 		t.Fatalf("没有拿到后台进程 id: %s", out)
 	}

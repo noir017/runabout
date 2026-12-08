@@ -92,7 +92,7 @@ func (t *shellOutputTool) Definition() mcp.ToolDef {
 - tail_lines 只看最后 N 行。
 - wait_ms 可以先等一会儿再读（最长 60000 毫秒），省得空轮询。`,
 		InputSchema: schema(map[string]any{
-			"process_id": strProp("shell 返回的后台进程 id"),
+			"process_id": strProp("shell 返回的后台进程 id（8 位十六进制，写唯一前缀也行）"),
 			"only_new":   boolProp("只返回自上一次带 only_new 的读取以来的新增输出"),
 			"tail_lines": intProp("只返回最后 N 行", 1, 10000),
 			"wait_ms":    intProp("读取前先等待的毫秒数（进程结束会提前返回）", 0, 60000),
@@ -106,9 +106,9 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, mcp.Errorf(mcp.CodeInvalidParams, "%s", err.Error())
 	}
-	p, ok := t.d.Procs.Get(a.ProcessID)
-	if !ok {
-		return mcp.ToolError("找不到后台进程 %s（可能已被清理）；用 shell_list 看看还有哪些", a.ProcessID), nil
+	p, err := t.d.Procs.Find(a.ProcessID)
+	if err != nil {
+		return mcp.ToolError("%s", err.Error()), nil
 	}
 	if a.WaitMS > 0 {
 		p.Wait(time.Duration(a.WaitMS) * time.Millisecond)
@@ -173,7 +173,7 @@ func (t *shellKillTool) Definition() mcp.ToolDef {
 		Description: "给后台进程发信号并结束它。默认 TERM（留机会清理），必要时用 KILL 强杀。" +
 			"信号发给整个进程组，子进程一起结束。",
 		InputSchema: schema(map[string]any{
-			"process_id": strProp("shell 返回的后台进程 id"),
+			"process_id": strProp("shell 返回的后台进程 id（8 位十六进制，写唯一前缀也行）"),
 			"signal":     enumProp("信号，默认 TERM", "TERM", "KILL", "INT", "HUP", "QUIT", "USR1", "USR2"),
 		}, "process_id"),
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: mcp.Ptr(true)},
@@ -191,9 +191,9 @@ func (t *shellKillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Cal
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, mcp.Errorf(mcp.CodeInvalidParams, "%s", err.Error())
 	}
-	p, ok := t.d.Procs.Get(a.ProcessID)
-	if !ok {
-		return mcp.ToolError("找不到后台进程 %s；用 shell_list 看看还有哪些", a.ProcessID), nil
+	p, err := t.d.Procs.Find(a.ProcessID)
+	if err != nil {
+		return mcp.ToolError("%s", err.Error()), nil
 	}
 	name := strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(a.Signal), "SIG"))
 	if name == "" {

@@ -380,12 +380,7 @@ func TestShellForegroundAndBackground(t *testing.T) {
 	if isErr {
 		t.Fatalf("后台启动失败: %s", out)
 	}
-	var procID string
-	for _, field := range strings.Fields(out) {
-		if strings.HasPrefix(field, "proc_") {
-			procID = field
-		}
-	}
+	procID := procIDOf(out)
 	if procID == "" {
 		t.Fatalf("没有拿到后台进程 id:\n%s", out)
 	}
@@ -413,6 +408,16 @@ func TestShellDangerousCommandBlocked(t *testing.T) {
 }
 
 // ---------- 辅助 ----------
+
+var procIDRE = regexp.MustCompile(`进程 id: ([0-9a-f]{8})`)
+
+// procIDOf 从 shell 的返回文本里取后台进程 id。
+func procIDOf(out string) string {
+	if m := procIDRE.FindStringSubmatch(out); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()

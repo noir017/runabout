@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -40,16 +41,16 @@ func TestProcManagerLimitCountsRunningOnly(t *testing.T) {
 	if err := m.Add(testProc("d")); err != nil {
 		t.Fatalf("有已结束的记录时应回收它给新进程让位: %v", err)
 	}
-	if _, ok := m.Get("b"); ok {
+	if _, ok := m.Get(b.ID); ok {
 		t.Error("应先回收最早结束的 b")
 	}
-	if _, ok := m.Get("a"); !ok {
+	if _, ok := m.Get(a.ID); !ok {
 		t.Error("a 结束得晚，这次不该被回收")
 	}
 	if err := m.Add(testProc("e")); err != nil {
 		t.Fatalf("还有已结束的 a 可回收: %v", err)
 	}
-	if _, ok := m.Get("a"); ok {
+	if _, ok := m.Get(a.ID); ok {
 		t.Error("第二次应回收 a")
 	}
 	if err := m.Add(testProc("f")); err == nil {
@@ -57,5 +58,56 @@ func TestProcManagerLimitCountsRunningOnly(t *testing.T) {
 	}
 	if got := len(m.List()); got != 3 {
 		t.Errorf("表里应正好 3 条，得到 %d", got)
+	}
+}
+
+// 进程 id 是 8 位十六进制；查找时精确匹配优先，其次唯一前缀，找不到时列出所有进程。
+func TestProcManagerShortIDAndFind(t *testing.T) {
+	m := NewProcManager(16)
+	idRE := regexp.MustCompile(`^[0-9a-f]{8}$`)
+	seen := map[string]bool{}
+	var procs []*Proc
+	for i := 0; i < 16; i++ {
+		p := testProc("x")
+		if err := m.Add(p); err != nil {
+			t.Fatal(err)
+		}
+		if !idRE.MatchString(p.ID) {
+			t.Fatalf("id 应为 8 位十六进制，得到 %q", p.ID)
+		}
+		if seen[p.ID] {
+			t.Fatalf("id 重复: %s", p.ID)
+		}
+		seen[p.ID] = true
+		procs = append(procs, p)
+	}
+	first := procs[0]
+	if got, err := m.Find(" " + strings.ToUpper(first.ID) + "\n"); err != nil || got != first {
+		t.Fatalf("完整 id（带空白、大写）应精确命中: %v", err)
+	}
+
+	// 构造确定的前缀关系：ab12cd34 与 ab12ffff 共享前缀 ab12。
+	m2 := NewProcManager(4)
+	p1, p2 := testProc("1"), testProc("2")
+	p1.Label = "构建"
+	m2.procs["ab12cd34"], p1.ID = p1, "ab12cd34"
+	m2.procs["ab12ffff"], p2.ID = p2, "ab12ffff"
+	if got, err := m2.Find("ab12c"); err != nil || got != p1 {
+		t.Fatalf("唯一前缀应命中: %v", err)
+	}
+	if _, err := m2.Find("ab12"); err == nil || !strings.Contains(err.Error(), "多个") ||
+		!strings.Contains(err.Error(), "ab12cd34") || !strings.Contains(err.Error(), "ab12ffff") {
+		t.Fatalf("前缀有歧义时应列出候选: %v", err)
+	}
+	// 模型把 id 抄成了一长串：找不到，但要把现有进程列出来。
+	_, err := m2.Find("ab12cd34-9f8e7d6c5b4a39281706f5e4d3c2b1a0")
+	if err == nil || !strings.Contains(err.Error(), "ab12cd34") || !strings.Contains(err.Error(), "构建") {
+		t.Fatalf("找不到时应列出当前所有进程: %v", err)
+	}
+	if _, err := m2.Find(""); err == nil {
+		t.Fatal("空 id 不能当前缀匹配")
+	}
+	if _, err := NewProcManager(4).Find("deadbeef"); err == nil || !strings.Contains(err.Error(), "没有任何后台进程") {
+		t.Fatalf("表空时应说明没有后台进程: %v", err)
 	}
 }
