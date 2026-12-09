@@ -1,6 +1,9 @@
 package policy
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // pipeInterpreters 是"标准输入里来的内容可能被当成代码执行"的解释器。
 var pipeInterpreters = map[string]bool{
@@ -13,7 +16,8 @@ var pipeInterpreters = map[string]bool{
 // curl … | python3 -c "…" 这类写法里，代码在参数里，管道进来的只是数据，不该拦；
 // curl … | bash、| python3 -、| node 才是真正的"下载即执行"。代码参数或脚本路径
 // 含变量/命令替换（如 python3 -c "$(cat)"）、经 xargs 转手、带交互模式时，
-// 一律按"会执行"处理。
+// 一律按"会执行"处理。代码虽在参数里、却把标准输入拿去执行的（exec(sys.stdin.read())
+// 之类），见 argsRunStdin。
 func readsCodeFromStdin(c *Cmd) bool {
 	argv, unres := c.Effective()
 	if len(argv) == 0 {
@@ -26,19 +30,61 @@ func readsCodeFromStdin(c *Cmd) bool {
 		}
 	}
 	args, aunres := argv[1:], unres[1:]
-	switch name := baseName(argv[0]); name {
+	name := baseName(argv[0])
+	var reads, loop bool
+	switch name {
 	case "sh", "bash", "zsh", "dash", "ksh":
-		return shellReadsStdin(args, aunres)
+		reads = shellReadsStdin(args, aunres)
 	case "python", "python3":
-		return pythonReadsStdin(args, aunres)
+		reads = pythonReadsStdin(args, aunres)
 	case "node":
-		return nodeReadsStdin(args, aunres)
+		reads = nodeReadsStdin(args, aunres)
 	case "perl", "ruby":
-		return perlRubyReadsStdin(name, args, aunres)
+		reads, loop = perlRubyReadsStdin(name, args, aunres)
 	case "php":
-		return phpReadsStdin(args, aunres)
+		reads = phpReadsStdin(args, aunres)
+	default:
+		return false
 	}
-	return false
+	return reads || argsRunStdin(name, args, loop)
+}
+
+// 代码参数里的保守启发式。curl … | python3 -c "exec(sys.stdin.read())"、
+// | node -e "eval(require('fs').readFileSync(0,'utf8'))"、| perl -e 'eval join "", <STDIN>'
+// 代码虽在参数里，却把标准输入当代码执行，本质仍是 curl | bash。
+var (
+	// codeEvalRe：把字符串当代码执行的构造。re.compile、/x/.exec 这类成员调用不算。
+	codeEvalRe = regexp.MustCompile(`\beval\b|\b(instance|class|module)_(eval|exec)\b|\b_compile\b|(^|[^.\w$])(exec|execfile|compile)\s*\(|` +
+		`\b(Function|create_function)\s*\(|\brunIn(This|New)?Context\b|\bcompileFunction\b|\brunpy\b`)
+	// codeSpawnRe：起子进程的构造。子进程默认继承标准输入，
+	// curl … | python3 -c "import os; os.system('sh')" 里 sh 读到的就是下载内容，
+	// 所以不必再出现"读标准输入"也按会执行处理。
+	codeSpawnRe = regexp.MustCompile(`\b(subprocess|child_process|Open3|pcntl_exec|proc_open|shell_exec|passthru)\b|` +
+		`\.\s*(system|popen\w*|spawn\w*|execSync|execFile\w*|exec[lv]p?e?|posix_spawnp?)\s*\(|` +
+		`(^|[\s;({=&|!,])(system|popen|spawn)\s*[("']`)
+	// scriptSpawnRe：perl/ruby/php 里 exec 是换成别的程序，反引号、qx、%x 是跑 shell 命令。
+	scriptSpawnRe = regexp.MustCompile("(^|[\\s;({=&|!,])exec\\s*[(\"']|`|\\bqx\\s*[^\\w\\s]|%x[^\\w\\s]")
+	// codeStdinRe：读标准输入的构造。
+	codeStdinRe = regexp.MustCompile(`(?i:\bstdin\b)|/dev/fd/0\b|/proc/self/fd/0\b|` +
+		`\b(readFileSync|readSync|openSync|fdopen|open|read)\s*\(\s*0\s*[,)]|\bfd\s*:\s*0\b|` +
+		`<<>>|<>|\bARGF\b|\$argn\b|\bfileinput\b|(^|[^.\w$])(raw_)?input\s*\(|(^|[\s;({=&|!,])(gets|readlines)\b`)
+	// codeLoadStdinRe：直接把标准输入当脚本文件加载。
+	codeLoadStdinRe = regexp.MustCompile(`\b(require|require_once|include|include_once|load|do|import|run_path|execfile|source)\b` +
+		`\s*\(?\s*['"](/dev/stdin|/dev/fd/0|/proc/self/fd/0|php://stdin)['"]`)
+)
+
+// argsRunStdin 报告解释器参数里的代码会不会把标准输入拿去执行：
+// 执行类构造与读标准输入同时出现、直接加载 /dev/stdin，或起了子进程。
+// loop 表示 perl/ruby 的 -n/-p，每行输入已隐式读进 $_。
+func argsRunStdin(name string, args []string, loop bool) bool {
+	code := strings.Join(args, "\n")
+	if codeLoadStdinRe.MatchString(code) || codeSpawnRe.MatchString(code) {
+		return true
+	}
+	if (name == "perl" || name == "ruby" || name == "php") && scriptSpawnRe.MatchString(code) {
+		return true
+	}
+	return codeEvalRe.MatchString(code) && (loop || codeStdinRe.MatchString(code))
 }
 
 // stdinLikePath 报告脚本路径是否其实指向标准输入。
@@ -179,8 +225,8 @@ func nodeReadsStdin(args []string, unres []bool) bool {
 }
 
 // perlRubyReadsStdin：-e 代码（可与 -n/-l/-a 等合写）或脚本文件时不读标准输入；
-// 无参数、- 或 -x（从输入里找脚本）时读。
-func perlRubyReadsStdin(name string, args []string, unres []bool) bool {
+// 无参数、- 或 -x（从输入里找脚本）时读。loop 报告有没有 -n/-p（逐行读输入）。
+func perlRubyReadsStdin(name string, args []string, unres []bool) (reads, loop bool) {
 	// 这些单字母选项把本参数剩余部分当值；为空时下一个参数是值。
 	valueNext := "MmI"
 	// 这些选项把本参数剩余部分当（可选的）值，不吃下一个参数。
@@ -193,16 +239,16 @@ func perlRubyReadsStdin(name string, args []string, unres []bool) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if unres[i] {
-			return true
+			return true, loop
 		}
 		switch {
 		case a == "-":
-			return true
+			return true, loop
 		case a == "--":
 			if code {
-				return false
+				return false, loop
 			}
-			return scriptOperand(args, unres, i+1)
+			return scriptOperand(args, unres, i+1), loop
 		case strings.HasPrefix(a, "--"):
 		case strings.HasPrefix(a, "-"):
 		flags:
@@ -212,14 +258,16 @@ func perlRubyReadsStdin(name string, args []string, unres []bool) bool {
 				case ch == 'e' || (name == "perl" && ch == 'E'):
 					if j+1 == len(a) {
 						if i+1 >= len(args) || unres[i+1] {
-							return true
+							return true, loop
 						}
 						i++
 					}
 					code = true
 					break flags
 				case ch == 'x':
-					return true
+					return true, loop
+				case ch == 'n' || ch == 'p':
+					loop = true
 				case ch == 'l' || ch == '0':
 					// 可选的八进制/十六进制数字紧跟其后，之后还可以接别的开关。
 					for j+1 < len(a) && strings.ContainsRune("0123456789abcdefABCDEFxX", rune(a[j+1])) {
@@ -236,12 +284,12 @@ func perlRubyReadsStdin(name string, args []string, unres []bool) bool {
 			}
 		default:
 			if code {
-				return false
+				return false, loop
 			}
-			return stdinLikePath(a)
+			return stdinLikePath(a), loop
 		}
 	}
-	return !code
+	return !code, loop
 }
 
 // phpReadsStdin：-r 代码、-R/-F 逐行处理或脚本文件时不读标准输入；无参数、- 或 -a 交互时读。
