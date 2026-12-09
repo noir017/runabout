@@ -35,7 +35,7 @@ type HTTPOptions struct {
 	SSEKeepaliveDelay time.Duration
 	// SSEKeepaliveInterval 是 POST SSE 流的心跳注释帧发送间隔，默认 15s。
 	SSEKeepaliveInterval time.Duration
-	Log            *slog.Logger
+	Log                  *slog.Logger
 }
 
 type session struct {
@@ -399,6 +399,23 @@ func (t *HTTPTransport) handleGet(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// IsSessionClose 报告 r 是不是关闭一个现存会话的 DELETE。鉴权中间件据此放行不带令牌的
+// 这类请求（见 auth.Server.Protect）：handleDelete 只删掉请求头指名的那个会话，
+// 不读请求体、不执行任何方法。
+func (t *HTTPTransport) IsSessionClose(r *http.Request) bool {
+	if r.Method != http.MethodDelete {
+		return false
+	}
+	id := r.Header.Get(headerSessionID)
+	if id == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.sessions[id]
+	return ok
 }
 
 func (t *HTTPTransport) handleDelete(w http.ResponseWriter, r *http.Request) {

@@ -231,6 +231,8 @@ cut、tr、dig、realpath、readlink、dirname、basename、logread。
 
 HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shell` 支持 `run_in_background=true`，
 返回进程 id，再用 `shell_output`（支持 `only_new` 增量读、`wait_ms` 先等再读）和 `shell_kill` 收尾。
+`only_new` 时 `wait_ms` 不必等满：有了新输出、约 1 秒内不再增加（输出不停时最多再攒 5 秒）就返回，
+agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 
 两个细节：
 
@@ -239,6 +241,15 @@ HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shel
 - **所有子进程放进独立进程组**（`Setpgid`），超时和 `shell_kill` 都对**整个进程组**发信号。
   只杀父进程会留下一堆孤儿——`npm`、`make`、`docker compose` 全都会 fork。
   超时的处理是先 `SIGTERM`、留 3 秒清理时间、再 `SIGKILL`。
+- **前台超时默认转后台而不是杀掉**（`tools.shell.background_on_timeout`）。网页端常不传
+  `timeout_ms`，长命令被默认 2 分钟杀掉后只能从头再跑。前台命令的进程同样用独立 context
+  启动，超时时 `fleet.Spec.Detach` 把仍在运行的进程交给 `ProcManager` 登记，返回进程 id 和
+  已有输出（另维护一份 stdout+stderr 按时间合并的输出，转后台后 `shell_output` 接着读）；
+  后台进程已满才照旧杀。`timeout_ms` 传到 `max_timeout` 时也照样转。转过去的进程和
+  `run_in_background` 一样没有总时长上限：`max_timeout` 管的是一次调用最多挂多久（要压在客户端
+  断开之前），不是进程寿命。`query` 不转后台。
+- **调用方断开不是超时**。请求的 context 被取消（客户端或链路断开）时不转后台，照旧杀掉进程组，
+  审计记 `client_gone` 而不记退出码，免得和命令自己的非零退出混在一起。
 
 输出用 `capWriter` 截断：**保留开头一半和结尾一半，省略中间**。命令输出通常"开头有报错、
 结尾有结论"，只留 head 或只留 tail 都会丢关键信息。
@@ -248,6 +259,10 @@ HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shel
 ## 8. 传输层细节
 
 - `POST /mcp` 提交消息、`GET /mcp` 开 SSE 下行流、`DELETE /mcp` 结束会话，符合 Streamable HTTP。
+- **关会话的 `DELETE` 可以不带令牌**，前提是带着一个现存会话的 `Mcp-Session-Id`：有些客户端
+  （如 Gemini）关会话时不带 `Authorization`，401 掉只会刷日志、会话白等到 TTL 才回收。
+  这种请求只能删掉指名的那个会话，不读请求体、不执行任何方法，最坏结果是该客户端要重新 initialize。
+  没有会话 id、会话不存在、或别的方法，照旧要令牌。
 - **会话默认宽松**：规范要求客户端回传 `Mcp-Session-Id`，但实际客户端不一定照做。
   找不到会话时默认隐式补一个（`strict_sessions: false`），确定客户端规范的话可以打开严格模式。
 - **Origin 校验**只在请求带 `Origin` 时生效（防 DNS rebinding）；非浏览器客户端不带该头，不受影响。

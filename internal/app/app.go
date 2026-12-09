@@ -104,7 +104,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		Confirm:   policy.NewConfirmStore(cfg.Policy.ConfirmTTL),
 		Audit:     aud,
 		Procs:     tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
-		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell.Path, cfg.Tools.Shell.Env),
+		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell),
 		Upstreams: upMgr,
 		Log:       log,
 	}
@@ -314,6 +314,9 @@ func withRequestLog(log *slog.Logger, next http.Handler) http.Handler {
 		}
 		p := logPath(r.URL.Path)
 		switch {
+		case rec.status == http.StatusUnauthorized && r.Method == http.MethodDelete && r.Header.Get("Authorization") == "":
+			// 不带令牌关会话、会话又已不在（过期回收、服务重启过）：客户端收尾的噪音，不值得 WARN。
+			log.Debug("http 关会话未授权", "method", r.Method, "path", p, "status", rec.status, "dur_ms", durMs)
 		case rec.status >= 400:
 			log.Warn("http 异常响应", "method", r.Method, "path", p, "status", rec.status, "dur_ms", durMs)
 		case ctxErr != nil && r.Method != http.MethodGet:

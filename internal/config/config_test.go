@@ -475,6 +475,51 @@ tools:
 	}
 }
 
+func TestShellEnvStripPrefixes(t *testing.T) {
+	load := func(t *testing.T, shell string) []string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "c.yaml")
+		raw := "auth:\n  static_tokens: [{name: t, token: x}]\nserver:\n  base_url: https://mcp.example.com\n" + shell
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Tools.Shell.EnvStripPrefixes
+	}
+	if got := load(t, ""); strings.Join(got, ",") != "FLEETHERD_,TALKCODE_" {
+		t.Errorf("不配时应默认剔除会话令牌前缀，得到 %q", got)
+	}
+	if got := load(t, "tools:\n  shell:\n    env_strip_prefixes: []\n"); len(got) != 0 {
+		t.Errorf("写 [] 应关闭剔除，得到 %q", got)
+	}
+	// 空前缀会匹配所有变量，必须丢掉。
+	if got := load(t, "tools:\n  shell:\n    env_strip_prefixes: [\"FOO_\", \" \", \"\"]\n"); strings.Join(got, ",") != "FOO_" {
+		t.Errorf("应去掉空前缀，得到 %q", got)
+	}
+}
+
+func TestShellBackgroundOnTimeout(t *testing.T) {
+	if !Default().Tools.Shell.BackgroundOnTimeout {
+		t.Error("前台超时转后台默认应打开")
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	raw := "auth:\n  static_tokens: [{name: t, token: x}]\nserver:\n  base_url: https://mcp.example.com\n" +
+		"tools:\n  shell:\n    background_on_timeout: false\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tools.Shell.BackgroundOnTimeout {
+		t.Error("显式写 false 应关闭")
+	}
+}
+
 func TestImageURLRequiresBaseURL(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.StaticTokens = []StaticToken{{Name: "t", Token: "x"}}

@@ -54,3 +54,24 @@ func TestWithRequestLogWarnsOnErrorAndPostCancel(t *testing.T) {
 		t.Fatalf("GET 正常关闭不应打 WARN，实际: %s", buf.String())
 	}
 }
+
+// 不带令牌关会话被 401（会话已不在）是客户端收尾的噪音，只记 DEBUG；带了令牌的照旧 WARN。
+func TestWithRequestLogQuietsTokenlessDelete401(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	h := withRequestLog(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/mcp", nil))
+	if buf.Len() != 0 {
+		t.Fatalf("不带令牌的 DELETE 401 不应打 INFO/WARN，实际: %s", buf.String())
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer bad")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if !strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("带了令牌仍 401 的 DELETE 应照旧 WARN，实际: %s", buf.String())
+	}
+}

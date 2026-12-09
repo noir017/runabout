@@ -466,10 +466,16 @@ func TestStdioWriteStuckProcess(t *testing.T) {
 // TestChildEnvIsolated 验证子进程只拿到 PATH/HOME/LANG 与配置里的字面值。
 func TestChildEnvIsolated(t *testing.T) {
 	t.Setenv("RB_TEST_SECRET_LEAK", "must-not-leak")
+	// runabout 从 agent 会话里重启时会带上会话令牌；stdio 子进程按白名单继承，同样不能带出去。
+	t.Setenv("FLEETHERD_TURN_TOKEN", "session-token")
+	t.Setenv("TALKCODE_TURN_TOKEN", "session-token")
 	env := childEnv(map[string]string{"EXAMPLE_TOKEN": "literal"})
 	joined := strings.Join(env, "\n")
 	if strings.Contains(joined, "RB_TEST_SECRET_LEAK") || strings.Contains(joined, "must-not-leak") {
 		t.Errorf("子进程不应继承 runabout 的其他环境变量:\n%s", joined)
+	}
+	if strings.Contains(joined, "TURN_TOKEN") || strings.Contains(joined, "session-token") {
+		t.Errorf("子进程不应继承会话令牌:\n%s", joined)
 	}
 	if !strings.Contains(joined, "EXAMPLE_TOKEN=literal") {
 		t.Errorf("配置里的 env 应注入子进程:\n%s", joined)
