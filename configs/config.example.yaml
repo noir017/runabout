@@ -94,7 +94,8 @@ tools:
     max_output_bytes: 200000
     max_background: 16
     # 前台命令超时不杀，自动转成后台进程继续跑（返回进程 id，之后用 shell_output /
-    # shell_kill 跟进）；后台进程已满时照旧杀掉。转后台的进程总运行时长仍以 max_timeout 为限。
+    # shell_kill 跟进）；后台进程已满时照旧杀掉。转后台的进程和 run_in_background 一样
+    # 不受 max_timeout 限制：max_timeout 只管一次调用最多等多久。
     background_on_timeout: true
     env: {}
     #  PATH: "/usr/local/bin:/usr/bin:/bin"

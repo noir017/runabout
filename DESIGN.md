@@ -245,8 +245,9 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
   `timeout_ms`，长命令被默认 2 分钟杀掉后只能从头再跑。前台命令的进程同样用独立 context
   启动，超时时 `fleet.Spec.Detach` 把仍在运行的进程交给 `ProcManager` 登记，返回进程 id 和
   已有输出（另维护一份 stdout+stderr 按时间合并的输出，转后台后 `shell_output` 接着读）；
-  后台进程已满才照旧杀。转过去的进程总运行时长仍以 `max_timeout` 为限，免得 `tail -f`
-  之类的命令一直挂着。`query` 不转后台。
+  后台进程已满才照旧杀。`timeout_ms` 传到 `max_timeout` 时也照样转。转过去的进程和
+  `run_in_background` 一样没有总时长上限：`max_timeout` 管的是一次调用最多挂多久（要压在客户端
+  断开之前），不是进程寿命。`query` 不转后台。
 - **调用方断开不是超时**。请求的 context 被取消（客户端或链路断开）时不转后台，照旧杀掉进程组，
   审计记 `client_gone` 而不记退出码，免得和命令自己的非零退出混在一起。
 

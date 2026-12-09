@@ -84,26 +84,25 @@ func TestShellForegroundTimeoutKillsWhenFull(t *testing.T) {
 	}
 }
 
-// 转到后台的进程总运行时长仍以 max_timeout 为限；timeout 已经到上限时直接杀，不转后台。
-func TestShellHandedOffRespectsMaxTimeout(t *testing.T) {
+// max_timeout 只管一次调用最多等多久：timeout_ms 传到上限时超时照样转后台，
+// 转过去的进程和 run_in_background 一样不受它限制，能一直跑完。
+func TestShellHandedOffOutlivesMaxTimeout(t *testing.T) {
 	d, _ := newTestDeps(t)
 	t.Cleanup(d.Procs.KillAll)
-	d.Cfg.Tools.Shell.MaxTimeout = time.Second
+	d.Cfg.Tools.Shell.MaxTimeout = 300 * time.Millisecond
 	sh := &shellTool{d: d}
 
-	out, _ := call(t, sh, map[string]any{"command": "sleep 30", "timeout_ms": 300})
+	out, isErr := call(t, sh, map[string]any{"command": "sleep 1.5; echo 跑完了", "timeout_ms": 60000})
 	id := procIDOf(out)
-	if id == "" {
-		t.Fatalf("应转后台:\n%s", out)
+	if isErr || id == "" {
+		t.Fatalf("timeout_ms 到上限时超时也应转后台:\n%s", out)
+	}
+	if strings.Contains(out, "为限") {
+		t.Errorf("转后台结果不应再说总时长上限:\n%s", out)
 	}
 	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 5000})
-	if !strings.Contains(out, "已结束") || !strings.Contains(out, "上限") {
-		t.Errorf("超过 max_timeout 应被结束并说明原因:\n%s", out)
-	}
-
-	out, isErr := call(t, sh, map[string]any{"command": "sleep 30", "timeout_ms": 1000})
-	if !isErr || procIDOf(out) != "" || !strings.Contains(out, "已被终止") {
-		t.Errorf("timeout 已是上限时应直接杀掉:\n%s", out)
+	if !strings.Contains(out, "跑完了") || !strings.Contains(out, "exit_code=0") {
+		t.Errorf("转后台的进程应跑过 max_timeout 正常结束:\n%s", out)
 	}
 }
 
@@ -133,15 +132,15 @@ func TestShellClientGoneIsNotExitCode(t *testing.T) {
 	}
 }
 
-// 工具说明要提醒长命令直接走后台，超时说明与实际行为（转后台、总时长上限）一致。
+// 工具说明要提醒长命令直接走后台，超时说明与实际行为一致。
 func TestShellDescriptionMentionsBackgroundForLongCommands(t *testing.T) {
 	d, _ := newTestDeps(t)
 	desc := (&shellTool{d: d}).Definition().Description
 	if !strings.Contains(desc, "预计超过 4 分钟的命令") || !strings.Contains(desc, "run_in_background") {
 		t.Errorf("说明里应提示长命令用 run_in_background:\n%s", desc)
 	}
-	if !strings.Contains(desc, "自动转为后台进程") || !strings.Contains(desc, "总时长仍以") {
-		t.Errorf("说明里应写明超时转后台及总时长上限:\n%s", desc)
+	if !strings.Contains(desc, "自动转为后台进程") || strings.Contains(desc, "为限") {
+		t.Errorf("说明里应写明超时转后台，且不再说转后台有总时长上限:\n%s", desc)
 	}
 
 	d.Cfg.Tools.Shell.BackgroundOnTimeout = false

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/mcp"
@@ -64,6 +65,27 @@ func TestQueryTimeout(t *testing.T) {
 	})
 	if !isErr || !strings.Contains(out, "超时") {
 		t.Errorf("应超时并明确标注:\n%s", out)
+	}
+	if strings.Contains(out, "run_in_background") {
+		t.Errorf("query 没有 run_in_background，提示里不应建议它:\n%s", out)
+	}
+}
+
+// query 被调用方断开时同样终止、记 client_gone，提示里不提它没有的 run_in_background。
+func TestQueryClientGone(t *testing.T) {
+	d, _ := newTestDeps(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	raw, _ := json.Marshal(map[string]any{"command": "tail -f /dev/null", "timeout_ms": 60000})
+	res, err := (&queryTool{d: d}).Call(&mcp.CallContext{Ctx: ctx, Principal: mcp.Principal{Subject: "tester"}}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "断开") || strings.Contains(res.Content[0].Text, "run_in_background") {
+		t.Errorf("应说明调用方断开且不提 run_in_background: %+v", res.Content)
+	}
+	if res.Audit == nil || !res.Audit.ClientGone {
+		t.Errorf("审计应标客户端断开: %+v", res.Audit)
 	}
 }
 

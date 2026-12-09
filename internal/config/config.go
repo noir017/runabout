@@ -268,7 +268,7 @@ type ShellCfg struct {
 	MaxBackground int `yaml:"max_background"`
 	// BackgroundOnTimeout 为 true（默认）时，前台命令超时不杀，而是转成后台进程继续跑，
 	// 返回进程 id 供 shell_output / shell_kill 使用；后台进程已满时照旧杀掉。
-	// 转后台的进程总运行时长仍以 MaxTimeout 为限。
+	// 转后台的进程和 run_in_background 一样不受 MaxTimeout 限制：MaxTimeout 只管一次调用最多等多久。
 	BackgroundOnTimeout bool `yaml:"background_on_timeout"`
 	// Env 是注入到每条命令的额外环境变量。
 	Env map[string]string `yaml:"env"`
