@@ -1,0 +1,53 @@
+package audit
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/noir017/runabout/internal/config"
+	"github.com/noir017/runabout/internal/mcp"
+)
+
+// 调用方断开的命令记 client_gone，不记退出码，免得和普通非零退出混在一起。
+func TestToolCallRecordsClientGone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := New(config.Audit{Enabled: true, File: path}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.ToolCall(mcp.Principal{Subject: "tester"}, "sess", "shell", json.RawMessage(`{"command":"sleep 600"}`),
+		true, "调用方断开", 299*time.Second, &mcp.CallAudit{ClientGone: true, Truncated: mcp.Ptr(false)})
+	l.ToolCall(mcp.Principal{Subject: "tester"}, "sess", "shell", json.RawMessage(`{"command":"exit 3"}`),
+		true, "exit 3", time.Millisecond, &mcp.CallAudit{ExitCode: mcp.Ptr(3), TimedOut: mcp.Ptr(false)})
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("应有 2 条记录，得到 %d:\n%s", len(lines), raw)
+	}
+	var gone, failed map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &failed); err != nil {
+		t.Fatal(err)
+	}
+	if gone["client_gone"] != true || gone["exit_code"] != nil || gone["timed_out"] != nil {
+		t.Errorf("断开应只标 client_gone，不记退出码与超时: %v", gone)
+	}
+	if failed["client_gone"] != nil || failed["exit_code"] != float64(3) {
+		t.Errorf("普通非零退出不应标 client_gone: %v", failed)
+	}
+}

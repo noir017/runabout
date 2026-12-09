@@ -64,7 +64,8 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 支持管道、重定向、&&、for 循环等完整 bash 语法，命令在 %s -c 里执行。
 - 默认工作目录：%s；可用 workdir 指定，相对路径都相对于它。
 - %s
-- 长任务（编译、备份、压测）请设 run_in_background=true，然后用 shell_output 拉输出、shell_kill 结束。
+- 预计超过 4 分钟的命令（编译、备份、压测等）请直接用 run_in_background=true，然后用 shell_output 拉输出、
+  shell_kill 结束：网页端一次调用约 5 分钟就会被客户端或链路断开，断开时仍在前台运行的命令会被终止。
 - stdin 为空时命令的标准输入是 /dev/null，交互式命令会直接失败而不是卡住；需要喂输入就填 stdin。
 - 输出超过 %d 字节会保留头尾、省略中间。
 
@@ -100,8 +101,9 @@ func (t *shellTool) timeoutDoc() string {
 		return fmt.Sprintf("默认超时 %s，最长 %s；超时会连同子进程一起杀掉。", cfg.DefaultTimeout, cfg.MaxTimeout)
 	}
 	return fmt.Sprintf("默认超时 %s，最长 %s。超时的命令不会被杀，而是自动转为后台进程继续运行"+
-		"（返回进程 id，之后用 shell_output 取输出、shell_kill 结束）；后台进程已满时才连同子进程一起杀掉。",
-		cfg.DefaultTimeout, cfg.MaxTimeout)
+		"（返回进程 id，之后用 shell_output 取输出、shell_kill 结束），但从启动算起总时长仍以 %s 为限；"+
+		"后台进程已满时才连同子进程一起杀掉。",
+		cfg.DefaultTimeout, cfg.MaxTimeout, cfg.MaxTimeout)
 }
 
 func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -254,6 +256,16 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	}
 	if res.Detached {
 		return t.handedOffResult(handed, shown, res, target, workdir, timeout), nil
+	}
+	if res.Canceled {
+		// 不是自己的超时，而是调用方断开了（cc.Ctx 被取消）：命令没跑完，退出码没有意义。
+		t.d.Log.Warn("客户端断开，前台命令已终止", "target", target.name, "user", cc.Principal.Subject,
+			"dur", res.Duration.Round(time.Millisecond), "command", truncate(a.Command, 200))
+		r := mcp.ToolError("%s调用方在命令结束前断开了连接，命令运行 %s 后已被终止。"+
+			"预计超过 4 分钟的命令请用 run_in_background=true。",
+			label(target), res.Duration.Round(time.Millisecond))
+		r.Audit = &mcp.CallAudit{ClientGone: true, Truncated: mcp.Ptr(res.Truncated)}
+		return r, nil
 	}
 
 	var sb strings.Builder
