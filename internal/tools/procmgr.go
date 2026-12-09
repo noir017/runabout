@@ -284,3 +284,52 @@ func (p *Proc) Wait(timeout time.Duration) bool {
 		return false
 	}
 }
+
+// WaitNew 的去抖参数：有了未读输出且 newOutputQuiet 内没再增加就返回；输出一直不停时，
+// 从发现未读输出起最多再等 newOutputMaxHold，免得刷屏的进程把 wait_ms 等满。
+var (
+	newOutputQuiet   = time.Second
+	newOutputMaxHold = 5 * time.Second
+	newOutputPoll    = 100 * time.Millisecond
+)
+
+// WaitNew 是 only_new 读取前的等待：进程结束、有了未读的新输出并稳定下来、
+// 或 timeout 到期，先到先返回。agent 常用很长的 wait_ms 轮询，有输出就该尽快交给它。
+func (p *Proc) WaitNew(timeout time.Duration) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(newOutputPoll)
+	defer tick.Stop()
+	last, lastGrow := p.out.Total(), time.Now()
+	var pendingSince time.Time
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-deadline.C:
+			return
+		case now := <-tick.C:
+			total := p.out.Total()
+			if total != last {
+				last, lastGrow = total, now
+			}
+			if total <= p.readCursor() {
+				pendingSince = time.Time{}
+				continue
+			}
+			if pendingSince.IsZero() {
+				pendingSince = now
+			}
+			if now.Sub(lastGrow) >= newOutputQuiet || now.Sub(pendingSince) >= newOutputMaxHold {
+				return
+			}
+		}
+	}
+}
+
+// readCursor 返回 only_new 已读到的绝对偏移。
+func (p *Proc) readCursor() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cursor
+}

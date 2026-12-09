@@ -90,12 +90,13 @@ func (t *shellOutputTool) Definition() mcp.ToolDef {
 
 - only_new=true 只返回上一次带 only_new 的读取之后新增的部分，适合轮询长任务。
 - tail_lines 只看最后 N 行。
-- wait_ms 可以先等一会儿再读（最长 60000 毫秒），省得空轮询。`,
+- wait_ms 可以先等一会儿再读（最长 60000 毫秒），省得空轮询。进程结束会提前返回；
+  only_new=true 时有了新输出（约 1 秒内不再增加）也会提前返回，wait_ms 可以放心设大。`,
 		InputSchema: schema(map[string]any{
 			"process_id": strProp("shell 返回的后台进程 id（8 位十六进制，写唯一前缀也行）"),
 			"only_new":   boolProp("只返回自上一次带 only_new 的读取以来的新增输出"),
 			"tail_lines": intProp("只返回最后 N 行", 1, 10000),
-			"wait_ms":    intProp("读取前先等待的毫秒数（进程结束会提前返回）", 0, 60000),
+			"wait_ms":    intProp("读取前先等待的毫秒数（进程结束、或 only_new 时有了新输出会提前返回）", 0, 60000),
 		}, "process_id"),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.Ptr(true)},
 	}
@@ -110,8 +111,12 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}
-	if a.WaitMS > 0 {
-		p.Wait(time.Duration(a.WaitMS) * time.Millisecond)
+	if wait := time.Duration(a.WaitMS) * time.Millisecond; wait > 0 {
+		if a.OnlyNew {
+			p.WaitNew(wait)
+		} else {
+			p.Wait(wait)
+		}
 	}
 
 	out := p.Output()

@@ -231,6 +231,8 @@ cut、tr、dig、realpath、readlink、dirname、basename、logread。
 
 HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shell` 支持 `run_in_background=true`，
 返回进程 id，再用 `shell_output`（支持 `only_new` 增量读、`wait_ms` 先等再读）和 `shell_kill` 收尾。
+`only_new` 时 `wait_ms` 不必等满：有了新输出、约 1 秒内不再增加（输出不停时最多再攒 5 秒）就返回，
+agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 
 两个细节：
 

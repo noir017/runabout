@@ -111,3 +111,58 @@ func TestProcManagerShortIDAndFind(t *testing.T) {
 		t.Fatalf("表空时应说明没有后台进程: %v", err)
 	}
 }
+
+// only_new 的等待：有了新输出并稳定下来就返回，输出不停时最多攒 newOutputMaxHold，
+// 已经读过的输出不算新输出，没有新输出就等满。
+func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
+	q, h, poll := newOutputQuiet, newOutputMaxHold, newOutputPoll
+	newOutputQuiet, newOutputMaxHold, newOutputPoll = 200*time.Millisecond, 600*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { newOutputQuiet, newOutputMaxHold, newOutputPoll = q, h, poll })
+
+	elapsed := func(f func()) time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+
+	p := testProc("idle")
+	if d := elapsed(func() { p.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
+		t.Errorf("没有新输出应等满，只等了 %s", d)
+	}
+
+	p = testProc("burst")
+	time.AfterFunc(100*time.Millisecond, func() { p.out.Write([]byte("一段输出\n")) })
+	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d < 300*time.Millisecond || d > 2*time.Second {
+		t.Errorf("有新输出后应在安静期过后返回，用了 %s", d)
+	}
+	if got := p.TakeNew(); got != "一段输出\n" {
+		t.Errorf("应读到新输出，得到 %q", got)
+	}
+	// 上面已经读走了，不再算新输出。
+	if d := elapsed(func() { p.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
+		t.Errorf("已读过的输出不应触发提前返回，只等了 %s", d)
+	}
+
+	p = testProc("chatty")
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				p.out.Write([]byte("x"))
+			}
+		}
+	}()
+	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d > 2*time.Second {
+		t.Errorf("输出不停时最多攒 newOutputMaxHold 就该返回，用了 %s", d)
+	}
+
+	p = testProc("done")
+	time.AfterFunc(50*time.Millisecond, func() { p.markDone(0, nil) })
+	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d > time.Second {
+		t.Errorf("进程结束应立即返回，用了 %s", d)
+	}
+}

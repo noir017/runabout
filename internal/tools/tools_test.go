@@ -714,3 +714,28 @@ func TestProcTakeNewConcurrentWithTruncation(t *testing.T) {
 		t.Fatalf("用例应触发截断并跳过字节: truncated=%v skipped=%d", p.out.Truncated(), skipped)
 	}
 }
+
+// shell_output 带 only_new 时，一有新输出就提前返回，不等满 wait_ms；不带 only_new 照旧等。
+func TestShellOutputOnlyNewReturnsEarly(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	out, _ := call(t, &shellTool{d: d}, map[string]any{"command": "sleep 0.2; echo 第一行; sleep 30", "run_in_background": true})
+	id := procIDOf(out)
+	if id == "" {
+		t.Fatalf("后台启动失败:\n%s", out)
+	}
+	start := time.Now()
+	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "only_new": true, "wait_ms": 20000})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("有新输出应提前返回，用了 %s", took)
+	}
+	if !strings.Contains(out, "第一行") || !strings.Contains(out, "仍在运行") {
+		t.Errorf("应返回新输出且进程仍在运行:\n%s", out)
+	}
+
+	start = time.Now()
+	call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 1500})
+	if took := time.Since(start); took < 1400*time.Millisecond {
+		t.Errorf("不带 only_new 应照旧等满 wait_ms，只等了 %s", took)
+	}
+}
