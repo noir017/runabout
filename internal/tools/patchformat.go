@@ -269,11 +269,28 @@ func validateOps(ops []patchOp) ([]patchOp, error) {
 	return ops, nil
 }
 
+// hunkFailure 是一个没能在文件里定位的 @@ 块。
+type hunkFailure struct {
+	index    int // 1-based 序号
+	expected []string
+	header   string
+	from     int // 在原文件里的大致搜索起点
+}
+
+// maxHunkFailureDetails 是一次报错里最多展开的失败块数，其余只列序号。
+const maxHunkFailureDetails = 8
+
 // applyHunks 把若干 hunk 依次套到文件内容上，返回新内容。
 // 定位策略：先精确匹配，失败后依次放宽到"忽略行尾空白"和"忽略首尾空白"。
+//
+// 某块定位失败时不立即返回，而是跳过它继续检查后面的块，最后把所有失败块
+// 一次报出来，省得模型改一块、交一次、再撞下一块。有失败就不返回新内容，
+// 调用方据此保证整个补丁不落盘。
 func applyHunks(original string, hunks []hunk) (string, []string, error) {
-	lines := splitKeepEnding(original)
+	origLines := splitKeepEnding(original)
+	lines := append([]string(nil), origLines...)
 	var notes []string
+	var failed []hunkFailure
 	pos := 0
 
 	for hi, h := range hunks {
@@ -313,15 +330,10 @@ func applyHunks(original string, hunks []hunk) (string, []string, error) {
 
 		start, how := findBlock(lines, expected, searchFrom, h.atEOF)
 		if start < 0 {
-			actualSnippet := closestContextSnippet(lines, expected, h.header, searchFrom)
-			if actualSnippet != "" {
-				actualSnippet = "\n" + actualSnippet + "\n"
-			}
-			return "", notes, fmt.Errorf("第 %d 个 @@ 块的上下文在文件里找不到。\n"+
-				"期望匹配的内容（前 5 行）：\n%s\n%s"+
-				"请先用 read 看一眼这段的当前内容，再按实际文本重新生成补丁；"+
-				"注意上下文行要一字不差（含缩进）",
-				hi+1, indentLines(firstN(expected, 5), "  | "), actualSnippet)
+			// 前面已套上的块会让行号偏移；换算回原文件，报出的行号才能直接拿去 read。
+			from := min(max(searchFrom-(len(lines)-len(origLines)), 0), len(origLines))
+			failed = append(failed, hunkFailure{index: hi + 1, expected: expected, header: h.header, from: from})
+			continue
 		}
 		if how != "exact" {
 			notes = append(notes, fmt.Sprintf("第 %d 块以%s方式匹配（文件里的空白与补丁不完全一致）", hi+1, how))
@@ -329,7 +341,47 @@ func applyHunks(original string, hunks []hunk) (string, []string, error) {
 		lines = append(lines[:start], append(replacement, lines[start+len(expected):]...)...)
 		pos = start + len(replacement)
 	}
+	if len(failed) > 0 {
+		return "", notes, hunkFailuresError(origLines, failed, len(hunks))
+	}
 	return strings.Join(lines, "\n"), notes, nil
+}
+
+// hunkFailuresError 把所有定位失败的块汇总成一条错误：每块给出序号、期望内容的
+// 前几行，以及原文件里最接近的实际片段（带行号）。
+func hunkFailuresError(origLines []string, failed []hunkFailure, total int) error {
+	detail := func(f hunkFailure) string {
+		snippet := closestContextSnippet(origLines, f.expected, f.header, f.from)
+		if snippet != "" {
+			snippet = "\n" + snippet + "\n"
+		}
+		return fmt.Sprintf("期望匹配的内容（前 5 行）：\n%s\n%s",
+			indentLines(firstN(f.expected, 5), "  | "), snippet)
+	}
+	const tail = "注意上下文行要一字不差（含缩进）"
+	if len(failed) == 1 {
+		f := failed[0]
+		return fmt.Errorf("第 %d 个 @@ 块的上下文在文件里找不到。\n%s"+
+			"请先用 read 看一眼这段的当前内容，再按实际文本重新生成补丁；"+tail, f.index, detail(f))
+	}
+
+	idx := make([]string, len(failed))
+	for i, f := range failed {
+		idx[i] = fmt.Sprint(f.index)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "共 %d 个 @@ 块，其中 %d 个的上下文在文件里找不到（第 %s 块），其余块都能定位。\n",
+		total, len(failed), strings.Join(idx, "、"))
+	for i, f := range failed {
+		if i == maxHunkFailureDetails {
+			fmt.Fprintf(&sb, "\n其余 %d 个失败块（第 %s 块）不再逐个展开。\n",
+				len(failed)-i, strings.Join(idx[i:], "、"))
+			break
+		}
+		fmt.Fprintf(&sb, "\n【第 %d 块】%s", f.index, detail(f))
+	}
+	sb.WriteString("\n请对照上面的实际内容把这些块一次改好，再重新提交整个补丁；" + tail)
+	return fmt.Errorf("%s", sb.String())
 }
 
 // splitKeepEnding 按行切分；末尾换行不产出空行元素，拼回去时再补。

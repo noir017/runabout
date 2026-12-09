@@ -4,8 +4,11 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -73,14 +76,105 @@ func All(d *Deps) []mcp.Handler {
 }
 
 // decodeArgs 解析工具参数。为了让模型能自我纠错，错误信息里带上原始参数片段。
+// 整数字段收到数字字符串（如 limit:"200"）时按数字接受，模型常这么传。
 func decodeArgs(raw json.RawMessage, v any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
+	err := json.Unmarshal(raw, v)
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		if fixed, ok := intStringsToNumbers(raw, v); ok {
+			err = json.Unmarshal(fixed, v)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("参数格式不正确: %w（收到 %s）", err, truncate(string(raw), 300))
 	}
 	return nil
+}
+
+// intStringsToNumbers 把顶层对象里对应整数字段、内容是整数的字符串值改写成数字。
+// 没有可改的返回 false。
+func intStringsToNumbers(raw json.RawMessage, v any) (json.RawMessage, bool) {
+	intKeys := intFieldKeys(reflect.TypeOf(v))
+	if len(intKeys) == 0 {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, false
+	}
+	changed := false
+	for k, val := range obj {
+		var s string
+		if len(val) == 0 || val[0] != '"' || json.Unmarshal(val, &s) != nil {
+			continue
+		}
+		signed, ok := intKeys[strings.ToLower(k)] // encoding/json 匹配键名不分大小写
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if signed {
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				continue
+			}
+			obj[k] = json.RawMessage(strconv.FormatInt(n, 10))
+		} else {
+			n, err := strconv.ParseUint(s, 10, 64)
+			if err != nil {
+				continue
+			}
+			obj[k] = json.RawMessage(strconv.FormatUint(n, 10))
+		}
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	fixed, err := json.Marshal(obj)
+	return fixed, err == nil
+}
+
+// intFieldKeys 列出结构体（含内嵌结构体）里整数类型字段的 JSON 键名（小写），
+// 值表示是否有符号。
+func intFieldKeys(t reflect.Type) map[string]bool {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	keys := map[string]bool{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" || (!f.IsExported() && !f.Anonymous) {
+			continue
+		}
+		ft := f.Type
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			for k, signed := range intFieldKeys(ft) {
+				keys[k] = signed
+			}
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		switch ft.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			keys[strings.ToLower(name)] = true
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			keys[strings.ToLower(name)] = false
+		}
+	}
+	return keys
 }
 
 // ---------- JSON Schema 小工具 ----------

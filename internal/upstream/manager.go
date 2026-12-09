@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -274,10 +276,14 @@ func (m *Manager) Call(ctx context.Context, upstreamName, tool string, args json
 	if !ep.allowed[tool] {
 		return nil, fmt.Errorf("工具 %s 不在上游 %s 的白名单里", tool, upstreamName)
 	}
-	cctx, cancel := context.WithTimeout(ctx, ep.cfg.Timeout)
-	defer cancel()
-
-	raw, err := ep.client.CallTool(cctx, tool, args)
+	raw, timedOut, err := ep.callOnce(ctx, tool, args)
+	if err != nil && ctx.Err() == nil && ep.retrySafe(tool) && transientCallError(err, timedOut) {
+		m.log.Warn("上游调用遇到连接错误，重试一次", "upstream", ep.cfg.Name, "tool", tool, "err", err)
+		raw, _, err = ep.callOnce(ctx, tool, args)
+		if err != nil {
+			err = fmt.Errorf("%w（已重试一次）", err)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +299,33 @@ func (m *Manager) Call(ctx context.Context, upstreamName, tool string, args json
 	res.Content = parsed.Content
 	res.IsError = parsed.IsError
 	return res, nil
+}
+
+// callOnce 带单次超时调用一次上游；timedOut 表示是这次自己的超时到了（调用方没取消）。
+func (ep *endpoint) callOnce(ctx context.Context, tool string, args json.RawMessage) (json.RawMessage, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, ep.cfg.Timeout)
+	defer cancel()
+	raw, err := ep.client.CallTool(cctx, tool, args)
+	timedOut := err != nil && ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded)
+	return raw, timedOut, err
+}
+
+// retrySafe 报告这个工具能否在连接故障后重发：只认配置里显式标了 idempotent: true 的。
+// read_only 不算——它常被用来免掉客户端的确认弹窗，标了的工具未必真没有副作用，
+// 重发可能把一次写操作做两遍。
+func (ep *endpoint) retrySafe(tool string) bool {
+	ov, ok := ep.cfg.ToolAnnotations[tool]
+	return ok && ov.IdempotentHint != nil && *ov.IdempotentHint
+}
+
+// transientCallError 报告上游调用失败是否属于连接层的偶发故障：连接被重置、
+// 对端提前断开（EOF），或 SSE 流读到一半超时。上游返回的业务错误、HTTP 状态码错误、
+// 鉴权失败等重发也没用，不在此列。
+func transientCallError(err error, timedOut bool) bool {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return timedOut && errors.Is(err, errSSERead)
 }
 
 // Instructions 汇总开启了 instructions 且已握手成功的上游说明。
