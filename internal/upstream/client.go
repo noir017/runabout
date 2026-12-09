@@ -386,7 +386,7 @@ func (c *Client) post(ctx context.Context, payload []byte, sid, proto string) (*
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		// 标准库的 *url.Error 会把完整 URL 拼进错误；这里只保留安全的地址。
-		return nil, fmt.Errorf("连接上游 %s 失败: %v", c.safeURL, stripURLError(err))
+		return nil, fmt.Errorf("连接上游 %s 失败: %w", c.safeURL, stripURLError(err))
 	}
 	return resp, nil
 }
@@ -501,15 +501,19 @@ func readSSE(r io.Reader, id int64, limit int64) (json.RawMessage, int64, error)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, total, fmt.Errorf("读取 SSE 响应失败: %w", err)
+		return nil, total, fmt.Errorf("%w: %w", errSSERead, err)
 	}
 	if raw, ok, err := matchEvent(data, id); err != nil {
 		return nil, total, err
 	} else if ok {
 		return raw, total, nil
 	}
-	return nil, total, fmt.Errorf("SSE 响应里没有找到对应的 JSON-RPC 结果")
+	// 流在给出结果前就结束了，和连接被提前关闭是一回事。
+	return nil, total, fmt.Errorf("SSE 响应里没有找到对应的 JSON-RPC 结果（%w）", io.ErrUnexpectedEOF)
 }
+
+// errSSERead 标记读 SSE 流途中出的错（含读到一半超时）。
+var errSSERead = errors.New("读取 SSE 响应失败")
 
 func matchEvent(data []string, id int64) (json.RawMessage, bool, error) {
 	if len(data) == 0 {

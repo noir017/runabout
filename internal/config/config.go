@@ -71,6 +71,7 @@ type Upstream struct {
 
 // UpstreamToolAnnotations 用于在配置里按工具覆写 MCP ToolAnnotations 提示。
 // 未填写的字段保持 nil/空字符串，合并时保留上游原值。
+// IdempotentHint 为 true 的工具，调用遇到连接重置/EOF/SSE 超时会自动重发一次。
 type UpstreamToolAnnotations struct {
 	Title           string `yaml:"title,omitempty"`
 	ReadOnlyHint    *bool  `yaml:"read_only,omitempty"`

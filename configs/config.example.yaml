@@ -289,7 +289,7 @@ upstreams: []
 #      list_items:
 #        read_only: true
 #        destructive: false
-#        idempotent: true
+#        idempotent: true               # 标了 idempotent: true 的，遇连接重置/EOF/SSE 超时自动重发一次
 #    refresh_interval: 10m              # 工具列表刷新间隔，默认 10m
 #    timeout: 60s                       # 单次上游请求超时，默认 60s
 #    instructions: false                # 是否把上游 initialize 的说明追加到 runabout 说明里
