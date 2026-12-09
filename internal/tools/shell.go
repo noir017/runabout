@@ -293,6 +293,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		sb.WriteString("\n")
 		sb.WriteString(section("stderr", res.Stderr))
 	}
+	sb.WriteString(exitHint(res.ExitCode))
 
 	meta := map[string]any{
 		"exit_code":   res.ExitCode,
@@ -311,6 +312,15 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 			ExitCode: mcp.Ptr(res.ExitCode), TimedOut: mcp.Ptr(res.TimedOut), Truncated: mcp.Ptr(res.Truncated),
 		},
 	}).WithStructured(meta), nil
+}
+
+// exitHint 是按退出码追加在命令输出末尾的提示，没有可说的返回空串。
+// 127 是 shell 找不到命令：agent 常照搬别的机器上的工具，提醒它换用目标机器已有的。
+func exitHint(code int) string {
+	if code == 127 {
+		return "\n\n⚠️ 目标机器上没有这个命令（exit 127），请换用该机器已有的工具。"
+	}
+	return ""
 }
 
 func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targetInfo, workdir string) (*mcp.CallToolResult, error) {

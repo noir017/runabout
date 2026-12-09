@@ -138,6 +138,9 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	}
 	sb.WriteString("\n")
 	sb.WriteString(section("output", out))
+	if !running {
+		sb.WriteString(exitHint(code))
+	}
 
 	meta := map[string]any{
 		"process_id": p.ID, "running": running, "exit_code": code,

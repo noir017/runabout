@@ -410,6 +410,35 @@ func TestShellDangerousCommandBlocked(t *testing.T) {
 	}
 }
 
+// 退出码 127（找不到命令）时在输出末尾提示换用目标机器已有的工具；前台与后台都要有。
+func TestShellCommandNotFoundHint(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	sh := &shellTool{d: d}
+	const hint = "目标机器上没有这个命令（exit 127）"
+
+	out, isErr := call(t, sh, map[string]any{"command": "no-such-command-for-test"})
+	if !isErr || !strings.Contains(out, hint) {
+		t.Errorf("exit 127 应提示没有这个命令:\n%s", out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "请换用该机器已有的工具。") {
+		t.Errorf("提示应在输出末尾:\n%s", out)
+	}
+	if out, _ := call(t, sh, map[string]any{"command": "exit 3"}); strings.Contains(out, hint) {
+		t.Errorf("其他非零退出不应提示:\n%s", out)
+	}
+
+	out, _ = call(t, sh, map[string]any{"command": "no-such-command-for-test", "run_in_background": true})
+	id := procIDOf(out)
+	if id == "" {
+		t.Fatalf("后台启动失败:\n%s", out)
+	}
+	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 3000})
+	if !strings.Contains(out, "exit_code=127") || !strings.Contains(out, hint) {
+		t.Errorf("后台进程以 127 结束时 shell_output 也应提示:\n%s", out)
+	}
+}
+
 // ---------- 辅助 ----------
 
 var procIDRE = regexp.MustCompile(`进程 id: ([0-9a-f]{8})`)
