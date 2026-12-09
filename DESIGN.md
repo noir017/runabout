@@ -258,6 +258,10 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 ## 8. 传输层细节
 
 - `POST /mcp` 提交消息、`GET /mcp` 开 SSE 下行流、`DELETE /mcp` 结束会话，符合 Streamable HTTP。
+- **关会话的 `DELETE` 可以不带令牌**，前提是带着一个现存会话的 `Mcp-Session-Id`：有些客户端
+  （如 Gemini）关会话时不带 `Authorization`，401 掉只会刷日志、会话白等到 TTL 才回收。
+  这种请求只能删掉指名的那个会话，不读请求体、不执行任何方法，最坏结果是该客户端要重新 initialize。
+  没有会话 id、会话不存在、或别的方法，照旧要令牌。
 - **会话默认宽松**：规范要求客户端回传 `Mcp-Session-Id`，但实际客户端不一定照做。
   找不到会话时默认隐式补一个（`strict_sessions: false`），确定客户端规范的话可以打开严格模式。
 - **Origin 校验**只在请求带 `Origin` 时生效（防 DNS rebinding）；非浏览器客户端不带该头，不受影响。

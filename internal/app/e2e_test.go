@@ -1281,3 +1281,70 @@ func TestShellAuditFields(t *testing.T) {
 		t.Errorf("转后台应记 backgrounded 与进程 id，不记退出码: %v", bg)
 	}
 }
+
+// TestTokenlessSessionClose 钉住 DELETE /mcp 免令牌的边界：只有带着现存会话 id 的 DELETE
+// 能不带令牌，而且只能关掉这个会话；同一个会话 id 拿去做别的、或会话不存在，照旧 401。
+func TestTokenlessSessionClose(t *testing.T) {
+	h := newHarnessWith(t, func(cfg *config.Config) { cfg.Server.StrictSessions = true })
+	h.authorize()
+	h.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "test-client", "version": "1.0"}})
+	sid := h.sessionID
+	if sid == "" {
+		t.Fatal("initialize 没有返回会话 id")
+	}
+
+	send := func(method, session, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, h.base+"/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if session != "" {
+			req.Header.Set("Mcp-Session-Id", session)
+		}
+		resp, err := h.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 会话 id 不是令牌：拿它做别的照旧 401。
+	if code := send(http.MethodPost, sid, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); code != http.StatusUnauthorized {
+		t.Errorf("不带令牌的 POST 必须 401，实际 %d", code)
+	}
+	if code := send(http.MethodDelete, "", ""); code != http.StatusUnauthorized {
+		t.Errorf("不带会话 id 的 DELETE 必须 401，实际 %d", code)
+	}
+	if code := send(http.MethodDelete, "sess_0123456789abcdef0123456789abcdef", ""); code != http.StatusUnauthorized {
+		t.Errorf("会话不存在的 DELETE 必须 401，实际 %d", code)
+	}
+
+	if code := send(http.MethodDelete, sid, ""); code != http.StatusNoContent {
+		t.Fatalf("带现存会话 id 的 DELETE 应能不带令牌关会话，实际 %d", code)
+	}
+	if code := send(http.MethodDelete, sid, ""); code != http.StatusUnauthorized {
+		t.Errorf("会话关掉后再 DELETE 应照旧 401，实际 %d", code)
+	}
+	// 会话确实被关掉了：带令牌继续用这个 id 要求重新 initialize。
+	req, _ := http.NewRequest(http.MethodPost, h.base+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+h.token)
+	req.Header.Set("Mcp-Session-Id", sid)
+	resp, err := h.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("会话关掉后应要求重新 initialize（404），实际 %d", resp.StatusCode)
+	}
+
+	for _, line := range strings.Split(h.logs.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "method=DELETE") {
+			t.Errorf("不带令牌关会话不应打 WARN: %s", line)
+		}
+	}
+}
