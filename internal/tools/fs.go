@@ -101,7 +101,11 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil
 		}
-		return mcp.ToolError("%s无法访问 %s：%v", label(target), abs, err), nil
+		msg := fmt.Sprintf("%s无法访问 %s：%v", label(target), abs, err)
+		if hint := missingFileHint(cc.Ctx, t.d, target, guard, abs, err); hint != "" {
+			msg += "\n" + hint
+		}
+		return mcp.ToolError("%s", msg), nil
 	}
 	if st.IsDir {
 		return mcp.ToolError("%s%s 是目录，请用 list_dir", label(target), abs), nil
