@@ -37,7 +37,7 @@ func newTestFleet(t *testing.T, hosts ...config.FleetHost) (*Fleet, string) {
 		ProbeTimeout: 2 * time.Second,
 		Hosts:        hosts,
 	}
-	return New(cfg, "/bin/bash", nil), stub
+	return New(cfg, config.ShellCfg{Path: "/bin/bash"}), stub
 }
 
 func TestBuildRemoteCommand(t *testing.T) {
@@ -69,7 +69,7 @@ func TestBuildRemoteCommandExpandsHome(t *testing.T) {
 }
 
 func TestLocalRun(t *testing.T) {
-	f := New(config.Fleet{}, "/bin/bash", nil)
+	f := New(config.Fleet{}, config.ShellCfg{Path: "/bin/bash"})
 	dir := t.TempDir()
 	res, err := f.Run(context.Background(), Spec{
 		Target: "local", Command: "pwd; echo err >&2; exit 3", Workdir: dir,
@@ -123,7 +123,7 @@ func TestSSHConnectError(t *testing.T) {
 	f := New(config.Fleet{
 		SSHCommand: []string{path},
 		Hosts:      []config.FleetHost{{Name: "web1"}},
-	}, "/bin/bash", nil)
+	}, config.ShellCfg{Path: "/bin/bash"})
 	_, err := f.Run(context.Background(), Spec{Target: "web1", Command: "true"})
 	var ce *ConnectError
 	if !errors.As(err, &ce) {
@@ -242,7 +242,7 @@ func TestSSHPassesShellEnvToLocalProcess(t *testing.T) {
 	f := New(config.Fleet{
 		SSHCommand: []string{stub},
 		Hosts:      []config.FleetHost{{Name: "web1"}},
-	}, "/bin/bash", map[string]string{"STUB_LOG": logFile})
+	}, config.ShellCfg{Path: "/bin/bash", Env: map[string]string{"STUB_LOG": logFile}})
 	if _, err := f.Run(context.Background(), Spec{Target: "web1", Command: "true"}); err != nil {
 		t.Fatal(err)
 	}
@@ -258,13 +258,52 @@ func TestSSHPassesShellEnvToLocalProcess(t *testing.T) {
 	}
 }
 
+// 从 runabout 自身环境继承来的会话令牌不能传给子进程；显式配置和调用方传入的照常生效。
+func TestChildEnvStripsInheritedPrefixes(t *testing.T) {
+	t.Setenv("RBTEST_SESS_TOKEN", "leaked")
+	t.Setenv("RBTEST_KEEP", "kept")
+	stub := stubSSH(t)
+	f := New(config.Fleet{
+		SSHCommand:    []string{stub},
+		Hosts:         []config.FleetHost{{Name: "web1"}},
+		ApprovalCheck: `test -z "$RBTEST_SESS_TOKEN"`,
+	}, config.ShellCfg{
+		Path:             "/bin/bash",
+		Env:              map[string]string{"RBTEST_SESS_CONFIGURED": "cfg"},
+		EnvStripPrefixes: []string{"RBTEST_SESS_"},
+	})
+	// 本机命令与 ssh 本地进程（桩脚本在本机执行远端命令，继承的就是 ssh 进程的环境）。
+	for _, target := range []string{"local", "web1"} {
+		res, err := f.Run(context.Background(), Spec{
+			Target: target, Command: "env", Env: map[string]string{"RBTEST_SESS_CALLER": "caller"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(res.Stdout, "RBTEST_SESS_TOKEN") {
+			t.Errorf("[%s] 继承来的会话令牌不应传给子进程:\n%s", target, res.Stdout)
+		}
+		for _, want := range []string{"RBTEST_KEEP=kept", "RBTEST_SESS_CONFIGURED=cfg"} {
+			if !strings.Contains(res.Stdout, want) {
+				t.Errorf("[%s] 应保留 %s:\n%s", target, want, res.Stdout)
+			}
+		}
+		if target == "local" && !strings.Contains(res.Stdout, "RBTEST_SESS_CALLER=caller") {
+			t.Errorf("调用方显式传入的 env 应保留:\n%s", res.Stdout)
+		}
+	}
+	if !f.ApprovalAllowed(context.Background(), "web1") {
+		t.Error("approval_check 也不应继承被剔除的变量")
+	}
+}
+
 func TestApprovalCheck(t *testing.T) {
 	dir := t.TempDir()
 	flag := filepath.Join(dir, "ok")
 	f := New(config.Fleet{
 		ApprovalCheck: "test -f " + flag,
 		Hosts:         []config.FleetHost{{Name: "nas", Approval: true}},
-	}, "/bin/bash", nil)
+	}, config.ShellCfg{Path: "/bin/bash"})
 	if f.ApprovalAllowed(context.Background(), "nas") {
 		t.Error("标记文件不存在时不应视为已授权")
 	}
@@ -283,7 +322,7 @@ func TestFleetExposeLocalFalse(t *testing.T) {
 		f := New(config.Fleet{
 			ExposeLocal: &noLocal,
 			Hosts:       []config.FleetHost{{Name: "web1"}},
-		}, "/bin/bash", nil)
+		}, config.ShellCfg{Path: "/bin/bash"})
 		if !f.Enabled() {
 			t.Fatal("只有一台远端机且关闭 local 时，Enabled 仍应为 true")
 		}
@@ -309,7 +348,7 @@ func TestFleetExposeLocalFalse(t *testing.T) {
 			ExposeLocal:   &noLocal,
 			DefaultTarget: "web1",
 			Hosts:         []config.FleetHost{{Name: "web1"}, {Name: "web2"}},
-		}, "/bin/bash", nil)
+		}, config.ShellCfg{Path: "/bin/bash"})
 		h, ok := f.Lookup("")
 		if !ok || h.Name != "web1" {
 			t.Fatalf("空 target 应命中默认远端 web1，得到 ok=%v host=%+v", ok, h)
@@ -357,7 +396,7 @@ if [ "$n" -eq 1 ]; then
 fi
 cat
 `)
-	s := NewSSH([]string{script}, nil)
+	s := NewSSH([]string{script}, nil, nil)
 	s.keyRaceBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
 
 	res, err := s.Run(context.Background(), Spec{
@@ -382,7 +421,7 @@ echo 'identity_sign: private key /tmp/test-key contents do not match public' >&2
 echo 'user@web1: Permission denied (publickey).' >&2
 exit 255
 `)
-	s := NewSSH([]string{script}, nil)
+	s := NewSSH([]string{script}, nil, nil)
 	s.keyRaceBackoffs = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
 
 	_, err := s.Run(context.Background(), Spec{SSH: "web1", Command: "true"})
@@ -431,7 +470,7 @@ func TestSSHRetryBoundaries(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			script, countFile := writeCountingSSH(t, tc.body)
-			s := NewSSH([]string{script}, nil)
+			s := NewSSH([]string{script}, nil, nil)
 			s.keyRaceBackoffs = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
 
 			_, err := s.Run(context.Background(), Spec{SSH: "web1", Command: "non-idempotent-cmd"})
@@ -453,7 +492,7 @@ echo 'identity_sign: private key /tmp/test-key contents do not match public' >&2
 echo 'user@web1: Permission denied (publickey).' >&2
 exit 255
 `)
-	s := NewSSH([]string{script}, nil)
+	s := NewSSH([]string{script}, nil, nil)
 	s.keyRaceBackoffs = []time.Duration{5 * time.Second, 5 * time.Second}
 
 	ctx := withTimeout(t, 80*time.Millisecond)

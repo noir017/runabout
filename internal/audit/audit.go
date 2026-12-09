@@ -34,9 +34,15 @@ type Record struct {
 	Command  string          `json:"command,omitempty"`
 	Workdir  string          `json:"workdir,omitempty"`
 	ExitCode *int            `json:"exit_code,omitempty"`
-	IsError  bool            `json:"is_error,omitempty"`
-	Message  string          `json:"message,omitempty"`
-	DurMS    int64           `json:"dur_ms,omitempty"`
+	// 以下几项只有执行类工具（shell、query）会填。
+	TimedOut     *bool  `json:"timed_out,omitempty"`
+	Truncated    *bool  `json:"truncated,omitempty"`
+	Backgrounded bool   `json:"backgrounded,omitempty"`
+	ProcessID    string `json:"process_id,omitempty"`
+	ClientGone   bool   `json:"client_gone,omitempty"`
+	IsError      bool   `json:"is_error,omitempty"`
+	Message      string `json:"message,omitempty"`
+	DurMS        int64  `json:"dur_ms,omitempty"`
 }
 
 // Logger 是审计日志写入器，并发安全。
@@ -96,11 +102,15 @@ func (l *Logger) Write(r Record) {
 
 // ToolCall 实现 mcp.Auditor。
 func (l *Logger) ToolCall(p mcp.Principal, session, tool string, args json.RawMessage,
-	isError bool, errMsg string, dur time.Duration) {
+	isError bool, errMsg string, dur time.Duration, extra *mcp.CallAudit) {
 	r := Record{
 		Event: "tool_call", User: p.Subject, ClientID: p.ClientID, AuthMode: p.Method,
 		Session: session, Tool: tool, Target: targetFromArgs(args), ArgsLen: len(args),
 		IsError: isError, Message: errMsg, DurMS: dur.Milliseconds(),
+	}
+	if extra != nil {
+		r.ExitCode, r.TimedOut, r.Truncated = extra.ExitCode, extra.TimedOut, extra.Truncated
+		r.Backgrounded, r.ProcessID, r.ClientGone = extra.Backgrounded, extra.ProcessID, extra.ClientGone
 	}
 	if l.cfg.LogArgs && len(args) > 0 {
 		if l.cfg.MaxArgs > 0 && len(args) > l.cfg.MaxArgs {

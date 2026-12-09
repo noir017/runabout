@@ -76,14 +76,16 @@ type ContextualHandler interface {
 	DefinitionFor(p Principal) ToolDef
 }
 
-// Auditor 接收工具调用审计事件。
+// Auditor 接收工具调用审计事件。extra 是工具附带的执行细节，多数工具为 nil。
 type Auditor interface {
-	ToolCall(p Principal, session, tool string, args json.RawMessage, isError bool, errMsg string, dur time.Duration)
+	ToolCall(p Principal, session, tool string, args json.RawMessage, isError bool, errMsg string,
+		dur time.Duration, extra *CallAudit)
 }
 
 type nopAuditor struct{}
 
-func (nopAuditor) ToolCall(Principal, string, string, json.RawMessage, bool, string, time.Duration) {}
+func (nopAuditor) ToolCall(Principal, string, string, json.RawMessage, bool, string, time.Duration, *CallAudit) {
+}
 
 // Server 持有工具注册表并负责 JSON-RPC 方法分发。
 type Server struct {
@@ -285,7 +287,11 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		errMsg = truncate(res.Content[0].Text, 300)
 	}
 	isErr := err != nil || (res != nil && res.IsError)
-	s.auditor.ToolCall(cc.Principal, sessionID, p.Name, args, isErr, errMsg, dur)
+	var extra *CallAudit
+	if res != nil {
+		extra = res.Audit
+	}
+	s.auditor.ToolCall(cc.Principal, sessionID, p.Name, args, isErr, errMsg, dur, extra)
 
 	if err != nil {
 		// 协议层错误（参数非法等）用 JSON-RPC error；其余按 isError 回给模型。

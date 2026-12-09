@@ -265,10 +265,19 @@ type ShellCfg struct {
 	MaxTimeout     time.Duration `yaml:"max_timeout"`
 	DefaultWorkdir string        `yaml:"default_workdir"`
 	MaxOutputBytes int           `yaml:"max_output_bytes"`
-	// MaxBackground 限制同时存活的后台进程数。
+	// MaxBackground 限制同时运行的后台进程数。
 	MaxBackground int `yaml:"max_background"`
+	// BackgroundOnTimeout 为 true（默认）时，前台命令超时不杀，而是转成后台进程继续跑，
+	// 返回进程 id 供 shell_output / shell_kill 使用；后台进程已满时照旧杀掉。
+	// 转后台的进程和 run_in_background 一样不受 MaxTimeout 限制：MaxTimeout 只管一次调用最多等多久。
+	BackgroundOnTimeout bool `yaml:"background_on_timeout"`
 	// Env 是注入到每条命令的额外环境变量。
 	Env map[string]string `yaml:"env"`
+	// EnvStripPrefixes 列出不从 runabout 自身环境传给子进程（本机命令、ssh 进程、
+	// approval_check）的变量名前缀。runabout 若是在某个 agent 会话里被重启的，会继承
+	// 那个会话的令牌，再传给命令里调用的 CLI 就会拿着失效令牌报错。
+	// 只作用于继承来的变量，Env 与调用方显式传入的 env 不受影响；写 [] 表示不剔除。
+	EnvStripPrefixes []string `yaml:"env_strip_prefixes"`
 }
 
 type FSCfg struct {
@@ -397,6 +406,10 @@ func Default() *Config {
 				MaxTimeout:     time.Hour,
 				MaxOutputBytes: 200_000,
 				MaxBackground:  16,
+				// 网页端常不传 timeout_ms，被默认超时杀掉的长命令只能从头再跑一遍。
+				BackgroundOnTimeout: true,
+				// 会话级令牌（轮次令牌、远端 CLI 入口）只属于启动 runabout 的那个会话。
+				EnvStripPrefixes: []string{"FLEETHERD_", "TALKCODE_"},
 			},
 			FS: FSCfg{
 				MaxReadBytes:        4 << 20,
@@ -536,6 +549,14 @@ func (c *Config) Normalize() error {
 	if c.Tools.Shell.MaxTimeout < c.Tools.Shell.DefaultTimeout {
 		c.Tools.Shell.MaxTimeout = c.Tools.Shell.DefaultTimeout
 	}
+	// 空前缀会匹配所有变量（连 PATH 都剔掉），只当写错了忽略。
+	prefixes := c.Tools.Shell.EnvStripPrefixes[:0:0]
+	for _, p := range c.Tools.Shell.EnvStripPrefixes {
+		if p = strings.TrimSpace(p); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	c.Tools.Shell.EnvStripPrefixes = prefixes
 	if c.Tools.FS.MaxImageSourceBytes <= 0 {
 		c.Tools.FS.MaxImageSourceBytes = 32 << 20
 	}

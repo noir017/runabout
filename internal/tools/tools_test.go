@@ -354,8 +354,11 @@ func TestShellForegroundAndBackground(t *testing.T) {
 		t.Errorf("stdout 与 stderr 都应展示:\n%s", out)
 	}
 
+	// 关掉超时转后台时，超时照旧杀掉并明确标注。
+	d.Cfg.Tools.Shell.BackgroundOnTimeout = false
 	out, isErr = call(t, sh, map[string]any{"command": "sleep 5", "timeout_ms": 300})
-	if !isErr || !strings.Contains(out, "超时") {
+	d.Cfg.Tools.Shell.BackgroundOnTimeout = true
+	if !isErr || !strings.Contains(out, "超时") || !strings.Contains(out, "已被终止") {
 		t.Errorf("超时应被明确标注:\n%s", out)
 	}
 
@@ -380,12 +383,7 @@ func TestShellForegroundAndBackground(t *testing.T) {
 	if isErr {
 		t.Fatalf("后台启动失败: %s", out)
 	}
-	var procID string
-	for _, field := range strings.Fields(out) {
-		if strings.HasPrefix(field, "proc_") {
-			procID = field
-		}
-	}
+	procID := procIDOf(out)
 	if procID == "" {
 		t.Fatalf("没有拿到后台进程 id:\n%s", out)
 	}
@@ -412,7 +410,46 @@ func TestShellDangerousCommandBlocked(t *testing.T) {
 	}
 }
 
+// 退出码 127（找不到命令）时在输出末尾提示换用目标机器已有的工具；前台与后台都要有。
+func TestShellCommandNotFoundHint(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	sh := &shellTool{d: d}
+	const hint = "目标机器上没有这个命令（exit 127）"
+
+	out, isErr := call(t, sh, map[string]any{"command": "no-such-command-for-test"})
+	if !isErr || !strings.Contains(out, hint) {
+		t.Errorf("exit 127 应提示没有这个命令:\n%s", out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "请换用该机器已有的工具。") {
+		t.Errorf("提示应在输出末尾:\n%s", out)
+	}
+	if out, _ := call(t, sh, map[string]any{"command": "exit 3"}); strings.Contains(out, hint) {
+		t.Errorf("其他非零退出不应提示:\n%s", out)
+	}
+
+	out, _ = call(t, sh, map[string]any{"command": "no-such-command-for-test", "run_in_background": true})
+	id := procIDOf(out)
+	if id == "" {
+		t.Fatalf("后台启动失败:\n%s", out)
+	}
+	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 3000})
+	if !strings.Contains(out, "exit_code=127") || !strings.Contains(out, hint) {
+		t.Errorf("后台进程以 127 结束时 shell_output 也应提示:\n%s", out)
+	}
+}
+
 // ---------- 辅助 ----------
+
+var procIDRE = regexp.MustCompile(`进程 id: ([0-9a-f]{8})`)
+
+// procIDOf 从 shell 的返回文本里取后台进程 id。
+func procIDOf(out string) string {
+	if m := procIDRE.FindStringSubmatch(out); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()
@@ -675,5 +712,30 @@ func TestProcTakeNewConcurrentWithTruncation(t *testing.T) {
 	}
 	if !p.out.Truncated() || skipped == 0 {
 		t.Fatalf("用例应触发截断并跳过字节: truncated=%v skipped=%d", p.out.Truncated(), skipped)
+	}
+}
+
+// shell_output 带 only_new 时，一有新输出就提前返回，不等满 wait_ms；不带 only_new 照旧等。
+func TestShellOutputOnlyNewReturnsEarly(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	out, _ := call(t, &shellTool{d: d}, map[string]any{"command": "sleep 0.2; echo 第一行; sleep 30", "run_in_background": true})
+	id := procIDOf(out)
+	if id == "" {
+		t.Fatalf("后台启动失败:\n%s", out)
+	}
+	start := time.Now()
+	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "only_new": true, "wait_ms": 20000})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("有新输出应提前返回，用了 %s", took)
+	}
+	if !strings.Contains(out, "第一行") || !strings.Contains(out, "仍在运行") {
+		t.Errorf("应返回新输出且进程仍在运行:\n%s", out)
+	}
+
+	start = time.Now()
+	call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 1500})
+	if took := time.Since(start); took < 1400*time.Millisecond {
+		t.Errorf("不带 only_new 应照旧等满 wait_ms，只等了 %s", took)
 	}
 }

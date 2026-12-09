@@ -16,6 +16,12 @@ import (
 // 握手包只有一两百字节，超过这个量的一定不是，不必把整个 body 读进内存。
 const initProbeLimit = 64 << 10
 
+// sessionCloser 由 MCP 传输层（mcp.HTTPTransport）实现：报告请求是不是在关闭一个现存会话。
+// Protect 包着的 handler 实现了它，才会放行不带令牌的关会话请求。
+type sessionCloser interface {
+	IsSessionClose(r *http.Request) bool
+}
+
 // Protect 是资源服务器侧的 Bearer 校验中间件。
 //
 // 关键细节：401 必须带上 WWW-Authenticate: Bearer resource_metadata="…"。
@@ -44,6 +50,15 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 			if s.cfg.Auth.AllowUnauthenticatedInitialize && isHandshake(r) {
 				next.ServeHTTP(w, mcp.RequestWithPrincipal(r, mcp.Principal{
 					Subject: "anonymous", Method: "anon-handshake",
+				}))
+				return
+			}
+			// 关会话的 DELETE：有些客户端（如 Gemini）关会话时不带令牌，401 掉只会刷日志，
+			// 会话还得等 TTL 才回收。下游确认这是在关闭一个现存会话才放行；这种请求只能
+			// 删掉请求头指名的那个会话，不执行任何方法。会话不存在照旧 401。
+			if sc, ok := next.(sessionCloser); ok && sc.IsSessionClose(r) {
+				next.ServeHTTP(w, mcp.RequestWithPrincipal(r, mcp.Principal{
+					Subject: "anonymous", Method: "session-close",
 				}))
 				return
 			}

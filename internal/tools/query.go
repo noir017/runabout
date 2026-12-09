@@ -91,5 +91,6 @@ func (t *queryTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 	if timeout > cfg.MaxTimeout {
 		timeout = cfg.MaxTimeout
 	}
-	return sh.runForeground(cc, shellArgs{Command: a.Command}, target, workdir, timeout)
+	// query 是一次性只读查询（常见 tail -f 取一段），超时照旧结束，不转后台。
+	return sh.runForeground(cc, shellArgs{Command: a.Command}, target, workdir, timeout, fgOpts{})
 }

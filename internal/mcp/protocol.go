@@ -140,8 +140,23 @@ type CallToolResult struct {
 	Content           []Content `json:"content"`
 	StructuredContent any       `json:"structuredContent,omitempty"`
 	IsError           bool      `json:"isError,omitempty"`
+	// Audit 是只写进审计日志、不发给客户端的执行细节。
+	Audit *CallAudit `json:"-"`
 	// raw 非空时按上游原始 JSON 序列化，用于透传场景保留未知字段与内容块。
 	raw json.RawMessage
+}
+
+// CallAudit 是执行类工具（shell、query）附带给审计日志的结果细节，
+// 让成功的调用也能看出退出码、是否超时、是否转了后台。
+type CallAudit struct {
+	ExitCode  *int
+	TimedOut  *bool
+	Truncated *bool
+	// Backgrounded 表示前台命令超时后转成了后台进程，ProcessID 是它的 id。
+	Backgrounded bool
+	ProcessID    string
+	// ClientGone 表示调用方在命令结束前断开了，命令随之被终止。
+	ClientGone bool
 }
 
 // RawResult 用上游返回的原始 JSON 作为序列化结果。Content 与 IsError 仍会
