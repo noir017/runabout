@@ -97,6 +97,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		return nil, fmt.Errorf("加载 shell 策略失败: %w", err)
 	}
 	upMgr := upstream.New(cfg.Upstreams, log)
+	projMCP := upstream.NewProjectPool(cfg.ProjectMCP, log)
 	deps := &tools.Deps{
 		Cfg:       cfg,
 		Paths:     policy.NewPathGuard(cfg.Policy, cfg.Tools.Shell.DefaultWorkdir),
@@ -106,6 +107,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		Procs:     tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
 		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell),
 		Upstreams: upMgr,
+		ProjectMCP: projMCP,
 		Log:       log,
 	}
 	if iu := cfg.Tools.FS.ImageURL; iu.Enabled {
@@ -125,8 +127,12 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 	mcpSrv.Register(tools.All(deps)...)
 	// 工具集合已注册；后台立即拉取上游定义并按周期刷新。
 	upMgr.Start()
+	projMCP.Start()
 	if len(cfg.Upstreams) > 0 {
 		log.Info("上游 MCP 透传已启用", "upstreams", len(cfg.Upstreams))
+	}
+	if cfg.ProjectMCP.Enabled {
+		log.Info("项目 MCP 动态代理已启用", "roots", len(cfg.ProjectMCP.AllowedRoots), "allow_stdio", cfg.ProjectMCP.AllowStdio)
 	}
 
 	transport := mcp.NewHTTPTransport(mcpSrv, mcp.HTTPOptions{
@@ -169,6 +175,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		Tools:   mcpSrv.ToolNames(),
 		Close: func() {
 			upMgr.Close()
+			projMCP.Close()
 			if deps.Media != nil {
 				deps.Media.Close()
 			}

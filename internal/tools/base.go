@@ -33,6 +33,8 @@ type Deps struct {
 	Fleet   *fleet.Fleet
 	// Upstreams 是可选的上游 MCP 透传管理器；未配置 upstreams 时为 nil。
 	Upstreams *upstream.Manager
+	// ProjectMCP 是可选的按目录 .mcp.json 动态代理连接池；未启用时为 nil。
+	ProjectMCP *upstream.ProjectPool
 	// Media 是可选的临时媒体仓库；仅 tools.fs.image_url.enabled 时非 nil，
 	// 此时 read 才暴露 image_url 参数。
 	Media *media.Store
@@ -64,6 +66,9 @@ func All(d *Deps) []mcp.Handler {
 	}
 	candidates = append(candidates, extensionTools(d)...)
 	candidates = append(candidates, upstreamTools(d)...)
+	if d.ProjectMCP != nil {
+		candidates = append(candidates, &projectMCPTool{d: d})
+	}
 	out := make([]mcp.Handler, 0, len(candidates))
 	for _, h := range candidates {
 		if d.Cfg.IsToolDisabled(h.Definition().Name) {

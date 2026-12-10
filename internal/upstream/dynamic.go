@@ -1,0 +1,524 @@
+package upstream
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/noir017/runabout/internal/config"
+	"github.com/noir017/runabout/internal/mcp"
+)
+
+const (
+	// maxMCPJSONBytes 限制单个 .mcp.json 文件的最大体积，防止误读超大文件。
+	maxMCPJSONBytes = 256 << 10
+	// maxProjectMCPWalk 限制向上查找 .mcp.json 的最大目录层数。
+	maxProjectMCPWalk = 32
+)
+
+// ProjectServerInfo 是 .mcp.json 中单个 MCP 服务的脱敏摘要。
+type ProjectServerInfo struct {
+	Name      string `json:"name"`
+	Transport string `json:"transport"`        // "http" 或 "stdio"
+	Target    string `json:"target,omitempty"` // HTTP 为脱敏 URL，stdio 为可执行文件名
+	Allowed   bool   `json:"allowed"`          // 当前配置是否允许调用（如 allow_stdio=false 时 stdio 为 false）
+	Reason    string `json:"reason,omitempty"` // 不允许或配置不合法时的说明
+}
+
+type projectMCPFile struct {
+	MCPServers map[string]projectMCPServer `json:"mcpServers"`
+}
+
+type projectMCPServer struct {
+	Type    string            `json:"type"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env"`
+	Cwd     string            `json:"cwd"`
+}
+
+type dynamicEntry struct {
+	client   client
+	hash     string
+	lastUsed time.Time
+}
+
+// ProjectPool 按项目目录 .mcp.json 动态创建并缓存 MCP 客户端，
+// 文件内容变化时自动重建，空闲超过 idle_ttl 后自动回收。
+type ProjectPool struct {
+	cfg   config.ProjectMCP
+	roots []string // 已解析 symlink 后的白名单根目录
+	log   *slog.Logger
+
+	mu      sync.Mutex
+	entries map[string]*dynamicEntry // key: mcpJSONPath + "\x00" + serverName
+
+	startOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+// NewProjectPool 构造动态项目 MCP 连接池。未启用时返回 nil。
+func NewProjectPool(cfg config.ProjectMCP, log *slog.Logger) *ProjectPool {
+	if !cfg.Enabled {
+		return nil
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	if cfg.IdleTTL <= 0 {
+		cfg.IdleTTL = 15 * time.Minute
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 60 * time.Second
+	}
+	roots := make([]string, 0, len(cfg.AllowedRoots))
+	for _, r := range cfg.AllowedRoots {
+		r = filepath.Clean(r)
+		if realR, err := filepath.EvalSymlinks(r); err == nil {
+			roots = append(roots, filepath.Clean(realR))
+		} else {
+			roots = append(roots, r)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ProjectPool{
+		cfg:     cfg,
+		roots:   roots,
+		log:     log,
+		entries: map[string]*dynamicEntry{},
+		ctx:     ctx,
+		cancel:  cancel,
+	}
+}
+
+// Start 启动空闲连接回收协程。
+func (p *ProjectPool) Start() {
+	if p == nil {
+		return
+	}
+	p.startOnce.Do(func() {
+		interval := p.cfg.IdleTTL / 2
+		if interval > time.Minute {
+			interval = time.Minute
+		}
+		if interval < time.Second {
+			interval = time.Second
+		}
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-p.ctx.Done():
+					return
+				case <-t.C:
+					p.evictIdle(time.Now())
+				}
+			}
+		}()
+	})
+}
+
+// Close 停止回收协程并关闭所有已缓存的动态连接。
+func (p *ProjectPool) Close() {
+	if p == nil {
+		return
+	}
+	p.cancel()
+	p.wg.Wait()
+	p.mu.Lock()
+	entries := p.entries
+	p.entries = map[string]*dynamicEntry{}
+	p.mu.Unlock()
+	for _, e := range entries {
+		e.client.Close()
+	}
+}
+
+func (p *ProjectPool) evictIdle(now time.Time) {
+	var stale []client
+	p.mu.Lock()
+	for k, e := range p.entries {
+		if now.Sub(e.lastUsed) >= p.cfg.IdleTTL {
+			stale = append(stale, e.client)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+	for _, c := range stale {
+		c.Close()
+	}
+}
+
+// Servers 列出 workdir 对应 .mcp.json 中的所有 MCP 服务摘要（已脱敏）。
+func (p *ProjectPool) Servers(workdir string) (string, []ProjectServerInfo, error) {
+	mcpPath, cfgFile, _, err := p.loadMCPFile(workdir)
+	if err != nil {
+		return "", nil, err
+	}
+	names := make([]string, 0, len(cfgFile.MCPServers))
+	for name := range cfgFile.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]ProjectServerInfo, 0, len(names))
+	for _, name := range names {
+		srv := cfgFile.MCPServers[name]
+		out = append(out, p.describeServer(name, srv))
+	}
+	return mcpPath, out, nil
+}
+
+// ListTools 拉取指定项目 MCP 服务的工具列表。
+func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string) (ToolList, error) {
+	cli, err := p.getClient(workdir, server)
+	if err != nil {
+		return ToolList{}, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+	defer cancel()
+	return cli.ListTools(cctx)
+}
+
+// CallTool 调用指定项目 MCP 服务的工具并原样返回 CallToolResult。
+func (p *ProjectPool) CallTool(ctx context.Context, workdir, server, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	cli, err := p.getClient(workdir, server)
+	if err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+	defer cancel()
+	raw, err := cli.CallTool(cctx, tool, args)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Content []mcp.Content `json:"content"`
+		IsError bool          `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("上游结果不是合法的 CallToolResult: %w", err)
+	}
+	res := mcp.RawResult(raw)
+	res.Content = parsed.Content
+	res.IsError = parsed.IsError
+	return res, nil
+}
+
+func (p *ProjectPool) describeServer(name string, srv projectMCPServer) ProjectServerInfo {
+	transport := detectTransport(srv)
+	info := ProjectServerInfo{Name: name, Transport: transport, Allowed: true}
+	switch transport {
+	case "http":
+		info.Target = redactURL(strings.TrimSpace(srv.URL))
+		if err := validateProjectHTTPURL(strings.TrimSpace(srv.URL)); err != nil {
+			info.Allowed = false
+			info.Reason = err.Error()
+		}
+	case "stdio":
+		info.Target = filepath.Base(strings.TrimSpace(srv.Command))
+		if !p.cfg.AllowStdio {
+			info.Allowed = false
+			info.Reason = "project_mcp.allow_stdio 未开启"
+		} else if strings.TrimSpace(srv.Command) == "" {
+			info.Allowed = false
+			info.Reason = "command 为空"
+		}
+	default:
+		info.Allowed = false
+		info.Reason = fmt.Sprintf("不支持的传输类型 %q", srv.Type)
+	}
+	return info
+}
+
+func (p *ProjectPool) getClient(workdir, server string) (client, error) {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return nil, fmt.Errorf("server 不能为空")
+	}
+	mcpPath, cfgFile, fileHash, err := p.loadMCPFile(workdir)
+	if err != nil {
+		return nil, err
+	}
+	srv, ok := cfgFile.MCPServers[server]
+	if !ok {
+		avail := make([]string, 0, len(cfgFile.MCPServers))
+		for k := range cfgFile.MCPServers {
+			avail = append(avail, k)
+		}
+		sort.Strings(avail)
+		return nil, fmt.Errorf("%s 中不存在 server %q（可用：%s）", mcpPath, server, strings.Join(avail, ", "))
+	}
+
+	key := mcpPath + "\x00" + server
+	now := time.Now()
+	p.mu.Lock()
+	if e, exists := p.entries[key]; exists && e.hash == fileHash {
+		e.lastUsed = now
+		cli := e.client
+		p.mu.Unlock()
+		return cli, nil
+	}
+	p.mu.Unlock()
+
+	cli, err := p.buildClient(filepath.Dir(mcpPath), server, srv)
+	if err != nil {
+		return nil, err
+	}
+
+	var old client
+	p.mu.Lock()
+	if prev, exists := p.entries[key]; exists {
+		if prev.hash == fileHash {
+			// 并发竞争时已有协程建好了同一版本的客户端，复用它并关掉刚建的。
+			prev.lastUsed = now
+			existing := prev.client
+			p.mu.Unlock()
+			cli.Close()
+			return existing, nil
+		}
+		old = prev.client
+	}
+	p.entries[key] = &dynamicEntry{client: cli, hash: fileHash, lastUsed: now}
+	p.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	return cli, nil
+}
+
+func (p *ProjectPool) buildClient(mcpDir, server string, srv projectMCPServer) (client, error) {
+	transport := detectTransport(srv)
+	switch transport {
+	case "http":
+		rawURL := strings.TrimSpace(expandEnvValue(srv.URL))
+		if err := validateProjectHTTPURL(rawURL); err != nil {
+			return nil, fmt.Errorf("server %q: %w", server, err)
+		}
+		headers := make(map[string]string, len(srv.Headers))
+		for k, v := range srv.Headers {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			headers[k] = expandEnvValue(v)
+		}
+		upCfg := config.Upstream{
+			Name:    "project:" + server,
+			URL:     rawURL,
+			Headers: headers,
+			Timeout: p.cfg.Timeout,
+		}
+		return NewClient(upCfg), nil
+
+	case "stdio":
+		if !p.cfg.AllowStdio {
+			return nil, fmt.Errorf("server %q 使用 stdio 传输，但 project_mcp.allow_stdio 未开启", server)
+		}
+		cmdName := strings.TrimSpace(expandEnvValue(srv.Command))
+		if cmdName == "" {
+			return nil, fmt.Errorf("server %q 的 command 不能为空", server)
+		}
+		argv := make([]string, 0, 1+len(srv.Args))
+		argv = append(argv, cmdName)
+		for _, a := range srv.Args {
+			argv = append(argv, expandEnvValue(a))
+		}
+		env := make(map[string]string, len(srv.Env))
+		for k, v := range srv.Env {
+			env[k] = expandEnvValue(v)
+		}
+		cwd := mcpDir
+		if strings.TrimSpace(srv.Cwd) != "" {
+			resolvedCwd, err := p.resolveAllowedDir(expandEnvValue(srv.Cwd))
+			if err != nil {
+				return nil, fmt.Errorf("server %q 的 cwd 不允许: %w", server, err)
+			}
+			cwd = resolvedCwd
+		}
+		upCfg := config.Upstream{
+			Name:    "project:" + server,
+			Command: argv,
+			Env:     env,
+			Workdir: cwd,
+			Timeout: p.cfg.Timeout,
+		}
+		return newStdioClient(upCfg, p.log), nil
+
+	default:
+		return nil, fmt.Errorf("server %q 使用了不支持的传输类型 %q", server, srv.Type)
+	}
+}
+
+// loadMCPFile 校验 workdir 在白名单根目录下，查找并解析 .mcp.json。
+func (p *ProjectPool) loadMCPFile(workdir string) (string, projectMCPFile, string, error) {
+	realDir, err := p.resolveAllowedDir(workdir)
+	if err != nil {
+		return "", projectMCPFile{}, "", err
+	}
+	mcpPath, err := p.findMCPJSON(realDir)
+	if err != nil {
+		return "", projectMCPFile{}, "", err
+	}
+	realMCP, err := filepath.EvalSymlinks(mcpPath)
+	if err != nil {
+		return "", projectMCPFile{}, "", fmt.Errorf("无法解析 %s: %w", mcpPath, err)
+	}
+	if !p.isUnderAllowedRoot(realMCP) {
+		return "", projectMCPFile{}, "", fmt.Errorf("%s 指向白名单目录之外，已拒绝", mcpPath)
+	}
+	f, err := os.Open(realMCP)
+	if err != nil {
+		return "", projectMCPFile{}, "", fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxMCPJSONBytes+1))
+	if err != nil {
+		return "", projectMCPFile{}, "", fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
+	}
+	if len(data) > maxMCPJSONBytes {
+		return "", projectMCPFile{}, "", fmt.Errorf("%s 超过 %d 字节上限", mcpPath, maxMCPJSONBytes)
+	}
+	var parsed projectMCPFile
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", projectMCPFile{}, "", fmt.Errorf("解析 %s 失败: %w", mcpPath, err)
+	}
+	sum := sha256.Sum256(data)
+	return realMCP, parsed, hex.EncodeToString(sum[:]), nil
+}
+
+func (p *ProjectPool) resolveAllowedDir(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", fmt.Errorf("workdir 不能为空")
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", fmt.Errorf("无法展开 ~")
+		}
+		dir = filepath.Join(home, strings.TrimPrefix(dir, "~"))
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("workdir 必须是绝对路径，当前为 %q", raw)
+	}
+	realDir, err := filepath.EvalSymlinks(filepath.Clean(dir))
+	if err != nil {
+		return "", fmt.Errorf("workdir 不存在或无法访问: %w", err)
+	}
+	st, err := os.Stat(realDir)
+	if err != nil || !st.IsDir() {
+		return "", fmt.Errorf("workdir %q 不是目录", raw)
+	}
+	if !p.isUnderAllowedRoot(realDir) {
+		return "", fmt.Errorf("workdir %q 不在 project_mcp.allowed_roots 白名单内", raw)
+	}
+	return realDir, nil
+}
+
+func (p *ProjectPool) isUnderAllowedRoot(absPath string) bool {
+	absPath = filepath.Clean(absPath)
+	for _, root := range p.roots {
+		rel, err := filepath.Rel(root, absPath)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+// findMCPJSON 从 dir 向上查找 .mcp.json，停在 .git 根目录或白名单根目录边界。
+func (p *ProjectPool) findMCPJSON(dir string) (string, error) {
+	cur := filepath.Clean(dir)
+	for i := 0; i < maxProjectMCPWalk; i++ {
+		if !p.isUnderAllowedRoot(cur) {
+			break
+		}
+		cand := filepath.Join(cur, ".mcp.json")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand, nil
+		}
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", fmt.Errorf("在 %s 及其项目根目录下未找到 .mcp.json", dir)
+}
+
+func detectTransport(srv projectMCPServer) string {
+	t := strings.ToLower(strings.TrimSpace(srv.Type))
+	switch t {
+	case "http", "streamable-http", "streamable_http":
+		return "http"
+	case "stdio":
+		return "stdio"
+	case "":
+		if strings.TrimSpace(srv.URL) != "" {
+			return "http"
+		}
+		if strings.TrimSpace(srv.Command) != "" {
+			return "stdio"
+		}
+		return ""
+	default:
+		return t
+	}
+}
+
+func validateProjectHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("url 必须是 http(s) 绝对地址")
+	}
+	if u.User != nil {
+		return fmt.Errorf("url 不能包含 userinfo 凭据")
+	}
+	return nil
+}
+
+var envRefRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+
+func expandEnvValue(s string) string {
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	return envRefRE.ReplaceAllStringFunc(s, func(match string) string {
+		m := envRefRE.FindStringSubmatch(match)
+		if len(m) < 2 {
+			return match
+		}
+		if val, ok := os.LookupEnv(m[1]); ok && val != "" {
+			return val
+		}
+		if len(m) >= 3 && strings.Contains(match, ":-") {
+			return m[2]
+		}
+		return match
+	})
+}

@@ -97,6 +97,7 @@ type Client struct {
 	url      string
 	safeURL  string
 	tokenEnv string
+	headers  map[string]string
 	hc       *http.Client
 
 	// allowed 是配置里的工具白名单，用于判断超限工具是否需要上报给 Manager。
@@ -126,10 +127,18 @@ func NewClient(cfg config.Upstream) *Client {
 	for _, name := range cfg.Tools {
 		allowed[name] = true
 	}
+	var hdrs map[string]string
+	if len(cfg.Headers) > 0 {
+		hdrs = make(map[string]string, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			hdrs[k] = v
+		}
+	}
 	return &Client{
 		url:            cfg.URL,
 		safeURL:        redactURL(cfg.URL),
 		tokenEnv:       cfg.TokenEnv,
+		headers:        hdrs,
 		hc:             &http.Client{},
 		allowed:        allowed,
 		listPageLimit:  maxToolsListPageBytes,
@@ -374,6 +383,9 @@ func (c *Client) post(ctx context.Context, payload []byte, sid, proto string) (*
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}

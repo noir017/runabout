@@ -31,6 +31,22 @@ type Config struct {
 	Extensions Extensions `yaml:"extensions,omitempty"`
 	// Upstreams 是可选的上游 MCP 透传配置。空列表表示关闭（默认）。
 	Upstreams []Upstream `yaml:"upstreams,omitempty"`
+	// ProjectMCP 配置按项目目录 .mcp.json 动态代理的 project_mcp 元工具。默认关闭。
+	ProjectMCP ProjectMCP `yaml:"project_mcp,omitempty"`
+}
+
+// ProjectMCP 配置按项目目录 .mcp.json 动态代理的元工具（project_mcp）。
+// 默认关闭；启用后只允许读取 allowed_roots 白名单目录树下的 .mcp.json。
+type ProjectMCP struct {
+	Enabled bool `yaml:"enabled"`
+	// AllowedRoots 允许读取 .mcp.json 的根目录白名单（绝对路径或 ~/...）。
+	AllowedRoots []string `yaml:"allowed_roots,omitempty"`
+	// AllowStdio 是否允许启动 .mcp.json 中声明的 stdio 子进程，默认 false。
+	AllowStdio bool `yaml:"allow_stdio,omitempty"`
+	// IdleTTL 空闲连接自动关闭回收的时间，默认 15m。
+	IdleTTL time.Duration `yaml:"idle_ttl,omitempty"`
+	// Timeout 单次请求（含 list/call）的超时，默认 60s。
+	Timeout time.Duration `yaml:"timeout,omitempty"`
 }
 
 // Upstream 是一个上游 MCP 服务（Streamable HTTP 或 stdio 子进程）。启用后，
@@ -53,6 +69,9 @@ type Upstream struct {
 	// TokenEnv 是存放 Bearer 令牌的环境变量名；留空表示不带鉴权。
 	// 只用于 HTTP 上游；配置文件里永远不写明文令牌。
 	TokenEnv string `yaml:"token_env,omitempty"`
+	// Headers 是仅供内部动态客户端（如 project_mcp）注入的附加 HTTP 请求头；
+	// 不参与 YAML 配置解析，静态 upstreams 仍只能通过 token_env 传令牌。
+	Headers map[string]string `yaml:"-"`
 	// Prefix 是暴露给客户端的工具名前缀，最终名字为 <prefix>_<工具名>。
 	Prefix string `yaml:"prefix"`
 	// Tools 是允许透传的上游工具白名单，必填。白名单之外的工具不会被暴露。
@@ -597,6 +616,9 @@ func (c *Config) Normalize() error {
 	if err := c.normalizeUpstreams(); err != nil {
 		return err
 	}
+	if err := c.normalizeProjectMCP(); err != nil {
+		return err
+	}
 	// 服务自身的数据目录永远不允许被文件工具改写，否则 agent 可以自签令牌。
 	c.Policy.WriteDenyPaths = append(c.Policy.WriteDenyPaths,
 		c.Server.DataDir, filepath.Join(c.Server.DataDir, "**"))
@@ -795,6 +817,7 @@ var reservedToolNames = map[string]bool{
 	"shell": true, "shell_output": true, "shell_kill": true, "shell_list": true,
 	"read": true, "write": true, "apply_patch": true, "search": true, "glob": true,
 	"list_dir": true, "servers": true, "query": true, "skill": true, "fleetherd_task": true,
+	"project_mcp": true,
 }
 
 // normalizeUpstreams 校验上游 MCP 透传配置并补齐默认值。
@@ -921,6 +944,51 @@ func (c *Config) normalizeUpstreams() error {
 			u.Timeout = 60 * time.Second
 		}
 	}
+	return nil
+}
+
+// normalizeProjectMCP 补齐 project_mcp 默认值并校验根目录白名单。
+func (c *Config) normalizeProjectMCP() error {
+	pm := &c.ProjectMCP
+	if pm.IdleTTL <= 0 {
+		pm.IdleTTL = 15 * time.Minute
+	}
+	if pm.Timeout <= 0 {
+		pm.Timeout = 60 * time.Second
+	}
+	if !pm.Enabled {
+		return nil
+	}
+	if len(pm.AllowedRoots) == 0 {
+		return fmt.Errorf("project_mcp.enabled 为 true 时必须配置 project_mcp.allowed_roots 白名单")
+	}
+	home, _ := os.UserHomeDir()
+	cleaned := make([]string, 0, len(pm.AllowedRoots))
+	seen := map[string]bool{}
+	for i, raw := range pm.AllowedRoots {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if p == "~" || strings.HasPrefix(p, "~/") {
+			if home == "" {
+				return fmt.Errorf("project_mcp.allowed_roots[%d] 无法展开 ~（未找到用户主目录）", i)
+			}
+			p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("project_mcp.allowed_roots[%d] 必须是绝对路径或 ~/...，当前为 %q", i, raw)
+		}
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			cleaned = append(cleaned, p)
+		}
+	}
+	if len(cleaned) == 0 {
+		return fmt.Errorf("project_mcp.enabled 为 true 时必须配置有效的 project_mcp.allowed_roots")
+	}
+	pm.AllowedRoots = cleaned
 	return nil
 }
 
