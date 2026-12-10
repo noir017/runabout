@@ -130,20 +130,21 @@ func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
 		t.Errorf("没有新输出应等满，只等了 %s", d)
 	}
 
-	p = testProc("burst")
-	time.AfterFunc(100*time.Millisecond, func() { p.out.Write([]byte("一段输出\n")) })
-	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d < 300*time.Millisecond || d > 2*time.Second {
+	burst := testProc("burst")
+	time.AfterFunc(100*time.Millisecond, func() { burst.out.Write([]byte("一段输出\n")) })
+	if d := elapsed(func() { burst.WaitNew(5 * time.Second) }); d < 300*time.Millisecond || d > 2*time.Second {
 		t.Errorf("有新输出后应在安静期过后返回，用了 %s", d)
 	}
-	if got := p.TakeNew(); got != "一段输出\n" {
+	if got := burst.TakeNew(); got != "一段输出\n" {
 		t.Errorf("应读到新输出，得到 %q", got)
 	}
 	// 上面已经读走了，不再算新输出。
-	if d := elapsed(func() { p.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
+	if d := elapsed(func() { burst.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
 		t.Errorf("已读过的输出不应触发提前返回，只等了 %s", d)
 	}
 
-	p = testProc("chatty")
+	// 每段用自己的变量：后台写入的协程要是捕获共用的 p，p 换成下一段的对象时就会数据竞争。
+	chatty := testProc("chatty")
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -152,17 +153,17 @@ func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
 			case <-stop:
 				return
 			case <-time.After(50 * time.Millisecond):
-				p.out.Write([]byte("x"))
+				chatty.out.Write([]byte("x"))
 			}
 		}
 	}()
-	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d > 2*time.Second {
+	if d := elapsed(func() { chatty.WaitNew(5 * time.Second) }); d > 2*time.Second {
 		t.Errorf("输出不停时最多攒 newOutputMaxHold 就该返回，用了 %s", d)
 	}
 
-	p = testProc("done")
-	time.AfterFunc(50*time.Millisecond, func() { p.markDone(0, nil) })
-	if d := elapsed(func() { p.WaitNew(5 * time.Second) }); d > time.Second {
+	done := testProc("done")
+	time.AfterFunc(50*time.Millisecond, func() { done.markDone(0, nil) })
+	if d := elapsed(func() { done.WaitNew(5 * time.Second) }); d > time.Second {
 		t.Errorf("进程结束应立即返回，用了 %s", d)
 	}
 }
