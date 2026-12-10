@@ -797,7 +797,7 @@ func (c *Config) normalizeExtensions() error {
 			return fmt.Errorf("extensions.fleetherd_task.target 指向未知机器 %q", ft.Target)
 		}
 		// 安全不变量：启用 fleetherd_task 时强制将 web_bridge_dir 纳入全局 deny_paths，
-		// 防止模型通过 read / search / apply_patch / shell 重定向直读明文 token。
+		// 防止模型通过 read / search / edit / apply_patch / shell 重定向直读明文 token。
 		pat := strings.TrimRight(ft.WebBridgeDir, "/") + "/**"
 		c.Policy.DenyPaths = append(c.Policy.DenyPaths, pat)
 	}
@@ -815,7 +815,7 @@ var (
 // 仍可能撞上（例如 prefix=shell、tool=output），启动前直接拒绝。
 var reservedToolNames = map[string]bool{
 	"shell": true, "shell_output": true, "shell_kill": true, "shell_list": true,
-	"read": true, "write": true, "apply_patch": true, "search": true, "glob": true,
+	"read": true, "write": true, "edit": true, "apply_patch": true, "search": true, "glob": true,
 	"list_dir": true, "servers": true, "query": true, "skill": true, "fleetherd_task": true,
 	"project_mcp": true,
 }

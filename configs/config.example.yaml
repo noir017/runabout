@@ -76,7 +76,7 @@ auth:
   #    allowed_targets: ["uniagent"]
 
 tools:
-  # 想下线某些工具就填名字，例如 ["write"] 只保留 apply_patch 改文件。
+  # 想下线某些工具就填名字，例如 ["edit"] 只保留 apply_patch 改文件。
   disabled: []
 
   # 只读查询工具。默认关闭。

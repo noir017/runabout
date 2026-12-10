@@ -35,7 +35,7 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 	return mcp.ToolDef{
 		Name:  "apply_patch",
 		Title: "按补丁修改文件",
-		Description: `用补丁信封精确修改文件，是改动已有文件的首选方式（比 write 安全：只动指定位置，不会覆盖没读过的内容）。
+		Description: `用补丁信封精确修改文件：一次改多处、改多个文件、新建、删除或重命名都用它，全部成功才落盘。只改一处时用 edit 更省事。
 
 补丁格式（不带行号，靠上下文定位）：
 

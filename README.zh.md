@@ -41,7 +41,7 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 
 ## 核心工具
 
-默认 MCP 工具面板限制为 **7 个工具**；配了 `fleet.hosts` 才会加上 `servers`。源码中仍可能保留一些旧实现，但它们默认不会暴露给 MCP 客户端。
+默认 MCP 工具面板限制为 **8 个工具**；配了 `fleet.hosts` 才会加上 `servers`。源码中仍可能保留一些旧实现，但它们默认不会暴露给 MCP 客户端。
 
 | 工具 | 用途 |
 |---|---|
@@ -50,7 +50,8 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 | `shell_kill` | 向后台任务发送信号并终止任务。 |
 | `servers` | 配了机群时：查看一台或全部机器的负载、内存、根分区、容器和失败的 systemd 单元。 |
 | `read` | 读取文件，提供行号并限制输出大小。 |
-| `apply_patch` | 使用精确的上下文补丁修改文件，而不是整体覆盖文件。 |
+| `edit` | 把文件里一段原文换成新文本（str_replace 式）；`old_string` 留空则新建文件。 |
+| `apply_patch` | 使用精确的上下文补丁一次改多处或多个文件，而不是整体覆盖文件。 |
 | `search` | 使用正则表达式搜索文件内容。 |
 | `glob` | 根据 glob 模式查找文件，并限制结果数量。 |
 
@@ -59,8 +60,8 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 ```text
 发现 → 检查 → 编辑 → 执行 → 观察
  │      │      │      │      │
- glob   read   patch  shell  output
- search
+ glob   read   edit   shell  output
+ search        patch
 ```
 
 `write`、`list_dir` 和 `shell_list` 在源码中仍可能保留，用于实现内部功能或其他场景，但默认不会出现在 MCP 工具列表中。这样可以减少模型的选择空间，并避免多个工具提供重复能力。
@@ -83,7 +84,7 @@ fleet:
       approval: true
 ```
 
-每台机器可以配 `workdir`，相对路径按它解析；不配就是远端登录用户的家目录。配了 `hosts` 之后会加上 `servers`，`shell`、`read`、`search`、`glob`、`apply_patch` 都会多一个 `target` 参数，enum 列出全部机器名和本机；不配时没有 `target`，行为和单机版有两处有意差异：`shell` 的 `structuredContent` 不再重复放 stdout 和 stderr；`read`、`search`、`glob` 补全了只读 annotations。`servers` 会并行探测所有机器（结果缓存 30 秒），带 `target` 时返回单台详情。
+每台机器可以配 `workdir`，相对路径按它解析；不配就是远端登录用户的家目录。配了 `hosts` 之后会加上 `servers`，`shell`、`read`、`search`、`glob`、`edit`、`apply_patch` 都会多一个 `target` 参数，enum 列出全部机器名和本机；不配时没有 `target`，行为和单机版有两处有意差异：`shell` 的 `structuredContent` 不再重复放 stdout 和 stderr；`read`、`search`、`glob` 补全了只读 annotations。`servers` 会并行探测所有机器（结果缓存 30 秒），带 `target` 时返回单台详情。
 
 本机在 `target` 里默认叫 `local`。runabout 直接装在某台机器上、而客户端原来是经 ssh 操作这台机器时，可以用 `local_name` 沿用原来的名字（`local_desc` 是它在 `servers` 里的说明），客户端写的 `target` 不用改；`local` 仍作为本机的别名被接受，配置里写 `local` 的地方（`default_target`、`allowed_targets`、`target_deny_paths`、扩展的 `target`）也一样。
 

@@ -1,5 +1,5 @@
 // Package tools 实现暴露给 agent 的基础工具集：shell、文件读写、
-// apply_patch、search、glob、list_dir。
+// edit、apply_patch、search、glob、list_dir。
 package tools
 
 import (
@@ -47,13 +47,14 @@ type Deps struct {
 // All 按配置构造全部启用的工具。
 func All(d *Deps) []mcp.Handler {
 	candidates := []mcp.Handler{
-		// 默认只暴露 7 个核心 Agent 工具；配了 fleet.hosts 再加 servers。
+		// 默认只暴露 8 个核心 Agent 工具；配了 fleet.hosts 再加 servers。
 		// write / list_dir / shell_list 保留实现，但不进入 MCP tool surface，
 		// 避免重复能力增加模型的选择负担。
 		&shellTool{d: d},
 		&shellOutputTool{d: d},
 		&shellKillTool{d: d},
 		&readTool{d: d, sem: make(chan struct{}, imageConcurrency(d.Cfg))},
+		&editTool{d: d},
 		&applyPatchTool{d: d},
 		&searchTool{d: d},
 		&globTool{d: d},

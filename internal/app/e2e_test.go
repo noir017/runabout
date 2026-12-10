@@ -493,7 +493,7 @@ func TestFullFlow(t *testing.T) {
 			t.Errorf("工具 %v 缺少描述或 schema", td["name"])
 		}
 	}
-	for _, want := range []string{"shell", "read", "apply_patch", "search", "glob", "shell_output", "shell_kill"} {
+	for _, want := range []string{"shell", "read", "edit", "apply_patch", "search", "glob", "shell_output", "shell_kill"} {
 		if !names[want] {
 			t.Errorf("工具列表里缺少 %s（实际: %v）", want, names)
 		}

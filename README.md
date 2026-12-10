@@ -41,7 +41,7 @@ The important security boundary is the process identity. If runabout runs as `ro
 
 ## Core tools
 
-The default MCP surface is limited to **7 tools**. `servers` is added only when `fleet.hosts` is configured. Some older implementations still exist in the source tree, but they are not exposed by default.
+The default MCP surface is limited to **8 tools**. `servers` is added only when `fleet.hosts` is configured. Some older implementations still exist in the source tree, but they are not exposed by default.
 
 | Tool | Purpose |
 |---|---|
@@ -50,14 +50,15 @@ The default MCP surface is limited to **7 tools**. `servers` is added only when 
 | `shell_kill` | Send a signal to a background job and terminate it. |
 | `servers` | With fleet configured: probe one machine or all machines (load, memory, root disk, containers, failed units). |
 | `read` | Read files, with line numbers and bounded output. |
-| `apply_patch` | Make precise, context-aware file changes without replacing an entire file. |
+| `edit` | Replace an exact snippet of a file with new text (str_replace style); an empty `old_string` creates a file. |
+| `apply_patch` | Make precise, context-aware file changes across several places or files without replacing an entire file. |
 | `search` | Search file contents using regular expressions. |
 | `glob` | Find files by glob pattern, with bounded results. |
 
 This split is intentional:
 
 - `shell` handles actions that are inherently command-oriented.
-- `read` + `apply_patch` provide a safer file-editing workflow than an unrestricted file writer.
+- `read` + `edit` / `apply_patch` provide a safer file-editing workflow than an unrestricted file writer. `edit` is the format most non-OpenAI models are trained on; `apply_patch` covers multi-place, multi-file, rename and delete changes atomically.
 - `search` + `glob` give the agent codebase navigation without adding separate directory/listing tools.
 - `shell_output` + `shell_kill` complete the lifecycle for long-running commands.
 
@@ -81,7 +82,7 @@ fleet:
       approval: true
 ```
 
-Each host can set `workdir`; relative paths on that host resolve there, and without it they resolve to the remote user's home. With `hosts` non-empty, `servers` is added and `shell`, `read`, `search`, `glob`, `apply_patch` gain a `target` parameter whose enum lists the machines plus the local host. Without it, no `target` appears and behavior matches the single-machine version, with two intentional differences: `shell` no longer duplicates stdout/stderr in `structuredContent`, and `read`, `search`, `glob` now carry complete read-only annotations. `servers` probes all hosts in parallel (30-second cache) or returns one host's snapshot.
+Each host can set `workdir`; relative paths on that host resolve there, and without it they resolve to the remote user's home. With `hosts` non-empty, `servers` is added and `shell`, `read`, `search`, `glob`, `edit`, `apply_patch` gain a `target` parameter whose enum lists the machines plus the local host. Without it, no `target` appears and behavior matches the single-machine version, with two intentional differences: `shell` no longer duplicates stdout/stderr in `structuredContent`, and `read`, `search`, `glob` now carry complete read-only annotations. `servers` probes all hosts in parallel (30-second cache) or returns one host's snapshot.
 
 The local host is called `local` in `target` by default. When runabout is installed directly on a machine that clients used to reach over ssh, set `local_name` to that machine's name (and `local_desc` for its `servers` description) so clients keep using the same `target`; `local` stays accepted as an alias, including where the config says `local` (`default_target`, `allowed_targets`, `target_deny_paths`, extension `target`).
 

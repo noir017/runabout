@@ -58,7 +58,7 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 	return mcp.ToolDef{
 		Name:  "read",
 		Title: "读取文件",
-		Description: fmt.Sprintf(`读取文件内容，默认带行号输出（形如 "  12\t代码"），便于随后用 apply_patch 精确改动。
+		Description: fmt.Sprintf(`读取文件内容，默认带行号输出（形如 "  12\t代码"），便于随后用 edit / apply_patch 精确改动（抄原文时去掉行号）。
 
 - 默认从第 1 行起最多 %d 行；大文件请用 offset/limit 分段读。
 - 单行超过 %d 字符会被截断。
@@ -272,7 +272,7 @@ func (t *writeTool) Definition() mcp.ToolDef {
 		Title: "写入文件",
 		Description: `把内容整体写入文件（不存在则创建，存在则覆盖）。
 
-- 改动已有文件请优先用 apply_patch：它按上下文定位、只动该动的地方，不会把没读过的内容覆盖掉。
+- 改动已有文件请优先用 edit 或 apply_patch：只动该动的地方，不会把没读过的内容覆盖掉。
 - write 适合新建文件、或明确要整体替换的场景。
 - append=true 追加而不是覆盖。
 - 写入采用"临时文件 + 原子替换"，中途失败不会留下半个文件。`,

@@ -24,7 +24,7 @@ cmd/runabout        CLI：serve / hash-password / gen-token / check-policy
   └── internal/app         装配：把各层拼成一个 http.Handler（Build 可被测试直接调用）
         ├── internal/auth      OAuth 2.1 授权服务器 + Bearer 校验中间件
         ├── internal/mcp       JSON-RPC 消息层、工具注册表、Streamable HTTP 传输
-        ├── internal/tools     7 个默认 MCP 工具 + 配 fleet 时的 servers（另有 3 个保留实现但默认不暴露）
+        ├── internal/tools     8 个默认 MCP 工具 + 配 fleet 时的 servers（另有 3 个保留实现但默认不暴露）
         ├── internal/fleet     机群执行层：本机 / ssh Runner，远端文件读写
         ├── internal/imaging   读图前的缩放、重编码与可选视觉描述
         ├── internal/media     内存临时媒体仓库与 /media/<token> 下载端点（可选）
@@ -189,6 +189,20 @@ OpenAI 兼容的 `/chat/completions` 接口：启用后 `read` 除了 image 块�
 失败信息刻意写得可操作：上下文找不到时打印期望匹配的前 5 行，并明确让模型"先 read 确认再重试"。
 对已存在的文件用 `Add File` 会提示改用 `Update File` 或 `write`。这些都有测试守着。
 
+### 为什么另加 str_replace 式的 edit
+
+V4A 是 OpenAI 模型的母语，别家模型不熟：Claude Code、Gemini CLI 都用"原文 → 新文本"替换。
+实际客户端以 Gemini、Amazon Quick 这类非 OpenAI 模型为主，apply_patch 约一成调用失败，
+大多是"@@ 块的上下文在文件里找不到"，每次失败都要多一轮重读重写。所以单处改动交给 `edit`，
+apply_patch 保留给多处、多文件、重命名、删除这些需要一起成败的改动。
+
+- 先按原文精确找；找不到再按整行套用和 apply_patch 相同的放宽规则（`lineMatchers`），并在结果里提示。
+  old_string 首行不带缩进时，新文本首行沿用文件那行的缩进——精确匹配时缩进本来就留着，放宽时也不该吃掉。
+- 匹配到多处而没设 `replace_all` 直接报错并列出行号，不猜改哪一处。
+- 文件是 CRLF 时把模型给的 `\n` 换成 `\r\n` 再匹配、写入。
+- 成功后回显改动附近的新内容（带行号，过长只留头尾），模型不用再 read 一次就能核对缩进。
+- `old_string` 留空表示新建文件（两家 CLI 都是这个约定），文件已存在时拒绝。
+
 ## 6. 只读 query 工具
 
 `query` 是一个可选工具（`tools.query.enabled`，默认关闭）。它存在的理由不是安全，而是**客户端的确认弹窗**：
@@ -303,6 +317,8 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
   以及视觉接口的成功、HTTP 失败、空描述和超时。
 - `internal/media/store_test.go`：token 熵与拷贝语义、TTL 过期与后台清扫、按条数/字节淘汰最旧、
   one_time（HEAD 不消费）、下载端点的 405/404 与安全响应头。
+- `internal/tools/edit_test.go`：edit 的唯一/多处/replace_all、找不到时回显最接近内容与行号前缀提示、
+  空白放宽且不丢首行缩进、CRLF、留空新建、黑名单、远端原地写回。
 - `internal/tools/tools_test.go`：apply_patch 的更新/新增/删除/重命名/dry-run/空白容错/
   **失败时不落盘**、read 的行号与二进制拒绝、write 的原子与追加、search/glob 的忽略规则、
   shell 的超时/stdin/后台任务全链路；`image_test.go` 覆盖读图默认原生返回、`image_url=true` 链接模式、

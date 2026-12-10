@@ -412,32 +412,45 @@ func findHeader(lines []string, header string, from int) int {
 	return -1
 }
 
+// lineMatcher 是一级逐行比对规则。
+type lineMatcher struct {
+	name string
+	eq   func(a, b string) bool
+}
+
+// lineMatchers 由严到宽排列，apply_patch 与 edit 共用。
+var lineMatchers = []lineMatcher{
+	{"exact", func(a, b string) bool { return a == b }},
+	{"忽略行尾空白", func(a, b string) bool {
+		return strings.TrimRight(a, " \t") == strings.TrimRight(b, " \t")
+	}},
+	{"忽略首尾空白", func(a, b string) bool {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}},
+}
+
+// blockAt 判断 lines 从 start 起的若干行是否逐行等于 expected。
+func blockAt(lines, expected []string, start int, eq func(a, b string) bool) bool {
+	if start < 0 || start+len(expected) > len(lines) {
+		return false
+	}
+	for k, want := range expected {
+		if !eq(lines[start+k], want) {
+			return false
+		}
+	}
+	return true
+}
+
 // findBlock 在 lines 里定位 expected，返回起始下标与匹配严格程度。
 func findBlock(lines, expected []string, from int, atEOF bool) (int, string) {
 	if len(expected) == 0 || len(expected) > len(lines) {
 		return -1, ""
 	}
-	matchers := []struct {
-		name string
-		eq   func(a, b string) bool
-	}{
-		{"exact", func(a, b string) bool { return a == b }},
-		{"忽略行尾空白", func(a, b string) bool {
-			return strings.TrimRight(a, " \t") == strings.TrimRight(b, " \t")
-		}},
-		{"忽略首尾空白", func(a, b string) bool {
-			return strings.TrimSpace(a) == strings.TrimSpace(b)
-		}},
-	}
 	tryAt := func(start int, eq func(a, b string) bool) bool {
-		for k, want := range expected {
-			if !eq(lines[start+k], want) {
-				return false
-			}
-		}
-		return true
+		return blockAt(lines, expected, start, eq)
 	}
-	for _, m := range matchers {
+	for _, m := range lineMatchers {
 		if atEOF {
 			if start := len(lines) - len(expected); start >= 0 && tryAt(start, m.eq) {
 				return start, m.name

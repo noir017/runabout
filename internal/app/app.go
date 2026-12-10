@@ -35,17 +35,18 @@ const fleetInstructions = `你连着用户的一组服务器，机器列表见�
 
 危险命令会被拦下并返回 confirm_token：先向用户说明后果，用户同意后再带上 token 重发。
 
-改远端文件优先用 apply_patch，它按上下文定位，不会覆盖没读过的内容。`
+改远端文件用 edit（改一处）或 apply_patch（多处、多文件），它们只动指定的地方，不会覆盖没读过的内容。`
 
 const singleInstructions = `这是一台 Linux 服务器上的基础工具集，你可以用它直接操作这台机器。
 
 工具分工：
 - shell：执行任意 bash 命令。长任务用 run_in_background=true，再配合 shell_output / shell_kill。
-- read / apply_patch：读文件和改文件。read 默认带行号，apply_patch 靠上下文定位。
+- read / edit / apply_patch：读文件和改文件。read 默认带行号；edit 把一段原文换成新文本，改一处用它；
+  apply_patch 靠上下文定位，一次改多处、多个文件。
 - search：按内容搜正则。glob：按文件名模式找文件。
 
 建议的工作方式：先用 glob / search 摸清情况，用 read 确认要改的内容，
-再用 apply_patch 落改动，最后用 shell 跑测试或重启服务验证。
+再用 edit 或 apply_patch 落改动，最后用 shell 跑测试或重启服务验证。
 
 关于安全拦截：绝大多数命令直接执行。少数破坏性操作会被拦下并返回 confirm_token，
 这时应当先向用户说明这条命令会做什么、有什么后果，得到同意后再带 token 重发。

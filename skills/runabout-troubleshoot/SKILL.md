@@ -147,7 +147,7 @@ docker exec runabout runabout check-policy 'rm -rf /var/log'
 退出码 0=放行、2=拒绝、3=需二次确认。要放宽：
 `policy.downgrade_to_confirm` 把 deny 降级成可确认，
 `policy.disabled_shell_rules` 按 id 直接关掉某条规则。
-文件工具（read/write/apply_patch/search/glob/list_dir）受 `write_deny_paths` /
+文件工具（read/write/edit/apply_patch/search/glob/list_dir）受 `write_deny_paths` /
 `read_deny_paths` 约束，**shell 工具按设计不受这两项约束**，它只走 shell 规则。
 确认令牌绑定 `target`：在 A 机器上签发的令牌不能拿到 B 机器上用，换机器要重新确认。
 
