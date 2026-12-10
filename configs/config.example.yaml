@@ -309,3 +309,14 @@ upstreams: []
 #    workdir: "/opt/example"            # 必须是绝对路径
 #    prefix: "lo"
 #    tools: ["search"]
+
+# 可选：按项目目录的 .mcp.json 动态代理项目级 MCP（默认关闭），对外只多一个 project_mcp 工具。
+# 值里的 ${VAR} / ${VAR:-默认值} 从 runabout 环境展开（env_strip_prefixes 前缀的变量除外）；
+# stdio 服务启动前按 shell 规则检查命令，confirm 级要带 confirm_token 重发。
+project_mcp:
+  enabled: false
+  allowed_roots: []                    # 启用时必填，只读这些目录树下的 .mcp.json
+  #  - "/srv/projects"
+  allow_stdio: false                   # 是否允许启动 .mcp.json 里的 stdio 服务
+  idle_ttl: 15m                        # 空闲连接回收时间
+  timeout: 60s                         # 单次请求超时

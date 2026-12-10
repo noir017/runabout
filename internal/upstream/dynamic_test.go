@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,7 +103,7 @@ func TestProjectPoolHTTPAndHotReload(t *testing.T) {
 		AllowStdio:   false,
 		IdleTTL:      time.Minute,
 		Timeout:      10 * time.Second,
-	}, nil)
+	}, nil, nil)
 	defer pool.Close()
 
 	// 从子目录查找 .mcp.json，且 Servers 不泄露 token。
@@ -118,12 +119,12 @@ func TestProjectPoolHTTPAndHotReload(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	list, err := pool.ListTools(ctx, sub, "demo")
+	list, err := pool.ListTools(ctx, sub, "demo", nil)
 	if err != nil || len(list.Tools) != 1 || list.Tools[0].Name != "ping" {
 		t.Fatalf("ListTools failed: list=%+v err=%v", list, err)
 	}
 
-	res, err := pool.CallTool(ctx, sub, "demo", "ping", json.RawMessage(`{"msg":"hi"}`))
+	res, err := pool.CallTool(ctx, sub, "demo", "ping", json.RawMessage(`{"msg":"hi"}`), nil)
 	if err != nil || len(res.Content) != 1 || res.Content[0].Text != "pong:hi" {
 		t.Fatalf("CallTool failed: res=%+v err=%v", res, err)
 	}
@@ -131,7 +132,7 @@ func TestProjectPoolHTTPAndHotReload(t *testing.T) {
 	// 热重载：轮换令牌后无需重启直接生效。
 	wantAuth.Store("Bearer secret-v2")
 	writeCfg("secret-v2")
-	res2, err := pool.CallTool(ctx, sub, "demo", "ping", json.RawMessage(`{"msg":"v2"}`))
+	res2, err := pool.CallTool(ctx, sub, "demo", "ping", json.RawMessage(`{"msg":"v2"}`), nil)
 	if err != nil || len(res2.Content) != 1 || res2.Content[0].Text != "pong:v2" {
 		t.Fatalf("CallTool after hot reload failed: res=%+v err=%v", res2, err)
 	}
@@ -149,7 +150,7 @@ func TestProjectPoolSecurityBoundaries(t *testing.T) {
 		Enabled:      true,
 		AllowedRoots: []string{allowed},
 		AllowStdio:   false,
-	}, nil)
+	}, nil, nil)
 	defer pool.Close()
 
 	// 白名单外目录直接拒绝。
@@ -182,7 +183,83 @@ func TestProjectPoolSecurityBoundaries(t *testing.T) {
 	if err != nil || len(srvs) != 1 || srvs[0].Allowed {
 		t.Fatalf("expected stdio disallowed, got srvs=%+v err=%v", srvs, err)
 	}
-	if _, err := pool.ListTools(context.Background(), stdioProj, "local"); err == nil {
+	if _, err := pool.ListTools(context.Background(), stdioProj, "local", nil); err == nil {
 		t.Fatal("expected error calling stdio server when allow_stdio=false")
+	}
+}
+
+func TestProjectPoolExpandSkipsStrippedEnv(t *testing.T) {
+	t.Setenv("RBTEST_SESSION_TOKEN", "hidden")
+	t.Setenv("RBTEST_PLAIN", "visible")
+	pool := NewProjectPool(config.ProjectMCP{Enabled: true, AllowedRoots: []string{t.TempDir()}}, []string{"RBTEST_SESSION_"}, nil)
+	defer pool.Close()
+
+	cases := map[string]string{
+		"${RBTEST_PLAIN}":                 "visible",
+		"Bearer ${RBTEST_SESSION_TOKEN}":  "Bearer ${RBTEST_SESSION_TOKEN}",
+		"${RBTEST_SESSION_TOKEN:-fallbk}": "fallbk",
+		"${RBTEST_UNSET_VAR:-dflt}":       "dflt",
+		"no refs":                         "no refs",
+	}
+	for in, want := range cases {
+		if got := pool.expand(in); got != want {
+			t.Errorf("expand(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestProjectPoolServersExpandsURL(t *testing.T) {
+	t.Setenv("RBTEST_MCP_URL", "https://mcp.example.invalid/mcp")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".mcp.json"),
+		[]byte(`{"mcpServers":{"remote":{"type":"http","url":"${RBTEST_MCP_URL}"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := NewProjectPool(config.ProjectMCP{Enabled: true, AllowedRoots: []string{root}}, nil, nil)
+	defer pool.Close()
+
+	_, srvs, err := pool.Servers(root)
+	if err != nil || len(srvs) != 1 {
+		t.Fatalf("Servers: srvs=%+v err=%v", srvs, err)
+	}
+	if !srvs[0].Allowed || srvs[0].Target != "https://mcp.example.invalid/mcp" {
+		t.Fatalf("url 写成 ${VAR} 的服务应按展开后的地址判定可用，得到 %+v", srvs[0])
+	}
+}
+
+func TestProjectPoolStdioLaunchGate(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RBTEST_ARG", "expanded")
+	if err := os.WriteFile(filepath.Join(proj, ".mcp.json"),
+		[]byte(`{"mcpServers":{"tool":{"command":"/bin/true","args":["--flag","${RBTEST_ARG}"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := NewProjectPool(config.ProjectMCP{Enabled: true, AllowedRoots: []string{root}, AllowStdio: true, Timeout: 5 * time.Second}, nil, nil)
+	defer pool.Close()
+
+	blocked := errors.New("blocked by test gate")
+	var got []StdioLaunch
+	gate := func(l StdioLaunch) error {
+		got = append(got, l)
+		return blocked
+	}
+	if _, err := pool.ListTools(context.Background(), proj, "tool", gate); !errors.Is(err, blocked) {
+		t.Fatalf("gate 拒绝时应原样返回它的错误，得到 %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("gate 应被调用一次，实际 %d 次", len(got))
+	}
+	wantDir, _ := filepath.EvalSymlinks(proj)
+	l := got[0]
+	if strings.Join(l.Argv, " ") != "/bin/true --flag expanded" || l.Workdir != wantDir || l.Server != "tool" {
+		t.Fatalf("unexpected launch: %+v", l)
+	}
+	// 被拒绝后不应缓存任何连接，下次还要再过 gate。
+	if _, err := pool.ListTools(context.Background(), proj, "tool", gate); !errors.Is(err, blocked) || len(got) != 2 {
+		t.Fatalf("拒绝后不应留下缓存连接：err=%v calls=%d", err, len(got))
 	}
 }

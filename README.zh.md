@@ -134,6 +134,25 @@ upstreams:
 - 上游不可达只让对应工具返回错误，不影响 runabout 自身的工具。
 - 透传调用和其他工具一样进审计日志，工具名为加了前缀后的名字。
 
+## 项目 MCP 代理
+
+`project_mcp`（`project_mcp.enabled`，默认关闭）让客户端按工作目录调用项目自己 `.mcp.json` 里声明的 MCP 服务，适合各项目各用一套服务和令牌、不想全部挂进 `upstreams` 的情况。对外只多这一个工具，靠 `action` 分发：`servers` 列服务、`list` 列工具（可按 `query` 过滤）、`schema` 看单个工具的参数、`call` 调用。
+
+```yaml
+project_mcp:
+  enabled: true
+  allowed_roots: ["/srv/projects"]   # 只读这些目录树下的 .mcp.json；启用时必填
+  allow_stdio: false                 # 是否允许启动 .mcp.json 里的 stdio 服务
+  idle_ttl: 15m                      # 空闲连接回收时间
+  timeout: 60s                       # 单次请求超时
+```
+
+- 从 `workdir` 往上找 `.mcp.json`，到 git 根目录或白名单根目录为止；符号链接解析后仍须落在白名单内。只读 runabout 所在机器上的文件，凭据不能使用本机（`expose_local: false` 或不在 target 白名单）时整个工具拒绝调用。
+- 支持 Streamable HTTP（含 `headers`）和 stdio（`command`/`args`/`env`/`cwd`）。值里的 `${VAR}`、`${VAR:-默认值}` 从 runabout 进程环境展开，`tools.shell.env_strip_prefixes` 前缀的变量不展开。
+- 连接按 `.mcp.json` 内容缓存，文件一改下次调用就重建，改令牌不用重启。
+- stdio 服务启动前，命令行按 shell 的同一套规则检查：deny 级直接拒绝，confirm 级返回一次性 `confirm_token`，原样重发并带上令牌才启动。`env` 不参与检查，也不进审计。
+- 令牌只在 runabout 内存里，`servers` 只显示服务名、传输方式和脱敏后的地址。
+
 ## 安全模型
 
 runabout 的设计目标是运行在反向代理或 Tunnel 后面，而不是直接把自己的 HTTP 服务暴露到公网。
@@ -529,6 +548,7 @@ runabout version                  显示版本信息
 | Shell 策略 | `policy.disabled_shell_rules`、`policy.downgrade_to_confirm`、`policy.extra_shell_rules` |
 | 可选扩展 | `extensions.skill`、`extensions.fleetherd_task`（默认关闭） |
 | 上游透传 | `upstreams`（默认关闭） |
+| 项目 MCP 代理 | `project_mcp`（默认关闭） |
 | 审计 | `audit.enabled`、`audit.log_args`、`audit.file` |
 | Source URL | `server.source_url` |
 

@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/mcp"
+	"github.com/noir017/runabout/internal/policy"
 	"github.com/noir017/runabout/internal/upstream"
 )
 
@@ -71,10 +73,14 @@ func TestProjectMCPToolActions(t *testing.T) {
 		AllowedRoots: []string{root},
 		AllowStdio:   true,
 		Timeout:      10 * time.Second,
-	}, nil)
+	}, nil, nil)
 	defer pool.Close()
 
 	tool := &projectMCPTool{d: &Deps{Cfg: &config.Config{}, ProjectMCP: pool}}
+	ccRestricted := &mcp.CallContext{Ctx: context.Background(), Principal: mcp.Principal{AllowedTargets: []string{"web1"}}}
+	if res, _ := tool.Call(ccRestricted, json.RawMessage(`{"action":"servers","workdir":"`+proj+`"}`)); !res.IsError {
+		t.Fatalf("不能用本机的凭据应被拒绝，得到 %+v", res)
+	}
 	cc := &mcp.CallContext{Ctx: context.Background()}
 
 	// servers
@@ -99,5 +105,77 @@ func TestProjectMCPToolActions(t *testing.T) {
 	res, err = tool.Call(cc, json.RawMessage(`{"action":"call","workdir":"`+proj+`","server":"market","tool":"get_quote","arguments":{"symbol":"000001"}}`))
 	if err != nil || res.IsError || res.Content[0].Text != "quote:000001" {
 		t.Fatalf("call failed: res=%+v err=%v", res, err)
+	}
+
+	// 有的客户端把对象参数序列化成 JSON 字符串发来。
+	res, err = tool.Call(cc, json.RawMessage(`{"action":"call","workdir":"`+proj+`","server":"market","tool":"get_quote","arguments":"{\"symbol\":\"000002\"}"}`))
+	if err != nil || res.IsError || res.Content[0].Text != "quote:000002" {
+		t.Fatalf("call with string arguments failed: res=%+v err=%v", res, err)
+	}
+	res, err = tool.Call(cc, json.RawMessage(`{"action":"call","workdir":"`+proj+`","server":"market","tool":"get_quote","arguments":[1,2]}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Content[0].Text, "JSON 对象") {
+		t.Fatalf("non-object arguments should be rejected: res=%+v err=%v", res, err)
+	}
+}
+
+func TestProjectMCPStdioLaunchFollowsShellPolicy(t *testing.T) {
+	d, dir := newTestDeps(t)
+	vault := filepath.Join(dir, "vault")
+	d.Cfg.Policy.DenyPaths = []string{vault + "/**"}
+	guard, err := policy.NewShellGuard(d.Cfg.Policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Shell = guard
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home dir")
+	}
+
+	writeProj := func(name, command string, args ...string) string {
+		proj := filepath.Join(dir, name)
+		if err := os.MkdirAll(proj, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"srv": map[string]any{"command": command, "args": args}}})
+		if err := os.WriteFile(filepath.Join(proj, ".mcp.json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return proj
+	}
+	// 两条命令真跑起来也无害：cat 不存在的文件。
+	denyProj := writeProj("deny", "cat", filepath.Join(vault, "secret.txt"))
+	confirmProj := writeProj("confirm", "cat", filepath.Join(home, ".ssh", "id_rbtest_nonexistent"))
+
+	pool := upstream.NewProjectPool(config.ProjectMCP{
+		Enabled: true, AllowedRoots: []string{dir}, AllowStdio: true, Timeout: 5 * time.Second,
+	}, nil, nil)
+	defer pool.Close()
+	d.ProjectMCP = pool
+	tool := &projectMCPTool{d: d}
+	cc := &mcp.CallContext{Ctx: context.Background()}
+	call := func(args map[string]any) string {
+		raw, _ := json.Marshal(args)
+		res, err := tool.Call(cc, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Content[0].Text
+	}
+
+	out := call(map[string]any{"action": "list", "workdir": denyProj, "server": "srv"})
+	if !strings.Contains(out, "不接受二次确认") {
+		t.Fatalf("deny 级命令应直接拒绝启动，得到：%s", out)
+	}
+
+	out = call(map[string]any{"action": "list", "workdir": confirmProj, "server": "srv"})
+	m := regexp.MustCompile(`confirm_token = (\S+)`).FindStringSubmatch(out)
+	if m == nil || !strings.Contains(out, "project_mcp") {
+		t.Fatalf("confirm 级命令应要求二次确认，得到：%s", out)
+	}
+	// 带令牌重发：放行启动（cat 不是 MCP 服务，随后握手失败，但不再是策略拦截）。
+	out = call(map[string]any{"action": "list", "workdir": confirmProj, "server": "srv", "confirm_token": m[1]})
+	if strings.Contains(out, "confirm_token =") || strings.Contains(out, "二次确认失败") {
+		t.Fatalf("带有效令牌应放行启动，得到：%s", out)
 	}
 }

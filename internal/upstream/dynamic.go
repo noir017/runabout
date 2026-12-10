@@ -51,6 +51,19 @@ type projectMCPServer struct {
 	Cwd     string            `json:"cwd"`
 }
 
+// StdioLaunch 描述 project_mcp 即将启动的 stdio 子进程，供调用方在启动前做策略检查。
+// 刻意不带 env：.mcp.json 的 env 里常有令牌，不能进策略说明和审计日志。
+type StdioLaunch struct {
+	MCPPath string
+	Server  string
+	Argv    []string
+	Workdir string
+}
+
+// LaunchGate 在新建 stdio 子进程之前调用；返回非 nil 就不启动，错误原样交回给调用方。
+// 已经建好并缓存的连接不会再过一遍；.mcp.json 改动后重建时会重新检查。
+type LaunchGate func(StdioLaunch) error
+
 type dynamicEntry struct {
 	client   client
 	hash     string
@@ -62,7 +75,10 @@ type dynamicEntry struct {
 type ProjectPool struct {
 	cfg   config.ProjectMCP
 	roots []string // 已解析 symlink 后的白名单根目录
-	log   *slog.Logger
+	// stripEnv 是 tools.shell.env_strip_prefixes：这些前缀的变量对子 shell 不可见，
+	// .mcp.json 里的 ${VAR} 也不能把它们展开出来。
+	stripEnv []string
+	log      *slog.Logger
 
 	mu      sync.Mutex
 	entries map[string]*dynamicEntry // key: mcpJSONPath + "\x00" + serverName
@@ -74,7 +90,8 @@ type ProjectPool struct {
 }
 
 // NewProjectPool 构造动态项目 MCP 连接池。未启用时返回 nil。
-func NewProjectPool(cfg config.ProjectMCP, log *slog.Logger) *ProjectPool {
+// stripEnv 是不允许经 ${VAR} 展开的环境变量前缀（与 tools.shell.env_strip_prefixes 一致）。
+func NewProjectPool(cfg config.ProjectMCP, stripEnv []string, log *slog.Logger) *ProjectPool {
 	if !cfg.Enabled {
 		return nil
 	}
@@ -98,12 +115,13 @@ func NewProjectPool(cfg config.ProjectMCP, log *slog.Logger) *ProjectPool {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ProjectPool{
-		cfg:     cfg,
-		roots:   roots,
-		log:     log,
-		entries: map[string]*dynamicEntry{},
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:      cfg,
+		roots:    roots,
+		stripEnv: append([]string(nil), stripEnv...),
+		log:      log,
+		entries:  map[string]*dynamicEntry{},
+		ctx:      ctx,
+		cancel:   cancel,
 	}
 }
 
@@ -187,9 +205,9 @@ func (p *ProjectPool) Servers(workdir string) (string, []ProjectServerInfo, erro
 	return mcpPath, out, nil
 }
 
-// ListTools 拉取指定项目 MCP 服务的工具列表。
-func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string) (ToolList, error) {
-	cli, err := p.getClient(workdir, server)
+// ListTools 拉取指定项目 MCP 服务的工具列表。gate 为 nil 时不做启动前检查。
+func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gate LaunchGate) (ToolList, error) {
+	cli, err := p.getClient(workdir, server, gate)
 	if err != nil {
 		return ToolList{}, err
 	}
@@ -198,9 +216,9 @@ func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string) (To
 	return cli.ListTools(cctx)
 }
 
-// CallTool 调用指定项目 MCP 服务的工具并原样返回 CallToolResult。
-func (p *ProjectPool) CallTool(ctx context.Context, workdir, server, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
-	cli, err := p.getClient(workdir, server)
+// CallTool 调用指定项目 MCP 服务的工具并原样返回 CallToolResult。gate 为 nil 时不做启动前检查。
+func (p *ProjectPool) CallTool(ctx context.Context, workdir, server, tool string, args json.RawMessage, gate LaunchGate) (*mcp.CallToolResult, error) {
+	cli, err := p.getClient(workdir, server, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -228,17 +246,20 @@ func (p *ProjectPool) describeServer(name string, srv projectMCPServer) ProjectS
 	info := ProjectServerInfo{Name: name, Transport: transport, Allowed: true}
 	switch transport {
 	case "http":
-		info.Target = redactURL(strings.TrimSpace(srv.URL))
-		if err := validateProjectHTTPURL(strings.TrimSpace(srv.URL)); err != nil {
+		// 和真正建连接时一样先展开 ${VAR}，否则 url 写成变量的服务会被误报成不可用。
+		rawURL := strings.TrimSpace(p.expand(srv.URL))
+		info.Target = redactURL(rawURL)
+		if err := validateProjectHTTPURL(rawURL); err != nil {
 			info.Allowed = false
 			info.Reason = err.Error()
 		}
 	case "stdio":
-		info.Target = filepath.Base(strings.TrimSpace(srv.Command))
+		cmdName := strings.TrimSpace(p.expand(srv.Command))
+		info.Target = filepath.Base(cmdName)
 		if !p.cfg.AllowStdio {
 			info.Allowed = false
 			info.Reason = "project_mcp.allow_stdio 未开启"
-		} else if strings.TrimSpace(srv.Command) == "" {
+		} else if cmdName == "" {
 			info.Allowed = false
 			info.Reason = "command 为空"
 		}
@@ -249,7 +270,7 @@ func (p *ProjectPool) describeServer(name string, srv projectMCPServer) ProjectS
 	return info
 }
 
-func (p *ProjectPool) getClient(workdir, server string) (client, error) {
+func (p *ProjectPool) getClient(workdir, server string, gate LaunchGate) (client, error) {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		return nil, fmt.Errorf("server 不能为空")
@@ -279,7 +300,7 @@ func (p *ProjectPool) getClient(workdir, server string) (client, error) {
 	}
 	p.mu.Unlock()
 
-	cli, err := p.buildClient(filepath.Dir(mcpPath), server, srv)
+	cli, err := p.buildClient(mcpPath, server, srv, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -305,11 +326,11 @@ func (p *ProjectPool) getClient(workdir, server string) (client, error) {
 	return cli, nil
 }
 
-func (p *ProjectPool) buildClient(mcpDir, server string, srv projectMCPServer) (client, error) {
+func (p *ProjectPool) buildClient(mcpPath, server string, srv projectMCPServer, gate LaunchGate) (client, error) {
 	transport := detectTransport(srv)
 	switch transport {
 	case "http":
-		rawURL := strings.TrimSpace(expandEnvValue(srv.URL))
+		rawURL := strings.TrimSpace(p.expand(srv.URL))
 		if err := validateProjectHTTPURL(rawURL); err != nil {
 			return nil, fmt.Errorf("server %q: %w", server, err)
 		}
@@ -319,7 +340,7 @@ func (p *ProjectPool) buildClient(mcpDir, server string, srv projectMCPServer) (
 			if k == "" {
 				continue
 			}
-			headers[k] = expandEnvValue(v)
+			headers[k] = p.expand(v)
 		}
 		upCfg := config.Upstream{
 			Name:    "project:" + server,
@@ -333,26 +354,32 @@ func (p *ProjectPool) buildClient(mcpDir, server string, srv projectMCPServer) (
 		if !p.cfg.AllowStdio {
 			return nil, fmt.Errorf("server %q 使用 stdio 传输，但 project_mcp.allow_stdio 未开启", server)
 		}
-		cmdName := strings.TrimSpace(expandEnvValue(srv.Command))
+		cmdName := strings.TrimSpace(p.expand(srv.Command))
 		if cmdName == "" {
 			return nil, fmt.Errorf("server %q 的 command 不能为空", server)
 		}
 		argv := make([]string, 0, 1+len(srv.Args))
 		argv = append(argv, cmdName)
 		for _, a := range srv.Args {
-			argv = append(argv, expandEnvValue(a))
+			argv = append(argv, p.expand(a))
 		}
 		env := make(map[string]string, len(srv.Env))
 		for k, v := range srv.Env {
-			env[k] = expandEnvValue(v)
+			env[k] = p.expand(v)
 		}
-		cwd := mcpDir
+		cwd := filepath.Dir(mcpPath)
 		if strings.TrimSpace(srv.Cwd) != "" {
-			resolvedCwd, err := p.resolveAllowedDir(expandEnvValue(srv.Cwd))
+			resolvedCwd, err := p.resolveAllowedDir(p.expand(srv.Cwd))
 			if err != nil {
 				return nil, fmt.Errorf("server %q 的 cwd 不允许: %w", server, err)
 			}
 			cwd = resolvedCwd
+		}
+		if gate != nil {
+			launch := StdioLaunch{MCPPath: mcpPath, Server: server, Argv: append([]string(nil), argv...), Workdir: cwd}
+			if err := gate(launch); err != nil {
+				return nil, err
+			}
 		}
 		upCfg := config.Upstream{
 			Name:    "project:" + server,
@@ -504,7 +531,9 @@ func validateProjectHTTPURL(raw string) error {
 
 var envRefRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
 
-func expandEnvValue(s string) string {
+// expand 按 ${VAR} / ${VAR:-默认值} 展开 runabout 进程环境里的变量。
+// 带 stripEnv 前缀的变量当作不存在：它们本来就不给子进程，不能借 .mcp.json 绕出去。
+func (p *ProjectPool) expand(s string) string {
 	if !strings.Contains(s, "${") {
 		return s
 	}
@@ -513,7 +542,7 @@ func expandEnvValue(s string) string {
 		if len(m) < 2 {
 			return match
 		}
-		if val, ok := os.LookupEnv(m[1]); ok && val != "" {
+		if val, ok := p.lookupEnv(m[1]); ok && val != "" {
 			return val
 		}
 		if len(m) >= 3 && strings.Contains(match, ":-") {
@@ -521,4 +550,13 @@ func expandEnvValue(s string) string {
 		}
 		return match
 	})
+}
+
+func (p *ProjectPool) lookupEnv(name string) (string, bool) {
+	for _, prefix := range p.stripEnv {
+		if prefix != "" && strings.HasPrefix(name, prefix) {
+			return "", false
+		}
+	}
+	return os.LookupEnv(name)
 }

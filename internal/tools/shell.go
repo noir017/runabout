@@ -145,40 +145,47 @@ func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 
 // gate 执行策略判定与二次确认。返回非 nil 表示这次调用应当被拦下。
 func (t *shellTool) gate(cc *mcp.CallContext, target targetInfo, command, workdir, token string) *mcp.CallToolResult {
-	verdict := t.d.Shell.InspectForTarget(target.name, command)
-	fp := policy.Fingerprint("shell", target.name, command, workdir)
+	return t.d.policyGate(cc, "shell", target, command, workdir, token,
+		"请用【完全相同的 command、workdir 和 target】再调用一次 shell")
+}
+
+// policyGate 用 shell 的规则检查一条将要在 target 上执行的命令，并处理二次确认令牌。
+// tool 是发起执行的工具名（进审计与令牌指纹）；retry 告诉 agent 拿到令牌后怎么重发。
+// 返回非 nil 表示这次调用应当被拦下。
+func (d *Deps) policyGate(cc *mcp.CallContext, tool string, target targetInfo, command, workdir, token, retry string) *mcp.CallToolResult {
+	verdict := d.Shell.InspectForTarget(target.name, command)
+	fp := policy.Fingerprint(tool, target.name, command, workdir)
 
 	if token != "" {
 		// 带了令牌：无论本次判定如何，都先校验令牌与命令、目标机器是否对得上。
-		if err := t.d.Confirm.Redeem(token, fp, cc.Principal.Subject); err != nil {
-			t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "shell", auditTarget(target), "confirm_rejected",
+		if err := d.Confirm.Redeem(token, fp, cc.Principal.Subject); err != nil {
+			d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "confirm_rejected",
 				firstRuleID(verdict), command, workdir, err.Error())
 			return mcp.ToolError("二次确认失败：%s", err.Error())
 		}
 		if verdict.Action == policy.ActionDeny {
-			t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "shell", auditTarget(target), "denied",
+			d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "denied",
 				firstRuleID(verdict), command, workdir, "deny 级规则不接受确认")
 			return mcp.ToolError("该命令属于禁止执行的类别，确认令牌也无法放行。%s", verdict.Explain())
 		}
-		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "shell", auditTarget(target), "confirmed",
+		d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "confirmed",
 			firstRuleID(verdict), command, workdir, "已通过二次确认")
 		return nil
 	}
 
 	switch verdict.Action {
 	case policy.ActionDeny:
-		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "shell", auditTarget(target), "denied",
+		d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "denied",
 			firstRuleID(verdict), command, workdir, "")
 		return mcp.ToolError("%s\n\n这类命令不接受二次确认。如果确实需要，请人工登录服务器执行，"+
 			"或在服务端配置 policy.downgrade_to_confirm 后重启服务。", verdict.Explain())
 	case policy.ActionConfirm:
-		tok, ttl := t.d.Confirm.Issue(fp, cc.Principal.Subject, firstRuleID(verdict))
-		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "shell", auditTarget(target), "confirm_required",
+		tok, ttl := d.Confirm.Issue(fp, cc.Principal.Subject, firstRuleID(verdict))
+		d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "confirm_required",
 			firstRuleID(verdict), command, workdir, "")
-		return mcp.ToolError("%s\n\n命令尚未执行。如果确认要继续，请用【完全相同的 command、workdir 和 target】"+
-			"再调用一次 shell，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）\n\n"+
+		return mcp.ToolError("%s\n\n命令尚未执行。如果确认要继续，%s，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）\n\n"+
 			"如果不确定，请先向用户说明这条命令会做什么、影响哪些数据，得到同意后再执行。",
-			verdict.Explain(), tok, ttl)
+			verdict.Explain(), retry, tok, ttl)
 	}
 	return nil
 }

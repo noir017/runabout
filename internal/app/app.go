@@ -97,18 +97,18 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		return nil, fmt.Errorf("加载 shell 策略失败: %w", err)
 	}
 	upMgr := upstream.New(cfg.Upstreams, log)
-	projMCP := upstream.NewProjectPool(cfg.ProjectMCP, log)
+	projMCP := upstream.NewProjectPool(cfg.ProjectMCP, cfg.Tools.Shell.EnvStripPrefixes, log)
 	deps := &tools.Deps{
-		Cfg:       cfg,
-		Paths:     policy.NewPathGuard(cfg.Policy, cfg.Tools.Shell.DefaultWorkdir),
-		Shell:     shellGuard,
-		Confirm:   policy.NewConfirmStore(cfg.Policy.ConfirmTTL),
-		Audit:     aud,
-		Procs:     tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
-		Fleet:     fleet.New(cfg.Fleet, cfg.Tools.Shell),
-		Upstreams: upMgr,
+		Cfg:        cfg,
+		Paths:      policy.NewPathGuard(cfg.Policy, cfg.Tools.Shell.DefaultWorkdir),
+		Shell:      shellGuard,
+		Confirm:    policy.NewConfirmStore(cfg.Policy.ConfirmTTL),
+		Audit:      aud,
+		Procs:      tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
+		Fleet:      fleet.New(cfg.Fleet, cfg.Tools.Shell),
+		Upstreams:  upMgr,
 		ProjectMCP: projMCP,
-		Log:       log,
+		Log:        log,
 	}
 	if iu := cfg.Tools.FS.ImageURL; iu.Enabled {
 		deps.Media = media.New(media.Options{

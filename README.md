@@ -132,6 +132,25 @@ upstreams:
 - An unreachable upstream only makes its own tools return an error; runabout's built-in tools are unaffected.
 - Passthrough calls are audited like any other tool call, under the prefixed tool name.
 
+## Project MCP proxy
+
+`project_mcp` (`project_mcp.enabled`, off by default) lets a client call the MCP servers a project declares in its own `.mcp.json`, chosen by working directory. It suits projects that each carry their own servers and tokens and should not all be mounted through `upstreams`. It adds a single tool, dispatched by `action`: `servers` lists servers, `list` lists tools (optionally filtered by `query`), `schema` shows one tool's parameters, `call` calls it.
+
+```yaml
+project_mcp:
+  enabled: true
+  allowed_roots: ["/srv/projects"]   # only .mcp.json files under these trees; required when enabled
+  allow_stdio: false                 # allow starting stdio servers from .mcp.json
+  idle_ttl: 15m                      # idle connections are closed after this
+  timeout: 60s                       # per-request timeout
+```
+
+- `.mcp.json` is looked up from `workdir` upwards, stopping at the git root or the allowed root; symlinks must still resolve inside an allowed root. Only files on runabout's own machine are read, so the tool refuses callers that may not use the local target (`expose_local: false` or a target allowlist without it).
+- Streamable HTTP (with `headers`) and stdio (`command`/`args`/`env`/`cwd`) are supported. `${VAR}` and `${VAR:-default}` are expanded from runabout's environment, except variables matching `tools.shell.env_strip_prefixes`.
+- Connections are cached per `.mcp.json` content; editing the file rebuilds them on the next call, so rotating a token needs no restart.
+- Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited.
+- Tokens stay in runabout's memory; `servers` shows only names, transports and redacted URLs.
+
 ## Security model
 
 runabout is not a sandbox. It is a **policy and access-control layer around a real Linux process**.
@@ -356,6 +375,7 @@ The most commonly changed settings are:
 | Shell policy | `policy.disabled_shell_rules`, `policy.downgrade_to_confirm`, `policy.extra_shell_rules` |
 | Extensions | `extensions.skill`, `extensions.fleetherd_task` (disabled by default) |
 | Upstream passthrough | `upstreams` (disabled by default) |
+| Project MCP proxy | `project_mcp` (disabled by default) |
 | Audit | `audit.enabled`, `audit.log_args`, `audit.file` |
 | Source disclosure | `server.source_url` |
 
