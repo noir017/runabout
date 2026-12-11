@@ -117,10 +117,7 @@ func (t *globTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	ctx, cancel := context.WithTimeout(cc.Ctx, cfg.Timeout)
 	defer cancel()
 
-	ignore := map[string]bool{}
-	for _, d := range cfg.IgnoreDirs {
-		ignore[d] = true
-	}
+	ignore := ignoreDirSet(cfg.IgnoreDirs)
 
 	var hits []globHit
 	truncated := false
@@ -260,24 +257,14 @@ func (t *globTool) globRemote(ctx context.Context, target targetInfo, guard *pol
 		return mcp.ToolError("%s查找超时（%s），请缩小 path 或收窄条件", label(target), timeout), nil
 	}
 
+	m := parseRemoteMarkers(res.Stderr)
 	engine := "find（远端回退）"
 	filter := true
-	expandedRoot := ""
-	listExit := 0
-	rootError := false
-	for _, line := range strings.Split(res.Stderr, "\n") {
-		switch {
-		case strings.HasPrefix(line, "root="):
-			expandedRoot = strings.TrimPrefix(line, "root=")
-		case line == "engine=rg":
-			engine, filter = "rg --files（远端）", false
-		case line == "__RB_ROOT_ERROR__":
-			rootError = true
-		case strings.HasPrefix(line, "list-exit="):
-			listExit, _ = strconv.Atoi(strings.TrimPrefix(line, "list-exit="))
-		}
+	if m.engine == "rg" {
+		engine, filter = "rg --files（远端）", false
 	}
-	if rootError {
+	expandedRoot, listExit := m.root, m.listExit
+	if m.rootError {
 		return mcp.ToolError("%s目录不可用：%s", label(target), root), nil
 	}
 	if res.ExitCode != 0 {
@@ -291,10 +278,7 @@ func (t *globTool) globRemote(ctx context.Context, target targetInfo, guard *pol
 		expandedRoot = root
 	}
 
-	ignore := map[string]bool{}
-	for _, d := range t.d.Cfg.Tools.Search.IgnoreDirs {
-		ignore[d] = true
-	}
+	ignore := ignoreDirSet(t.d.Cfg.Tools.Search.IgnoreDirs)
 	hits := make([]globHit, 0, max)
 	truncated := false
 	for _, line := range strings.Split(strings.TrimRight(res.Stdout, "\n"), "\n") {
@@ -453,6 +437,33 @@ func (t *globTool) remoteGlobScript(a globArgs, root string, max int) string {
 	}
 	fmt.Fprintf(&b, " | head -n %d | while IFS= read -r f; do stat -c '%%s|%%Y|%%f|%%n' -- \"$f\" 2>/dev/null || true; done", limit)
 	return b.String()
+}
+
+// remoteMarkers 是远端 search / glob 脚本写在 stderr 上的标记。
+type remoteMarkers struct {
+	engine    string // engine=：实际用的命令（rg、find、grep ...）
+	root      string // root=：展开 ~ 之后的起点
+	listExit  int    // list-exit=：列表或搜索命令自己的退出码
+	hasExit   bool
+	rootError bool // __RB_ROOT_ERROR__：起点目录进不去
+}
+
+func parseRemoteMarkers(stderr string) remoteMarkers {
+	var m remoteMarkers
+	for _, line := range strings.Split(stderr, "\n") {
+		switch {
+		case strings.HasPrefix(line, "root="):
+			m.root = strings.TrimPrefix(line, "root=")
+		case strings.HasPrefix(line, "engine="):
+			m.engine = strings.TrimPrefix(line, "engine=")
+		case line == "__RB_ROOT_ERROR__":
+			m.rootError = true
+		case strings.HasPrefix(line, "list-exit="):
+			m.listExit, _ = strconv.Atoi(strings.TrimPrefix(line, "list-exit="))
+			m.hasExit = true
+		}
+	}
+	return m
 }
 
 func remoteStderrDetail(s string) string {
