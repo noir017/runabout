@@ -135,7 +135,7 @@ upstreams:
 
 ## Project MCP proxy
 
-`project_mcp` (`project_mcp.enabled`, off by default) lets a client call the MCP servers a project declares in its own `.mcp.json`, chosen by working directory. It suits projects that each carry their own servers and tokens and should not all be mounted through `upstreams`. It adds a single tool, dispatched by `action`: `servers` lists servers, `list` lists tools (optionally filtered by `query`), `schema` shows one tool's parameters, `call` calls it.
+`project_mcp` (`project_mcp.enabled`, off by default) lets a client call the MCP servers a project declares in its own `.mcp.json`, chosen by working directory. It suits projects that each carry their own servers and tokens and should not all be mounted through `upstreams`. It adds a single tool, dispatched by `action`: `servers` lists servers, `list` lists tools (without `query` it first shows the usage instructions the server sent at handshake, capped at 8 KB; optionally filtered by `query`), `schema` shows one tool's parameters, `call` calls it.
 
 ```yaml
 project_mcp:

@@ -137,7 +137,7 @@ upstreams:
 
 ## 项目 MCP 代理
 
-`project_mcp`（`project_mcp.enabled`，默认关闭）让客户端按工作目录调用项目自己 `.mcp.json` 里声明的 MCP 服务，适合各项目各用一套服务和令牌、不想全部挂进 `upstreams` 的情况。对外只多这一个工具，靠 `action` 分发：`servers` 列服务、`list` 列工具（可按 `query` 过滤）、`schema` 看单个工具的参数、`call` 调用。
+`project_mcp`（`project_mcp.enabled`，默认关闭）让客户端按工作目录调用项目自己 `.mcp.json` 里声明的 MCP 服务，适合各项目各用一套服务和令牌、不想全部挂进 `upstreams` 的情况。对外只多这一个工具，靠 `action` 分发：`servers` 列服务、`list` 列工具（不带 `query` 时先附上该服务握手时给出的使用说明，上限 8 KB；可按 `query` 过滤）、`schema` 看单个工具的参数、`call` 调用。
 
 ```yaml
 project_mcp:

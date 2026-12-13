@@ -24,7 +24,7 @@ func (t *projectMCPTool) Definition() mcp.ToolDef {
 		Description: "按项目目录的 .mcp.json 动态发现并调用项目级 MCP 服务（支持 Streamable HTTP 与 stdio，凭据由服务端读取，不暴露到对话）。\n" +
 			"action 取值：\n" +
 			"- servers：列出 workdir 对应 .mcp.json 里的服务名与类型；\n" +
-			"- list：列出指定 server 的工具名与单行简介（可用 query 按关键字过滤）；\n" +
+			"- list：列出指定 server 的工具名与单行简介；不带 query 时先附上该服务的使用说明（服务端握手时给出），用 query 按关键字过滤时不附；\n" +
 			"- schema：查看指定 server 下某个 tool 的完整参数 schema 与详细说明；\n" +
 			"- call：调用指定 server 的 tool，传入 arguments（JSON 对象）。\n" +
 			"只读 runabout 所在机器上的 .mcp.json；stdio 服务启动前按 shell 的同一套规则检查命令。",
@@ -154,6 +154,9 @@ func (t *projectMCPTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 			return mcp.Text(fmt.Sprintf("%s 没有返回任何工具。", a.Server)), nil
 		}
 		var b strings.Builder
+		if q == "" && list.Instructions != "" {
+			fmt.Fprintf(&b, "%s 使用说明：\n%s\n\n", a.Server, list.Instructions)
+		}
 		fmt.Fprintf(&b, "%s 工具列表（%d/%d）：\n", a.Server, len(matched), len(list.Tools))
 		for _, item := range matched {
 			summary := firstLineTrunc(item.Description, 140)

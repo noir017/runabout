@@ -31,7 +31,7 @@ func TestProjectMCPToolActions(t *testing.T) {
 		case "initialize":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
-				"result": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}},
+				"result": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "instructions": "先查行情再下单"},
 			})
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
@@ -89,9 +89,20 @@ func TestProjectMCPToolActions(t *testing.T) {
 		t.Fatalf("servers failed: res=%+v err=%v", res, err)
 	}
 
-	// list with query
+	// list 不带 query：先附使用说明，再列全部工具
+	res, err = tool.Call(cc, json.RawMessage(`{"action":"list","workdir":"`+proj+`","server":"market"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("list failed: res=%+v err=%v", res, err)
+	}
+	if text := res.Content[0].Text; !strings.HasPrefix(text, "market 使用说明：\n先查行情再下单\n\n") ||
+		!strings.Contains(text, "get_quote") || !strings.Contains(text, "list_orders") {
+		t.Fatalf("list 应先给使用说明再列工具，得到 %q", text)
+	}
+
+	// list with query：不重复附使用说明
 	res, err = tool.Call(cc, json.RawMessage(`{"action":"list","workdir":"`+proj+`","server":"market","query":"quote"}`))
-	if err != nil || res.IsError || !strings.Contains(res.Content[0].Text, "get_quote") || strings.Contains(res.Content[0].Text, "list_orders") {
+	if err != nil || res.IsError || !strings.Contains(res.Content[0].Text, "get_quote") || strings.Contains(res.Content[0].Text, "list_orders") ||
+		strings.Contains(res.Content[0].Text, "使用说明") {
 		t.Fatalf("list failed: res=%+v err=%v", res, err)
 	}
 

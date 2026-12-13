@@ -37,6 +37,12 @@ type ProjectServerInfo struct {
 	Reason    string `json:"reason,omitempty"` // 不允许或配置不合法时的说明
 }
 
+// ProjectTools 是项目 MCP 服务的工具列表，连同它握手时给出的使用说明（超长截断）。
+type ProjectTools struct {
+	ToolList
+	Instructions string
+}
+
 type projectMCPFile struct {
 	MCPServers map[string]projectMCPServer `json:"mcpServers"`
 }
@@ -205,15 +211,26 @@ func (p *ProjectPool) Servers(workdir string) (string, []ProjectServerInfo, erro
 	return mcpPath, out, nil
 }
 
-// ListTools 拉取指定项目 MCP 服务的工具列表。gate 为 nil 时不做启动前检查。
-func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gate LaunchGate) (ToolList, error) {
+// ListTools 拉取指定项目 MCP 服务的工具列表与使用说明。gate 为 nil 时不做启动前检查。
+// 说明在握手时拿到，tools/list 之前一定已握手，所以和列表一起取。
+func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gate LaunchGate) (ProjectTools, error) {
 	cli, err := p.getClient(workdir, server, gate)
 	if err != nil {
-		return ToolList{}, err
+		return ProjectTools{}, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
-	return cli.ListTools(cctx)
+	list, err := cli.ListTools(cctx)
+	if err != nil {
+		return ProjectTools{}, err
+	}
+	text := strings.TrimSpace(cli.Instructions())
+	if len(text) > maxInstructionsPerUpstream {
+		text = truncateUTF8(text, maxInstructionsPerUpstream) + "…"
+		p.log.Warn("项目 MCP 的 instructions 超过长度上限，已截断",
+			"server", server, "limit", maxInstructionsPerUpstream)
+	}
+	return ProjectTools{ToolList: list, Instructions: text}, nil
 }
 
 // CallTool 调用指定项目 MCP 服务的工具并原样返回 CallToolResult。gate 为 nil 时不做启动前检查。
