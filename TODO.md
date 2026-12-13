@@ -41,7 +41,6 @@
 
 - [ ] 同步文档
   - search 回退提示「glob、context_lines 等参数可能不生效」已过时（search.go:443-444、DESIGN.md:380）
-  - DESIGN.md:81 规则数 19→24；修正重复的「## 13」；补 upstream / project_mcp 小节；DESIGN.md:342「所有人权限相同」按 allowed_targets/client_policies 改写
   - README 中英文的包列表补上 upstream、imaging、media、globmatch、idgen
   - skills/runabout-troubleshoot/SKILL.md:150 去掉 write、list_dir
   - deploy/.env.example:7、deploy/docker-compose*.yml、skills/runabout-deploy/SKILL.md:88/90 的版本默认值不再写 0.1.0

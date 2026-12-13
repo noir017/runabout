@@ -26,6 +26,7 @@ cmd/runabout        CLI：serve / hash-password / gen-token / check-policy
         ├── internal/mcp       JSON-RPC 消息层、工具注册表、Streamable HTTP 传输
         ├── internal/tools     8 个默认 MCP 工具 + 配 fleet 时的 servers（另有 3 个保留实现但默认不暴露）
         ├── internal/fleet     机群执行层：本机 / ssh Runner，远端文件读写
+        ├── internal/upstream  接入其它 MCP 服务：upstreams 白名单透传与 project_mcp 按目录发现
         ├── internal/imaging   读图前的缩放、重编码与可选视觉描述
         ├── internal/media     内存临时媒体仓库与 /media/<token> 下载端点（可选）
         ├── internal/policy    shell AST 解析、风险规则、路径黑名单、确认令牌
@@ -78,7 +79,7 @@ RM=rm; $RM -rf /              # 动态命令名
    阶梯是：根目录、家目录、`/etc` `/usr` `/boot` 等关键目录 → deny；关键目录的子目录、
    任意一级绝对路径、`/home/别人`、裸 `*`、`.` → confirm；项目内的具体路径 → allow。
    路径先 `filepath.Clean`，所以 `$HOME/..` 会被识别成 `/home`。
-3. **规则**（`shellrules.go`）：19 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
+3. **规则**（`shellrules.go`）：24 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
    AST 不好表达的模式（fork bomb），以及**语法解析失败时的降级**——解析不了又含破坏性关键词，
    宁可要人确认也不闭眼执行。
 4. **裁决**（`guard.go`）：取所有 finding 里最严格的动作，配置可按 id 关闭规则或把 deny 降级为 confirm。
@@ -300,6 +301,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 | 事后无法追责 | 每次调用、判定、登录都落 JSONL 审计 |
 | DNS rebinding | Origin 白名单 |
 | 密码爆破 | bcrypt cost 12；用户名不存在时也走一次比对，避免时序探测 |
+| 借 `.mcp.json` 起任意进程或读出机密 | stdio 服务默认不开，开了也先过 shell 规则；`env_strip_prefixes` 的变量不展开 |
 
 **不在防御范围内**：拿到有效令牌的人等于拿到了这台机器上该运行身份的全部权限。
 这是功能定义，不是缺陷。想缩小爆炸半径应该在部署层做——用低权限用户跑、容器化、
@@ -339,7 +341,8 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
   （hint 是给模型看的整改建议，别省）。
 - **换认证**：`auth.Server.Protect` 是标准中间件，要接外部 OIDC 就替换它，其余不动。
 - **多用户**：`auth.users` 已经是列表，令牌里带 subject，审计也记了。
-  真要做多用户还需要按 subject 分权，目前所有人权限相同。
+  真要做多用户还需要按 subject 分权。目前能分的只有机器：静态令牌和 OAuth 客户端
+  （`auth.client_policies`，按 client_id 或 client_name 匹配）可以各配 `allowed_targets`；工具和规则对所有人相同。
 
 ## 12. 许可与 AGPL 第 13 条
 
@@ -360,7 +363,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **数据库**：单实例、令牌数量以十计，JSON 文件 + 原子替换足够，省一个依赖就省一处运维。
 - **工具级 sandbox**：真正的隔离应该由容器提供，在应用层做半套沙箱只会给人虚假的安全感。
 
-## 13. 机群（可选）
+## 14. 机群（可选）
 
 配了 `fleet.hosts` 之后，同一个 MCP 入口可以操作多台机器；不配时工具里不出现 `target`，行为和单机完全一样。本机保留名是 `local`。
 
@@ -379,3 +382,44 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **远端写回必须原地覆盖**：用 `cat > 文件` 而不是临时文件 + rename，否则 inode 变化会让 docker 单文件挂载失效。
 - **探测脚本只保证 POSIX sh**：`servers` 的探测只用 `uname`/`cut`/`awk`/`df`/`command -v`，busybox 上能跑；远端 search/glob 有 rg 用 rg，没有就退回 `grep -rnE` 和 `find`，回退时部分参数可能不生效。
 - **文件名含换行时 glob 会跳过该文件**：脚本按行读路径，换行文件名会被拆开，stat 失败后静默跳过；这是已知限制。
+
+## 15. 接入其它 MCP 服务
+
+有两条路把别的 MCP 服务的工具转给客户端，代码都在 `internal/upstream`，共用同一套 HTTP / stdio 客户端。
+
+| | `upstreams` | `project_mcp` |
+|---|---|---|
+| 配在哪 | runabout 的配置文件 | 项目目录里的 `.mcp.json` |
+| 谁看得到 | 所有客户端，工具以 `<prefix>_<工具名>` 直接出现在 tools/list | 只多一个 `project_mcp` 工具，传对 `workdir` 才找得到服务 |
+| 改了怎么生效 | 重启 runabout | 下次调用时按文件内容哈希自动重建连接 |
+| 适合 | 每个会话都要用的服务 | 只该在某个项目里出现、各项目各带一套服务和令牌 |
+
+### upstreams：白名单透传
+
+- **白名单必填**：只暴露 `tools` 里列出的工具。上游新加的工具不会自己冒出来，客户端看到什么只由配置决定。
+- **定义在后台拉**：启动时每个上游拉一次，之后按 `refresh_interval` 刷新；还没拉到时给占位定义，参数原样转发，上游晚起不拖累 runabout 启动。
+  单个工具定义超过大小上限时沿用上一版，不让整次刷新失败。
+- **令牌只走环境变量**：HTTP 上游用 `token_env` 写变量名，配置里没有明文。stdio 子进程只继承 PATH、HOME、LANG，再加配置里的字面值，runabout 自己的机密不会带过去。
+- **重发只认显式幂等**：只有 `tool_annotations` 里标了 `idempotent: true` 的工具，遇到连接重置、EOF、SSE 读超时才重发一次。
+  `read_only` 不算：它常被用来免掉客户端的确认弹窗，标了的工具未必真没有副作用，重发可能把一次写做两遍。
+- **说明默认不转**：`instructions: true` 时才把上游握手给的说明接在 runabout 自己的说明后面，每个上游最多 8 KB。说明会进每个会话的上下文，所以要显式打开。
+
+### project_mcp：按目录发现
+
+upstreams 对所有会话生效，但有些服务只该在某个项目里用，挂成全局既占每个会话的工具列表，也把它暴露给无关的会话。
+project_mcp 让项目自带 `.mcp.json`，客户端按工作目录去发现和调用。
+
+- **只有一个工具**：靠 `action` 分出 `servers` / `list` / `schema` / `call`。`.mcp.json` 里有多少服务，tools/list 都不变长；代价是模型要多走一步，先 `list` 再 `call`。
+- **目录白名单**：`workdir` 必须是绝对路径，解析符号链接后要落在 `allowed_roots` 里；从它往上找 `.mcp.json`，碰到 `.git` 或出了白名单就停。不传 `workdir` 时用 shell 的 `default_workdir`。
+- **`${VAR}` 在服务端展开**：url、headers、command、args、env、cwd 支持 `${VAR}` / `${VAR:-默认值}`，从 runabout 进程的环境取值，仓库里的 `.mcp.json` 因此可以不写地址和令牌。
+  `tools.shell.env_strip_prefixes` 里的前缀不展开：这些变量本来就不给子 shell，不能借 `.mcp.json` 绕出来。
+- **stdio 先过 shell 规则**：`allow_stdio` 默认关。打开后，启动命令按 shell 的同一套规则判定，deny 直接拒，confirm 走确认令牌。
+  不这样的话，往白名单目录里写一份 `.mcp.json` 就能让 runabout 起任意进程，绕开 shell 的拦截。已缓存的连接不再检查，文件改了重建时会重新检查。
+- **连接缓存**：按 `.mcp.json` 路径加服务名缓存，文件内容变了就重建，空闲超过 `idle_ttl` 回收。
+- **说明跟着 `list` 给**：`list` 不带 `query` 时先输出服务握手时给的说明（同样 8 KB 上限），再列工具；带 `query` 时不附，免得每次过滤都重复几 KB。
+  说明要握手后才有，所以不放在只读 `.mcp.json`、不连服务的 `servers` 里。
+- **只在本机**：`.mcp.json` 读的是 runabout 所在机器，stdio 服务也在本机起，等于在本机执行；凭据不能用本机（`expose_local: false`，或 `allowed_targets` 里没有本机）时一律拒绝。
+
+### 已知边界
+
+- **按目录开通不是权限隔离**：能用本机的客户端，只要把那个目录当 `workdir` 传进来就能调。它解决的是“不该出现的会话里别出现”，要隔离得靠 `allowed_roots` 和凭据的 `allowed_targets`。
