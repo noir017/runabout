@@ -290,6 +290,10 @@ type ShellCfg struct {
 	// 返回进程 id 供 shell_output / shell_kill 使用；后台进程已满时照旧杀掉。
 	// 转后台的进程和 run_in_background 一样不受 MaxTimeout 限制：MaxTimeout 只管一次调用最多等多久。
 	BackgroundOnTimeout bool `yaml:"background_on_timeout"`
+	// LongJobHint 是运维写给调用方的一句话：长命令该交给什么去跑（比如网关的后台任务，跑完会唤醒调用方）。
+	// 设了它，shell 说明里关于长命令的那条、后台启动与超时转后台的返回、调用方断开的报错都改为指向它，
+	// run_in_background 只留给要在本轮里边跑边看输出的情况。留空（默认）时行为不变。
+	LongJobHint string `yaml:"long_job_hint"`
 	// Env 是注入到每条命令的额外环境变量。
 	Env map[string]string `yaml:"env"`
 	// EnvStripPrefixes 列出不从 runabout 自身环境传给子进程（本机命令、ssh 进程、

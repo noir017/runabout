@@ -520,6 +520,25 @@ func TestShellBackgroundOnTimeout(t *testing.T) {
 	}
 }
 
+func TestShellLongJobHint(t *testing.T) {
+	if Default().Tools.Shell.LongJobHint != "" {
+		t.Error("long_job_hint 默认应为空")
+	}
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	raw := "auth:\n  static_tokens: [{name: t, token: x}]\nserver:\n  base_url: https://mcp.example.com\n" +
+		"tools:\n  shell:\n    long_job_hint: 交给网关的后台任务\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tools.Shell.LongJobHint != "交给网关的后台任务" {
+		t.Errorf("应读到 long_job_hint，得到 %q", cfg.Tools.Shell.LongJobHint)
+	}
+}
+
 func TestImageURLRequiresBaseURL(t *testing.T) {
 	cfg := Default()
 	cfg.Auth.StaticTokens = []StaticToken{{Name: "t", Token: "x"}}

@@ -152,3 +152,40 @@ func TestShellDescriptionMentionsBackgroundForLongCommands(t *testing.T) {
 		t.Errorf("关掉转后台后仍应提示长命令用 run_in_background:\n%s", desc)
 	}
 }
+
+// 配了 long_job_hint：说明里长命令那条指向它，run_in_background 只留给边跑边看；
+// 后台启动和超时转后台的返回末尾也带上它。
+func TestShellLongJobHintPointsElsewhere(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	const hint = "改用 gateway_schedule（action=background），跑完会唤醒你"
+	d.Cfg.Tools.Shell.LongJobHint = hint
+	sh := &shellTool{d: d}
+
+	desc := sh.Definition().Description
+	if !strings.Contains(desc, "预计超过 4 分钟的命令（编译、备份、压测等）："+hint) || !strings.Contains(desc, "边跑边看输出") {
+		t.Errorf("说明里长命令那条应指向 long_job_hint:\n%s", desc)
+	}
+	if strings.Contains(desc, "请直接用 run_in_background=true") {
+		t.Errorf("配了提示就不该再叫长命令直接用 run_in_background:\n%s", desc)
+	}
+
+	out, isErr := call(t, sh, map[string]any{"command": "sleep 1", "run_in_background": true})
+	if isErr || !strings.HasSuffix(out, "长命令提示："+hint) {
+		t.Errorf("后台启动的返回应以提示结尾:\n%s", out)
+	}
+	out, isErr = call(t, sh, map[string]any{"command": "echo 开始; sleep 1", "timeout_ms": 300})
+	if isErr || procIDOf(out) == "" || !strings.Contains(out, "长命令提示："+hint) {
+		t.Errorf("超时转后台的返回应带上提示:\n%s", out)
+	}
+}
+
+// 没配 long_job_hint 时，后台启动的返回不多一个字。
+func TestShellNoLongJobHintNoNote(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	out, _ := call(t, &shellTool{d: d}, map[string]any{"command": "sleep 1", "run_in_background": true})
+	if strings.Contains(out, "长命令提示") {
+		t.Errorf("没配提示不应出现提示:\n%s", out)
+	}
+}

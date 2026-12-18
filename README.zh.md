@@ -57,7 +57,7 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 
 这种拆分是有意设计的：
 
-- `shell` 处理本质上以命令为主的操作。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。
+- `shell` 处理本质上以命令为主的操作。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
 - `shell_output` + `shell_kill` 补全长任务的生命周期管理；`shell_output` 带 `only_new=true` 与 `wait_ms` 时，一旦有新输出（短暂稳定后）就会提前返回，不必等满整个等待时间。
 - `read` + `edit` / `apply_patch` 提供比无限制写文件更安全的编辑流程：`edit` 贴合多数非 OpenAI 模型的训练格式，`apply_patch` 覆盖多处、多文件、重命名和删除的原子改动。
 - `search` + `glob` 提供代码库导航，无需额外增加目录列举工具。
@@ -430,7 +430,7 @@ RB_LOG_FORMAT
 | 客户端注册 | `auth.allow_dynamic_registration`、`auth.registration_token`、`auth.allow_unauthenticated_initialize` |
 | 目标白名单 | `auth.static_tokens[].allowed_targets`、`auth.client_policies` |
 | MCP 工具 | `tools.disabled`、`tools.query.enabled` |
-| Shell 执行 | `tools.shell.default_workdir`、timeout、`max_background`、`background_on_timeout`、`env`、`env_strip_prefixes` |
+| Shell 执行 | `tools.shell.default_workdir`、timeout、`max_background`、`background_on_timeout`、`long_job_hint`、`env`、`env_strip_prefixes` |
 | 文件与图片 | `tools.fs.max_read_bytes`、`tools.fs.max_image_*`、`tools.fs.image_max_edge`、`tools.fs.vision.*`、`tools.fs.image_url.*` |
 | 搜索与匹配 | `tools.search.use_ripgrep`、`tools.search.max_results`、`tools.search.max_glob_results`、`tools.search.ignore_dirs` |
 | 机群 | `fleet.expose_local`、`fleet.default_target`、`fleet.local_name`、`fleet.local_desc`、`fleet.hosts`（`ssh`、`workdir`、`approval`、`deny_paths`）、`fleet.ssh_command`、`fleet.probe_timeout`、`fleet.approval_check` |

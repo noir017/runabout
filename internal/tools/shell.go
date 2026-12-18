@@ -64,8 +64,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 支持管道、重定向、&&、for 循环等完整 bash 语法，命令在 %s -c 里执行。
 - 默认工作目录：%s；可用 workdir 指定，相对路径都相对于它。
 - %s
-- 预计超过 4 分钟的命令（编译、备份、压测等）请直接用 run_in_background=true，然后用 shell_output 拉输出、
-  shell_kill 结束：网页端一次调用约 5 分钟就会被客户端或链路断开，断开时仍在前台运行的命令会被终止。
+- %s
 - stdin 为空时命令的标准输入是 /dev/null，交互式命令会直接失败而不是卡住；需要喂输入就填 stdin。
 - 输出超过 %d 字节会保留头尾、省略中间。
 
@@ -75,7 +74,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
   confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
   token 一次性、限时，且只对签发它的那条命令和目标机器有效。`,
-			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), cfg.MaxOutputBytes),
+			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), cfg.MaxOutputBytes),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
 			"workdir":           strProp("工作目录，默认 " + workdirDoc),
@@ -92,6 +91,27 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 			OpenWorldHint:   mcp.Ptr(true),
 		},
 	}
+}
+
+// longJobDoc 是工具说明里关于长命令的一条：配了 long_job_hint 就指向它，run_in_background 只留给边跑边看。
+func (t *shellTool) longJobDoc() string {
+	const cut = "网页端一次调用约 5 分钟就会被客户端或链路断开，断开时仍在前台运行的命令会被终止。"
+	hint := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint)
+	if hint == "" {
+		return "预计超过 4 分钟的命令（编译、备份、压测等）请直接用 run_in_background=true，然后用 shell_output 拉输出、\n" +
+			"  shell_kill 结束：" + cut
+	}
+	return "预计超过 4 分钟的命令（编译、备份、压测等）：" + hint + "\n" +
+		"  只有要在这一轮里边跑边看输出时，才用 run_in_background=true + shell_output / shell_kill：" + cut
+}
+
+// longJobNote 附在后台启动、超时转后台的返回末尾，提醒长命令该交给谁；没配 long_job_hint 时为空。
+func (t *shellTool) longJobNote() string {
+	hint := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint)
+	if hint == "" {
+		return ""
+	}
+	return "\n\n长命令提示：" + hint
 }
 
 // timeoutDoc 是工具说明里关于超时的一条。
@@ -273,7 +293,9 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		t.d.Log.Warn("客户端断开，前台命令已终止", "target", target.name, "user", cc.Principal.Subject,
 			"dur", res.Duration.Round(time.Millisecond), "command", truncate(a.Command, 200))
 		hint := ""
-		if opt.background {
+		if h := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint); h != "" {
+			hint = "预计超过 4 分钟的命令：" + h
+		} else if opt.background {
 			hint = "预计超过 4 分钟的命令请用 run_in_background=true。"
 		}
 		r := mcp.ToolError("%s调用方在命令结束前断开了连接，命令运行 %s 后已被终止。%s",
@@ -380,6 +402,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 			"用 shell_output 查看输出（支持只看新增部分），用 shell_kill 结束它。",
 			p.ID, proc.Pid(), workdir, truncate(a.Command, 400))
 	}
+	text += t.longJobNote()
 	meta := map[string]any{"process_id": p.ID, "pid": proc.Pid(), "workdir": workdir}
 	if target.labeled {
 		meta["target"] = target.name
@@ -416,6 +439,7 @@ func (t *shellTool) handedOffResult(p *Proc, shown string, res fleet.Result, tar
 	fmt.Fprintf(&sb, "进程 id: %s\nPID: %d\n工作目录: %s\n\n", p.ID, p.proc.Pid(), workdir)
 	sb.WriteString("已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。\n\n")
 	sb.WriteString(section("output（截至目前，stdout 与 stderr 按时间合并）", shown))
+	sb.WriteString(t.longJobNote())
 
 	meta := map[string]any{
 		"process_id":   p.ID,
