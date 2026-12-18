@@ -41,7 +41,7 @@ The important security boundary is the process identity. If runabout runs as `ro
 
 ## Core tools
 
-The default MCP surface is limited to **8 tools**. `servers` is added only when `fleet.hosts` is configured. Some older implementations still exist in the source tree, but they are not exposed by default.
+The default MCP surface is limited to **8 tools**. `servers` is added only when `fleet.hosts` is configured. Older implementations (`write`, `list_dir`, `shell_list`) still exist in the source tree, but they are not exposed by default.
 
 | Tool | Purpose |
 |---|---|
@@ -57,46 +57,57 @@ The default MCP surface is limited to **8 tools**. `servers` is added only when 
 
 This split is intentional:
 
-- `shell` handles actions that are inherently command-oriented.
-- `read` + `edit` / `apply_patch` provide a safer file-editing workflow than an unrestricted file writer. `edit` is the format most non-OpenAI models are trained on; `apply_patch` covers multi-place, multi-file, rename and delete changes atomically.
+- `shell` handles actions that are inherently command-oriented. When a foreground command hits its timeout, `tools.shell.background_on_timeout` (enabled by default) hands it off to a background job instead of killing it (unless the background slot limit is full) and returns an 8-character hex `process_id` (unique prefixes are accepted). Handed-off jobs are no longer bounded by `max_timeout`, just like `run_in_background=true`.
+- `shell_output` + `shell_kill` complete the lifecycle for long-running commands. When `only_new=true` is passed to `shell_output` with `wait_ms`, it returns early as soon as new output arrives (after a brief settle window) instead of waiting out the full duration.
+- `read` + `edit` / `apply_patch` provide a safer file-editing workflow than an unrestricted file writer. `edit` is the format most non-OpenAI models are trained on; `apply_patch` covers multi-place, multi-file, rename, and delete changes atomically.
 - `search` + `glob` give the agent codebase navigation without adding separate directory/listing tools.
-- `shell_output` + `shell_kill` complete the lifecycle for long-running commands.
 
 The result is a small tool vocabulary that is easier for models to choose from and easier for operators to audit.
 
+### Image handling & optional `query` tool
+
+These capabilities apply in both single-machine and fleet modes:
+
+- **Image reading (`read`)**: Images are downscaled and re-encoded as JPEG when their long edge exceeds `image_max_edge` (1568px by default) or their processed size exceeds `max_image_bytes` (1.5 MiB by default); both original and processed dimensions are reported. Image detection uses file magic, not the extension. The original file limit for images is `max_image_source_bytes` (32 MB by default), separate from `max_read_bytes`; `max_image_pixels` and `max_image_concurrency` bound decoding memory and parallelism.
+- **Vision descriptions (`tools.fs.vision`, off by default)**: Appends a text description of each image for clients that do not pass MCP image blocks to the model. It calls an OpenAI-compatible `/chat/completions` endpoint; the API key is read from the environment variable named by `api_key_env`.
+- **On-demand image links (`tools.fs.image_url`, off by default)**: Adds an `image_url` parameter to `read` (default `false`). Without it, `read` still returns the MCP image block plus a one-line hint at the end. With `image_url=true`, `read` returns no image block; it keeps the processed image in memory and returns a `<server.base_url>/media/<token>` download link (valid for 5 minutes by default) so clients that cannot show MCP image blocks can download and view the image locally. `/media/` is not behind OAuth: it relies on a 256-bit random token and a short TTL, and the token is redacted from request logs. `server.base_url` must be reachable by the client, e.g. `https://mcp.example.com`.
+- **Read-only `query` tool (`tools.query.enabled`, off by default)**: Runs a whitelist of read-only commands (`ls`, `cat`, `grep`, `journalctl`, `systemctl status`, `docker ps`, …) without triggering confirmations. Options, subcommands, and `find` predicates are checked against explicit allowlists; anything that cannot be proven read-only is rejected with a hint to use `shell`.
+
 ## Fleet mode
 
-By default runabout operates the machine it runs on. A `fleet` section lets one endpoint reach several machines over ssh:
+By default runabout operates the machine it runs on. A `fleet` section lets one endpoint reach several machines over SSH:
 
 ```yaml
 fleet:
+  # Optional pure remote gateway mode (do not expose the local machine):
+  # expose_local: false
+  # default_target: "web1"
+  # Optional rename for the local machine in `target` (keeps `local` as alias):
+  # local_name: "box"
+  # local_desc: "dev machine"
   ssh_command: ["ssh", "-o", "BatchMode=yes"]
   probe_timeout: 10s
   approval_check: ""        # optional: exit 0 means this host is already approved
   hosts:
     - name: web1
       desc: public web host
-      workdir: /srv/app        # optional; defaults to the remote user's home
+      workdir: /srv/app     # optional; defaults to the remote user's home
     - name: nas
       desc: home NAS
       approval: true
 ```
 
-Each host can set `workdir`; relative paths on that host resolve there, and without it they resolve to the remote user's home. With `hosts` non-empty, `servers` is added and `shell`, `read`, `search`, `glob`, `edit`, `apply_patch` gain a `target` parameter whose enum lists the machines plus the local host. Without it, no `target` appears and behavior matches the single-machine version, with two intentional differences: `shell` no longer duplicates stdout/stderr in `structuredContent`, and `read`, `search`, `glob` now carry complete read-only annotations. `servers` probes all hosts in parallel (30-second cache) or returns one host's snapshot.
+Each host can set `workdir`; relative paths on that host resolve there, and without it they resolve to the remote user's home. With `hosts` non-empty, `servers` is added and `shell`, `read`, `search`, `glob`, `edit`, `apply_patch`, and `query` (when enabled) gain a `target` parameter whose enum lists the configured machines plus the local host (when exposed). Without `hosts`, no `target` appears and behavior matches the single-machine version, with two intentional differences: `shell` no longer duplicates stdout/stderr in `structuredContent`, and `read`, `search`, `glob` carry complete read-only annotations.
 
-The local host is called `local` in `target` by default. When runabout is installed directly on a machine that clients used to reach over ssh, set `local_name` to that machine's name (and `local_desc` for its `servers` description) so clients keep using the same `target`; `local` stays accepted as an alias, including where the config says `local` (`default_target`, `allowed_targets`, `target_deny_paths`, extension `target`).
+`servers` probes all hosts in parallel (bounded to 4 concurrent probes, deduplicated per host, with a 30-second cache for online results and a 5-second cache for failed probes) or returns one host's detailed snapshot when `target` is given.
 
-Hosts marked `approval: true` are probed only when `approval_check` exits 0; otherwise they are skipped and shown as not probed. runabout does not implement approval — the ssh layer blocks until the user approves.
+**Pure remote gateway mode**: set `fleet.expose_local: false` (requires at least one entry in `fleet.hosts`). The local machine is omitted from `target` enums and `servers`, and runabout does not depend on local Bash. Set `fleet.default_target` to pick a default remote host, or leave it empty to require `target` on every call.
+
+**Renaming the local target**: the local host is called `local` in `target` by default. When runabout is installed directly on a machine that clients used to reach over SSH, set `local_name` to that machine's name (and `local_desc` for its `servers` description) so clients keep using the same `target`; `local` stays accepted as an alias, including where the config says `local` (`default_target`, `allowed_targets`, `target_deny_paths`, extension `target`).
+
+Hosts marked `approval: true` are probed only when `approval_check` exits 0; otherwise they are skipped and shown as not probed. runabout does not implement approval — the SSH layer blocks until the user approves.
 
 Remote file writes overwrite in place (`cat > file`) so the inode does not change. Multi-file patches cannot be rolled back if the connection drops; the result lists what was written and what was not. Remote path deny rules match literally and do not resolve symlinks.
-
-Images returned by `read` are downscaled and re-encoded as JPEG when their long edge exceeds `image_max_edge` (1568px by default) or their size exceeds `max_image_bytes`; the original and processed dimensions are both reported. Image detection uses file magic, not the extension. The original file limit for images is `max_image_source_bytes` (32MB by default), separate from `max_read_bytes`; `max_image_pixels` and `max_image_concurrency` bound decoding memory and parallelism.
-
-An optional vision model (`tools.fs.vision`, off by default) can append a text description of each image, for clients that do not pass MCP image blocks to the model. It calls an OpenAI-compatible `/chat/completions` endpoint; the API key is read from the environment variable named by `api_key_env`.
-
-Optional on-demand image links (`tools.fs.image_url`, off by default) add an `image_url` parameter to `read` (default `false`). Without it, `read` still returns the MCP image block, plus a one-line hint at the end. With `image_url=true`, `read` returns no image block; it keeps the processed image in memory and returns a `<server.base_url>/media/<token>` download link (valid for 5 minutes by default), so clients that cannot show MCP image blocks can download and view the image locally. `/media/` is not behind OAuth: it relies on a 256-bit random token and a short TTL, and the token is redacted from request logs. `server.base_url` must be reachable by the client, e.g. `https://mcp.example.com`.
-
-An optional `query` tool (`tools.query.enabled`, off by default) runs a whitelist of read-only commands (ls, cat, grep, journalctl, systemctl status, docker ps, …) without triggering confirmations. Options, subcommands and find predicates are checked against explicit allowlists; anything that cannot be proven read-only is rejected with a hint to use `shell`.
 
 ## Upstream MCP passthrough
 
@@ -106,9 +117,16 @@ An optional `upstreams` list lets one runabout endpoint front other MCP servers.
 upstreams:
   - name: example                      # unique; used in logs and error messages
     url: "http://127.0.0.1:8790/mcp"   # MCP Streamable HTTP endpoint
-    token_env: "EXAMPLE_MCP_TOKEN"    # Bearer token env var; omit for no auth
+    token_env: "EXAMPLE_MCP_TOKEN"     # Bearer token env var; omit for no auth
     prefix: "ex"                       # exposed as ex_<tool>
-    tools: ["list_items", "read_item"]  # required whitelist
+    tools: ["list_items", "read_item"] # required whitelist
+    tool_annotations:                  # optional per-tool MCP annotation overrides
+      list_items:
+        title: "List items"
+        read_only: true
+        destructive: false
+        idempotent: true               # auto-retries once on connection reset / EOF / SSE timeout
+        open_world: false
     refresh_interval: 10m              # default 10m
     timeout: 60s                       # default 60s
     instructions: false                # append the upstream's initialize instructions
@@ -125,10 +143,11 @@ upstreams:
 - HTTP upstreams use Streamable HTTP; `token_env` names the environment variable holding the Bearer token. Tokens are read at request time; do not put credentials in the config file.
 - stdio upstreams are spawned at startup and speak newline-delimited JSON-RPC on one stdin/stdout. Requests are multiplexed concurrently and matched by id. The child environment contains only `PATH`, `HOME`, `LANG` plus the literal values in `env`; nothing else is inherited. `workdir` must be an absolute path. stderr is logged line by line, with long lines truncated.
 - If a stdio child exits, in-flight calls fail immediately. The child is restarted with the usual retry backoff and re-initialized before serving calls again. On shutdown runabout closes stdin, waits a few seconds for in-flight calls, then kills the process group.
+- `tool_annotations` overrides MCP `ToolAnnotations` per whitelisted tool (only specified fields are overridden). Tools marked `idempotent: true` are automatically retried once if a call fails due to a connection reset, EOF, or SSE timeout.
 - `instructions: true` stores the `instructions` from the upstream's `initialize` result and appends it to runabout's own instructions, under a header naming the upstream and its tool prefix (`<prefix>_<tool>`). Upstreams that have not connected yet are skipped. Each section is capped at 8 KiB; longer text is truncated and a warning is logged.
-- The tool list is fetched in the background at startup and refreshed every `refresh_interval`. Descriptions, titles and `inputSchema` come from the upstream.
+- The tool list is fetched in the background at startup and refreshed every `refresh_interval`. Descriptions, titles, and `inputSchema` come from the upstream.
 - Only whitelisted tools are exposed. The exposed name set is fixed by config, so `tools/list` stays stable even while the upstream is down.
-- Tool definitions are size-bounded. A single `tools/list` page is capped at 4 MiB and all pages together at 32 MiB; each tool's name, title, description and `inputSchema` are checked as soon as the page is decoded (128 B / 1 KiB / 64 KiB / 256 KiB). A whitelisted tool that exceeds a limit is skipped for that refresh only: it keeps its previous definition (or a placeholder if there is none), other tools still update, and runabout logs one warning per tool instead of failing the whole refresh.
+- Tool definitions are size-bounded. A single `tools/list` page is capped at 4 MiB and all pages together at 32 MiB; each tool's name, title, description, and `inputSchema` are checked as soon as the page is decoded (128 B / 1 KiB / 64 KiB / 256 KiB). A whitelisted tool that exceeds a limit is skipped for that refresh only: it keeps its previous definition (or a placeholder if there is none), other tools still update, and runabout logs one warning per tool instead of failing the whole refresh.
 - `tools/call` is forwarded verbatim, and the upstream result is returned unchanged, including content blocks and fields runabout does not model.
 - An unreachable upstream only makes its own tools return an error; runabout's built-in tools are unaffected.
 - Passthrough calls are audited like any other tool call, under the prefixed tool name.
@@ -150,29 +169,29 @@ project_mcp:
 - Streamable HTTP (with `headers`) and stdio (`command`/`args`/`env`/`cwd`) are supported. `${VAR}` and `${VAR:-default}` are expanded from runabout's environment, except variables matching `tools.shell.env_strip_prefixes`.
 - Connections are cached per `.mcp.json` content; editing the file rebuilds them on the next call, so rotating a token needs no restart.
 - Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited.
-- Tokens stay in runabout's memory; `servers` shows only names, transports and redacted URLs.
+- Tokens stay in runabout's memory; `servers` shows only names, transports, and redacted URLs.
 
 ## Security model
 
-runabout is not a sandbox. It is a **policy and access-control layer around a real Linux process**.
+runabout is not a sandbox. It is a **policy and access-control layer around a real Linux process**, designed to run behind a reverse proxy or tunnel rather than exposing plain HTTP directly to the Internet.
 
-Security comes from several layers:
+Security comes from seven layers:
 
-1. **OAuth 2.1 + PKCE** protects the remote MCP endpoint.
-2. **Bearer authentication** can be used for static-token clients and automation.
-3. **Shell policy** can deny or require confirmation for risky commands.
-4. **Path guards** can deny reads/writes to selected paths for file tools (remote paths are matched literally).
-5. **Confirmation tokens** allow an agent to stop and request approval before a risky action.
-6. **Audit logging** records tool calls for later inspection.
-7. **OS/container permissions** remain the final boundary.
+1. **Edge HTTPS** — TLS is terminated by Cloudflare Tunnel, Nginx, Caddy, or another ingress layer.
+2. **OAuth 2.1 + PKCE & Bearer authentication** — remote clients authenticate against the built-in authorization server (RFC 7591 dynamic registration, authorization code + PKCE, local token issuance and rotation), or via static Bearer tokens for automation.
+3. **Process identity & OS/container permissions** — commands run as the Unix user running runabout; OS and container boundaries remain the final enforcement layer.
+4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
+5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally).
+6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time, scoped token before a risky action.
+7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection.
 
-Upstream passthrough adds two boundaries to be aware of:
+Upstream passthrough adds three boundaries to be aware of:
 
 - All passthrough tools share the single upstream token named by `token_env`. runabout does not scope that token per caller or per tool, and upstream tools are **not** constrained by `auth.static_tokens[].allowed_targets` or `auth.client_policies`.
 - Upstream `annotations` are forwarded as-is and can be overridden per tool via `tool_annotations` (for example, adding `read_only: true` for read-only upstream tools that omit annotations). runabout does not verify `readOnlyHint`, and its shell and path policy does not apply to upstream calls; the upstream's own permissions are the boundary.
 - stdio upstreams run as child processes with runabout's OS privileges. runabout narrows their environment to `PATH`, `HOME`, `LANG` plus `env`, but it is not a sandbox.
 
-Do not treat runabout's policy as a replacement for Linux permissions. A process that can run unrestricted `sudo` can usually bypass application-level restrictions.
+Do not treat runabout's policy as a replacement for Linux permissions. **Never run runabout as `root` unless you explicitly intend to give the agent root access.**
 
 ## Requirements
 
@@ -186,8 +205,10 @@ Do not treat runabout's policy as a replacement for Linux permissions. A process
 ### Build
 
 ```bash
-make build
-make test
+make build          # build bin/runabout
+make test           # unit + E2E tests
+make docker         # build full Debian-slim image
+make docker-gateway # build minimal Alpine gateway image
 ```
 
 The binary is written to `bin/runabout`.
@@ -206,7 +227,7 @@ server:
   base_url: "https://runabout.example.com"
 ```
 
-`server.base_url` must exactly match the public origin used by the MCP client. OAuth metadata and redirect validation depend on it.
+Do not include a trailing `/`. `server.base_url` must exactly match the public origin used by the MCP client; OAuth metadata and redirect validation depend on it.
 
 ### Start
 
@@ -214,7 +235,7 @@ server:
 ./bin/runabout serve -c configs/config.yaml
 ```
 
-The default listener is `127.0.0.1:8484`.
+The default listener is `127.0.0.1:8484`. The root path (`https://your.domain/`) serves a brief landing page with connection details, and the MCP endpoint is `https://your.domain/mcp`.
 
 ## Expose it over HTTPS
 
@@ -241,11 +262,11 @@ location / {
 }
 ```
 
-`proxy_buffering off` and a long read timeout are important for Streamable HTTP and long-running commands.
+`proxy_buffering off` and a long read timeout are important for Streamable HTTP, SSE keepalive, and long-running commands.
 
 ## Docker
 
-The repository includes a Docker Compose deployment.
+The repository includes a Docker Compose deployment (`deploy/docker-compose.yml`, Debian-slim full image with common dev/admin tools, supporting amd64 and arm64):
 
 ```bash
 cd deploy
@@ -254,31 +275,55 @@ cp ../configs/config.example.yaml config.yaml
 docker compose up -d --build
 ```
 
-Set at least `RB_BASE_URL` in `.env`. The container runs as the non-root `agent` user by default.
+Set at least `RB_BASE_URL` in `.env`. The container runs as the non-root `agent` user by default. When bind-mounting a workspace, set `AGENT_UID` / `AGENT_GID` to match the owner of the files on the host.
 
-When bind-mounting a workspace, set `AGENT_UID` / `AGENT_GID` to match the owner of the files on the host.
+By default the full image grants passwordless sudo inside the container so the agent can install missing packages. Remember that this is effectively root **inside the container**. To disable it:
 
-The container intentionally includes a useful Linux userspace for agent operations. If passwordless sudo is enabled, remember that it is effectively root **inside the container**. Keep the container boundary meaningful by limiting mounts and capabilities.
+```env
+SUDO_NOPASSWD=false
+```
 
-OAuth state and audit data live in the `mcp-data` volume. Do not expose that volume to the agent's workspace.
+Share the ingress network with your tunnel or reverse proxy. For Cloudflare Tunnel in Docker:
+
+```bash
+docker network create cloudflared
+docker network connect cloudflared <cloudflared-container>
+```
+
+Point the tunnel's public hostname to `http://runabout:8484` (do not use `127.0.0.1:8484` from another container, as that points to the tunnel container itself).
+
+OAuth state and audit data live in the `mcp-data` volume (`/var/lib/runabout`). Do not expose that directory to the agent's workspace.
+
+### Minimal gateway container
+
+For pure remote fleet mode (`fleet.expose_local: false`), `deploy/Dockerfile` provides a `gateway` target (~30 MB Alpine 3.21 image with only `runabout`, `openssh-client`, CA certs, and `tini` — no Bash, sudo, or dev toolchain) alongside `deploy/docker-compose.gateway.yml`:
+
+```bash
+cd deploy
+cp .env.example .env
+cp ../configs/config.example.yaml config.yaml
+docker compose -f docker-compose.gateway.yml up -d --build
+```
+
+You can also build the image directly with `make docker-gateway`.
 
 ## Bare-metal systemd
 
-`deploy/runabout.service` provides a systemd unit. Prebuilt linux amd64 / arm64 binaries with `SHA256SUMS` are on [Releases](https://github.com/noir017/runabout/releases). A typical installation is:
+`deploy/runabout.service` provides a systemd unit. Prebuilt Linux amd64 / arm64 binaries with `SHA256SUMS` are on [Releases](https://github.com/noir017/runabout/releases). A typical installation is:
 
 ```text
 /usr/local/bin/runabout
 /etc/runabout/config.yaml
 ```
 
-Then:
+Create a dedicated `agent` user, then start the service:
 
 ```bash
 systemctl daemon-reload
 systemctl enable --now runabout
 ```
 
-Run the service as a dedicated user. Grant additional privileges through sudoers rather than running runabout itself as root.
+Grant additional privileges through sudoers rather than running runabout itself as root. In pure remote gateway mode (`fleet.expose_local: false`), you can uncomment `ProtectSystem=strict` and `ReadWritePaths=/var/lib/runabout /tmp` in `deploy/runabout.service` to tighten local filesystem access further.
 
 ## Connect an MCP client
 
@@ -288,30 +333,30 @@ The MCP endpoint is:
 https://your.domain/mcp
 ```
 
-For an OAuth-capable client, use the endpoint and select OAuth. Dynamic client registration is enabled by default because clients such as ChatGPT can use it.
-
 Supported/verified client shapes include:
 
-- ChatGPT custom connectors / developer mode
-- Claude Code with remote HTTP MCP
+- **ChatGPT** custom connectors / developer mode
+- **Claude Code** with remote HTTP MCP
 - Other clients implementing remote MCP + OAuth
 
-Some clients send a bare `initialize` while validating that the URL is an MCP
-server, and treat the resulting 401 as "not a valid MCP server" without ever
-following the OAuth entry point advertised in `WWW-Authenticate`. Gemini custom
-connectors behave this way (`User-Agent: Google`, server-side, no `Origin` and no
-`Authorization`). Such clients need the handshake itself to be let through:
+Claude Code example:
+
+```bash
+claude mcp add --transport http runabout https://your.domain/mcp
+```
+
+Dynamic client registration is enabled by default (`auth.allow_dynamic_registration: true`) because clients such as ChatGPT rely on it. To protect `/oauth/register`, set `auth.registration_token`.
+
+Some clients send a bare `initialize` while validating that the URL is an MCP server, and treat the resulting 401 as "not a valid MCP server" without ever following the OAuth entry point advertised in `WWW-Authenticate`. Gemini custom connectors behave this way (`User-Agent: Google`, server-side, no `Origin` and no `Authorization`). Such clients need the handshake itself to be let through:
 
 ```yaml
 auth:
   allow_unauthenticated_initialize: true
 ```
 
-Only `initialize` and `notifications/initialized` pass anonymously; `tools/list`
-and `tools/call` still require a Bearer token, because the auth middleware checks
-every request and the anonymous session is rejected on the next hop. The cost is
-that serverInfo (name, version) and the instructions text become readable without
-authentication. The tool list is unaffected. Disabled by default.
+Only `initialize` and `notifications/initialized` pass anonymously; `tools/list` and `tools/call` still require a Bearer token, because the auth middleware checks every request and the anonymous session is rejected on the next hop. The cost is that `serverInfo` (name, version) and the `instructions` text become readable without authentication; the tool list is unaffected. Disabled by default.
+
+Separately, `DELETE /mcp` requests that carry an existing `Mcp-Session-Id` are allowed without a Bearer token so clients that omit credentials on session teardown can close sessions cleanly without generating 401 noise (non-existent session IDs still receive 401).
 
 For automation or a client that does not use OAuth, generate a static token:
 
@@ -319,7 +364,17 @@ For automation or a client that does not use OAuth, generate a static token:
 ./bin/runabout gen-token
 ```
 
-Add it under `auth.static_tokens` and send:
+Add it under `auth.static_tokens`:
+
+```yaml
+auth:
+  static_tokens:
+    - name: "automation"
+      token: "<token>"
+      # allowed_targets: ["web1"]  # optional target whitelist
+```
+
+And send:
 
 ```http
 Authorization: Bearer <token>
@@ -340,7 +395,7 @@ The repository also ships an end-to-end smoke test:
 ./skills/runabout-deploy/smoke.sh https://your.domain [static-token]
 ```
 
-It checks liveness, OAuth metadata, authentication challenges, CORS, the MCP handshake, and `tools/list`.
+It checks liveness, OAuth metadata, 401 authentication challenges, CORS preflight, the MCP handshake, and `tools/list`.
 
 ## Configuration
 
@@ -359,25 +414,27 @@ RB_LOG_LEVEL
 RB_LOG_FORMAT
 ```
 
-`RB_CONFIG` can select the configuration file when `-c` is not supplied.
+`RB_CONFIG` selects the configuration file when `-c` is not supplied.
 
-The most commonly changed settings are:
+Commonly changed settings:
 
 | Area | Configuration |
 |---|---|
-| Listener / public URL | `server.listen`, `server.base_url` |
+| Server & sessions | `server.listen`, `server.base_url`, `server.trust_proxy`, `server.allowed_origins`, `server.session_ttl`, `server.strict_sessions`, `server.data_dir`, `server.read_timeout`, `server.write_timeout` |
 | Login accounts | `auth.users`, `auth.session_cookie_ttl` |
 | Client registration | `auth.allow_dynamic_registration`, `auth.registration_token`, `auth.allow_unauthenticated_initialize` |
-| MCP tools | `tools.disabled` |
-| Shell execution | `tools.shell.default_workdir`, timeouts, `max_background`, `background_on_timeout`, `env`, `env_strip_prefixes` |
-| Fleet | `fleet.hosts`, `fleet.ssh_command`, `fleet.probe_timeout`, `fleet.approval_check` |
 | Target scoping | `auth.static_tokens[].allowed_targets`, `auth.client_policies` |
-| File access | `policy.write_deny_paths`, `policy.read_deny_paths`, `policy.deny_paths`, `policy.target_deny_paths` |
+| MCP tools | `tools.disabled`, `tools.query.enabled` |
+| Shell execution | `tools.shell.default_workdir`, timeouts, `max_background`, `background_on_timeout`, `env`, `env_strip_prefixes` |
+| File & image tools | `tools.fs.max_read_bytes`, `tools.fs.max_image_*`, `tools.fs.image_max_edge`, `tools.fs.vision.*`, `tools.fs.image_url.*` |
+| Search & glob | `tools.search.use_ripgrep`, `tools.search.max_results`, `tools.search.max_glob_results`, `tools.search.ignore_dirs` |
+| Fleet | `fleet.expose_local`, `fleet.default_target`, `fleet.local_name`, `fleet.local_desc`, `fleet.hosts` (`ssh`, `workdir`, `approval`, `deny_paths`), `fleet.ssh_command`, `fleet.probe_timeout`, `fleet.approval_check` |
+| File access policy | `policy.write_deny_paths`, `policy.read_deny_paths`, `policy.deny_paths`, `policy.target_deny_paths` |
 | Shell policy | `policy.disabled_shell_rules`, `policy.downgrade_to_confirm`, `policy.extra_shell_rules` |
 | Extensions | `extensions.skill`, `extensions.fleetherd_task` (disabled by default) |
 | Upstream passthrough | `upstreams` (disabled by default) |
 | Project MCP proxy | `project_mcp` (disabled by default) |
-| Audit | `audit.enabled`, `audit.log_args`, `audit.file` |
+| Audit | `audit.enabled`, `audit.log_args`, `audit.max_args`, `audit.file` |
 | Source disclosure | `server.source_url` |
 
 ### Example shell rule
@@ -393,9 +450,7 @@ policy:
       arg_regex: '\bdestroy\b'
 ```
 
-Use `deny` for commands that should never be allowed and `confirm` for commands that require an explicit approval step.
-
-After changing policy rules:
+Use `deny` for commands that should never be allowed and `confirm` for commands that require an explicit approval step. After changing policy rules, run:
 
 ```bash
 make test-policy
@@ -406,23 +461,24 @@ make test-policy
 Optional integration tools live under `extensions` and are **disabled by default** so the core tool surface stays minimal. When enabled, they reuse the fleet execution channel, output truncation, timeouts, `allowed_targets` checks, and audit logging:
 
 - `extensions.skill`: exposes `skill` (`list | search | read`), bridging `fleetherd skills` (BM25 search and read) on the configured `target`.
-- `extensions.fleetherd_task`: exposes `fleetherd_task` (`agents | new | send | read | list | status | stop`) with strict action whitelisting, argv-safe execution, internal `web-bridge` mapping resolution for `session_ref` (never logging or returning `FLEETHERD_TURN_TOKEN`), and optional `empty_topic_command` for blank coordination topics when `session_ref` is absent. `stop` requires `topic` and forwards to `task-stop`.
+- `extensions.fleetherd_task`: exposes `fleetherd_task` (`agents | new | send | read | list | status | stop`) with strict action whitelisting, argv-safe execution, internal `web-bridge` mapping resolution for `session_ref` (never logging or returning `FLEETHERD_TURN_TOKEN`), optional `web_ui_base_url` for appending direct Web UI topic links to outputs, and optional `empty_topic_command` for blank coordination topics when `session_ref` is absent. `stop` requires `topic` and forwards to `task-stop`.
 
 ## CLI
 
 ```text
-runabout serve [-c config]        start the server
-runabout hash-password [password] bcrypt hash for auth.users
-runabout gen-token                generate a random static token
-runabout check-policy 'command'   inspect shell policy decisions
-runabout version                  print the version
+runabout serve [-c config]                 start the server (default subcommand)
+runabout hash-password [password]          bcrypt hash for auth.users
+runabout gen-token                         generate a random static token
+runabout check-policy [-c config] 'cmd'    inspect shell policy decisions
+runabout version                           print the version and license info
 ```
 
-`check-policy` returns exit status `2` for deny and `3` for confirm.
+- `serve` is the default subcommand. When neither `-c` nor `RB_CONFIG` is set, runabout automatically loads `/etc/runabout/config.yaml` if it exists; otherwise it uses defaults plus environment variables.
+- `check-policy` accepts `-c` to include custom rules from a config file and returns exit status `0` for allow, `2` for deny, and `3` for confirm.
 
 ## Skills
 
-The `skills/` directory contains reusable agent instructions for operating runabout:
+The `skills/` directory contains reusable agent instructions for operating runabout (symlinkable into `.claude/skills/`):
 
 - `runabout-deploy` — deployment and smoke testing
 - `runabout-connect` — MCP connector setup
@@ -434,12 +490,17 @@ See [skills/README.md](skills/README.md).
 ## Development
 
 ```bash
+make build
+make build-amd64
+make build-arm64
 make fmt
 make vet
 make test
 make check
 make test-policy
 make docker
+make docker-gateway
+make clean
 ```
 
 The main packages are:
@@ -450,24 +511,37 @@ internal/app          HTTP application assembly
 internal/auth         OAuth 2.1 and bearer authentication
 internal/mcp          JSON-RPC, MCP registry, Streamable HTTP
 internal/tools        shell and agent tools
-internal/fleet        local/ssh runners and remote file access
+internal/fleet        local/SSH runners and remote file access
+internal/upstream     upstream MCP passthrough and project_mcp pool
+internal/imaging      image downscaling/re-encoding and vision descriptions
+internal/media        in-memory temporary image link store (/media/<token>)
 internal/policy       shell rules, path guards, confirmations
+internal/globmatch    glob matching with ** support
 internal/audit        JSONL audit logging
 internal/config       YAML configuration and validation
+internal/idgen        random ID and secret generation
 ```
 
-To add a tool, implement `mcp.Handler` (`Definition()` + `Call()`) and register it in `tools.All()`. Keep the default tool surface small; a new tool should provide a capability that cannot be expressed cleanly by the existing tools.
-
-`configs/config.example.yaml` is parsed in strict mode by tests, so keep it synchronized with the configuration structs.
+- **Adding a tool**: implement `mcp.Handler` (`Definition()` + `Call()`) and register it in `tools.All()`. Keep the default tool surface small; a new tool should provide a capability that cannot be expressed cleanly by the existing tools.
+- **Shell rules**: built-in rules live in `builtinCmdRules()`. Prefer `policy.extra_shell_rules` (`command` + `arg_regex`) over modifying source code whenever a rule can be expressed via config.
+- **Config compatibility**: `configs/config.example.yaml` is parsed in strict mode (`KnownFields`) by tests, so keep it synchronized with the configuration structs.
 
 ## Compatibility
 
 - MCP protocol: `2025-06-18`, `2025-03-26`, `2024-11-05`
 - Transport: Streamable HTTP
-- MCP endpoint: `POST /mcp`, `GET /mcp`, `DELETE /mcp`
+- MCP endpoint: `POST /mcp`, `GET /mcp` (SSE), `DELETE /mcp` (also mounted at `/mcp/` for trailing-slash compatibility)
+- Long-running `POST /mcp` calls: when execution exceeds 15s and the client's `Accept` header includes `text/event-stream`, runabout automatically switches to an SSE stream with periodic heartbeat comments to prevent reverse-proxy/CDN first-byte timeouts
 - OAuth: OAuth 2.1-style authorization code + PKCE, local token issuance, and RFC 7591 dynamic registration
 - Architectures: amd64 and arm64
 
-## License
+## Source availability & License
 
-[GNU AGPL v3 or later](LICENSE). Copyright (C) 2026 noir017.
+runabout is licensed under [GNU AGPL v3 or later](LICENSE). Copyright (C) 2026 noir017.
+
+If you modify runabout and make the modified version available over a network, AGPL §13 may require providing users with the corresponding modified source code. Set `server.source_url` to point to your repository so it is exposed on the landing page and `/healthz`:
+
+```yaml
+server:
+  source_url: "https://github.com/yourname/your-runabout"
+```
