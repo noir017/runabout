@@ -97,6 +97,10 @@ tools:
     # shell_kill 跟进）；后台进程已满时照旧杀掉。转后台的进程和 run_in_background 一样
     # 不受 max_timeout 限制：max_timeout 只管一次调用最多等多久。
     background_on_timeout: true
+    # 长命令该交给什么去跑，写给调用方看的一句话（默认空）。设了它，shell 说明里关于长命令的那条、
+    # 后台启动与超时转后台的返回都改为指向它，run_in_background 只留给本轮里边跑边看输出的情况。
+    # 例：调用方也接了一个能在后台跑命令、跑完再唤醒它的服务时，写明用哪个工具、怎么传参。
+    # long_job_hint: "改用 gateway_schedule（action=background，bash=命令），跑完会把结果唤醒回当前会话，不要轮询"
     env: {}
     #  PATH: "/usr/local/bin:/usr/bin:/bin"
     # runabout 自身环境里这些前缀的变量不传给命令（本机命令、ssh 进程、approval_check）。
