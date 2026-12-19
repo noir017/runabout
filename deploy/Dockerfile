@@ -4,7 +4,7 @@
 # 构建：docker compose -f deploy/docker-compose.yml build
 #
 # ---------- 构建 ----------
-FROM golang:1.25-bookworm AS build
+FROM golang:1.27-bookworm AS build
 WORKDIR /src
 
 # 先只拷依赖清单，改代码不必重下模块。
@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # 适合纯远端机群模式（fleet.expose_local: false）：只保留 runabout 静态二进制、
 # openssh-client、CA 证书与 tini，体积约 30MB，不带 bash / sudo / 编译器。
 # 构建：docker build -f deploy/Dockerfile --target gateway -t runabout:gateway .
-FROM alpine:3.21 AS gateway
+FROM alpine:3.24 AS gateway
 
 RUN apk add --no-cache \
       ca-certificates \
