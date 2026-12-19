@@ -2,9 +2,12 @@
 
 标「需你定」的条目要先拍板再动手。
 
+2026-12-19 增量核对：以 67272df 为界，之后有 3 个提交（e810879、3213d70、c0601ea），已发 v0.2.5，main 上没有未发版的提交，Release 流水线全绿。
+
 ## P1
 
-- [ ] 发 v0.2.4，带上 f813633 的 search 提速（需你定：发不发、什么时候发）
+- [x] 发 v0.2.4，带上 f813633 的 search 提速（需你定：发不发、什么时候发）
+  - 已完成：v0.2.4（e44a42f，12-13）已发；之后又发了 v0.2.5（c0601ea，12-18，含 long_job_hint）
   - 为什么：最新 Release v0.2.3 不含 rg 读够即停和远端 grep 回退的修复；main 上 go test 已全绿
   - 出处：`git log v0.2.3..main`
 
@@ -14,7 +17,7 @@
 
 - [ ] 修掉指向不存在工具的提示：read 遇到目录时不再说「请用 list_dir」，shell 的 label 描述不再提 shell_list
   - 为什么：list_dir 和 shell_list 没注册到 MCP，模型照提示调用只会失败
-  - 出处：internal/tools/fs.go:111、internal/tools/shell.go:86、internal/tools/base.go:51
+  - 出处：internal/tools/fs.go:111、internal/tools/shell.go:85、internal/tools/base.go:51
 
 - [ ] 远端 shell_kill 的返回里写明「只断开了 ssh，远端进程可能仍在运行」
   - 为什么：现在调用方会以为远端进程已经结束
@@ -29,7 +32,7 @@
 
 - [ ] ssh 中途断开被误报成「连不上」：区分握手失败和中途断开；中途断开时保留已收到的输出，提示命令可能已部分执行；只读工具重试一次
   - 为什么：连接错误只靠 stderr 子串判断，`"Connection "` 会命中会话中途断开时的「Connection to X closed by remote host」，于是返回「连不上」并丢掉已收到的 stdout；频率低，但会误导调用方
-  - 出处：internal/fleet/ssh.go:96-97/116，internal/tools/shell.go:262-266
+  - 出处：internal/fleet/ssh.go:96-97/118，internal/tools/shell.go:286
 
 - [ ] 审计日志按大小轮转；两份 truncate 合成按 rune 截断的共用函数
   - 为什么：audit.jsonl 只用 O_APPEND 打开，不轮转；按字节截断切坏中文，177 条含 U+FFFD 的错误记录里有 175 条乱码正好出在截断处
@@ -40,15 +43,16 @@
   - 出处：internal/audit/audit.go 的 Record 字段
 
 - [ ] 同步文档
-  - search 回退提示「glob、context_lines 等参数可能不生效」已过时（search.go:443-444、DESIGN.md:380）
-  - README 中英文的包列表补上 upstream、imaging、media、globmatch、idgen
+  - search 回退提示「glob、context_lines 等参数可能不生效」已过时（search.go:444、DESIGN.md:383）
+  - ~~README 中英文的包列表补上 upstream、imaging、media、globmatch、idgen~~ 已完成（e810879）
+  - DESIGN.md 补上 `tools.shell.long_job_hint`：3213d70 只改了 README 和 config 示例，DESIGN 的 shell 一节（`background_on_timeout` 那段）没提
   - skills/runabout-troubleshoot/SKILL.md:150 去掉 write、list_dir
   - deploy/.env.example:7、deploy/docker-compose*.yml、skills/runabout-deploy/SKILL.md:88/90 的版本默认值不再写 0.1.0
   - configs/config.example.yaml 补上 server.read_timeout、server.write_timeout、auth.issuer、tool_annotations.open_world
   - 为什么：文档与代码对不上，会误导部署和排障
 
 - [ ] GHCR 镜像怎么维护（需你定：随 release 自动构建，还是在 README 里写明不维护）
-  - 为什么：latest 停在 6aa8946，落后 main 31 个提交，直接 pull 的人拿到的是旧版
+  - 为什么：latest 停在 6aa8946，落后 main 31 个提交，直接 pull 的人拿到的是旧版（12-19：已落后 37 个提交、跨了 v0.2.4 和 v0.2.5 两次发版，docker.yml 最后一次运行仍是 11-22）
   - 出处：.github/workflows/docker.yml
 
 ## P3
