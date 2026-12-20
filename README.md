@@ -422,6 +422,7 @@ Commonly changed settings:
 |---|---|
 | Server & sessions | `server.listen`, `server.base_url`, `server.trust_proxy`, `server.allowed_origins`, `server.session_ttl`, `server.strict_sessions`, `server.data_dir`, `server.read_timeout`, `server.write_timeout` |
 | Login accounts | `auth.users`, `auth.session_cookie_ttl` |
+| Token lifetime | `auth.access_token_ttl`, `auth.access_token_sliding` (on by default: tokens in use keep extending, so the TTL acts as an idle limit), `auth.refresh_token_ttl` |
 | Client registration | `auth.allow_dynamic_registration`, `auth.registration_token`, `auth.allow_unauthenticated_initialize` |
 | Target scoping | `auth.static_tokens[].allowed_targets`, `auth.client_policies` |
 | MCP tools | `tools.disabled`, `tools.query.enabled` |

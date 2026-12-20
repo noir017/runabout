@@ -235,6 +235,11 @@ type Auth struct {
 	RefreshTokenTTL   time.Duration `yaml:"refresh_token_ttl"`
 	AuthCodeTTL       time.Duration `yaml:"auth_code_ttl"`
 	SessionCookieTTL  time.Duration `yaml:"session_cookie_ttl"`
+	// AccessTokenSliding 打开访问令牌滑动续期（默认开）：令牌被使用时剩余有效期不足
+	// access_token_ttl 的一半，就顺延到"现在 + access_token_ttl"。在用的连接器不会到期掉线，
+	// access_token_ttl 实际成了闲置上限。有些客户端令牌过期后不会用 refresh_token 换新，
+	// 而是直接要用户重新授权，靠它才能长期挂着。关掉则令牌从签发起满 access_token_ttl 即失效。
+	AccessTokenSliding bool `yaml:"access_token_sliding"`
 	// StaticTokens 是绕过 OAuth 的长期令牌，方便 curl 调试或别的 agent 直连。
 	StaticTokens []StaticToken `yaml:"static_tokens"`
 	// ClientPolicies 按 OAuth client_id 或 client_name 限制可访问的 target 白名单。
@@ -418,6 +423,7 @@ func Default() *Config {
 			Enabled:                  true,
 			AllowDynamicRegistration: true,
 			AccessTokenTTL:           time.Hour,
+			AccessTokenSliding:       true,
 			RefreshTokenTTL:          30 * 24 * time.Hour,
 			AuthCodeTTL:              5 * time.Minute,
 			SessionCookieTTL:         12 * time.Hour,

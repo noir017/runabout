@@ -100,7 +100,8 @@ docker compose logs | grep -i 'resource 与本服务不一致'
 地址与 `base_url` 有细微差异（尾斜杠、http/https、域名不同）。runabout 只记录不拒绝，
 所以它不会直接导致 401，但它是"地址配错了"的确凿信号，顺着改。
 
-真正的 401 原因按概率排：令牌过期（默认 1h，客户端该用 refresh_token）、
+真正的 401 原因按概率排：令牌过期（默认闲置 1h；`access_token_sliding` 开着时在用的令牌
+会自动顺延，过期多半是闲置超过 `access_token_ttl` 或关了滑动续期，客户端该用 refresh_token）、
 静态令牌抄错、`Authorization` 头没带上。
 
 ### 容器起不来 / crash loop

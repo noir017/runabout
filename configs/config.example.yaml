@@ -49,6 +49,10 @@ auth:
   registration_token: ""
 
   access_token_ttl: 1h
+  # 滑动续期：令牌被使用时剩余有效期不足 access_token_ttl 的一半，就顺延一个 access_token_ttl，
+  # 在用的连接器不会到期掉线，access_token_ttl 实际成了闲置上限。有些客户端令牌过期后
+  # 不会用 refresh_token 换新、直接要求重新授权，靠它才能长期挂着。关掉则签发满 TTL 即失效。
+  access_token_sliding: true
   refresh_token_ttl: 720h
   auth_code_ttl: 5m
   # 浏览器登录态有效期，用于再次授权时免密。设为 0 表示每次都要输密码。

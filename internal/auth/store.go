@@ -224,6 +224,30 @@ func (s *Store) LookupAccessToken(raw string) (*Token, bool) {
 	return t, ok
 }
 
+// RenewAccessToken 滑动续期：剩余有效期不足 ttl 的一半时，把到期时间顺延到 now+ttl。
+// 只延不缩，已过期的不救。"不足一半才续"把写盘压到每个令牌每 ttl/2 至多一次。
+// 记录整条替换而不原地改：并发请求手里可能还拿着旧指针在读 ExpiresAt。
+func (s *Store) RenewAccessToken(hash string, ttl time.Duration) bool {
+	if ttl <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.data.Tokens[hash]
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if now.After(t.ExpiresAt) || t.ExpiresAt.Sub(now) >= ttl/2 {
+		return false
+	}
+	renewed := *t
+	renewed.ExpiresAt = now.Add(ttl)
+	s.data.Tokens[hash] = &renewed
+	s.save()
+	return true
+}
+
 // ---------- 刷新令牌 ----------
 
 func (s *Store) IssueRefreshToken(clientID, subject, scope, resource string, ttl time.Duration) (string, *Refresh) {
