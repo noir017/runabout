@@ -5,6 +5,8 @@
 package audit
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -19,21 +21,23 @@ import (
 
 // Record 是一条审计记录。
 type Record struct {
-	Time     string          `json:"ts"`
-	Event    string          `json:"event"`
-	User     string          `json:"user,omitempty"`
-	ClientID string          `json:"client_id,omitempty"`
-	AuthMode string          `json:"auth,omitempty"`
-	Session  string          `json:"session,omitempty"`
-	Tool     string          `json:"tool,omitempty"`
-	Target   string          `json:"target,omitempty"`
-	Args     json.RawMessage `json:"args,omitempty"`
-	ArgsLen  int             `json:"args_len,omitempty"`
-	Decision string          `json:"decision,omitempty"`
-	RuleID   string          `json:"rule_id,omitempty"`
-	Command  string          `json:"command,omitempty"`
-	Workdir  string          `json:"workdir,omitempty"`
-	ExitCode *int            `json:"exit_code,omitempty"`
+	Time     string `json:"ts"`
+	Event    string `json:"event"`
+	User     string `json:"user,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	// ClientLabel 是 OAuth 客户端的备注（授权时填），同名客户端靠它区分账号。
+	ClientLabel string          `json:"client_label,omitempty"`
+	AuthMode    string          `json:"auth,omitempty"`
+	Session     string          `json:"session,omitempty"`
+	Tool        string          `json:"tool,omitempty"`
+	Target      string          `json:"target,omitempty"`
+	Args        json.RawMessage `json:"args,omitempty"`
+	ArgsLen     int             `json:"args_len,omitempty"`
+	Decision    string          `json:"decision,omitempty"`
+	RuleID      string          `json:"rule_id,omitempty"`
+	Command     string          `json:"command,omitempty"`
+	Workdir     string          `json:"workdir,omitempty"`
+	ExitCode    *int            `json:"exit_code,omitempty"`
 	// 以下几项只有执行类工具（shell、query）会填。
 	TimedOut     *bool  `json:"timed_out,omitempty"`
 	Truncated    *bool  `json:"truncated,omitempty"`
@@ -104,8 +108,8 @@ func (l *Logger) Write(r Record) {
 func (l *Logger) ToolCall(p mcp.Principal, session, tool string, args json.RawMessage,
 	isError bool, errMsg string, dur time.Duration, extra *mcp.CallAudit) {
 	r := Record{
-		Event: "tool_call", User: p.Subject, ClientID: p.ClientID, AuthMode: p.Method,
-		Session: session, Tool: tool, Target: targetFromArgs(args), ArgsLen: len(args),
+		Event: "tool_call", User: p.Subject, ClientID: p.ClientID, ClientLabel: p.ClientLabel,
+		AuthMode: p.Method, Session: session, Tool: tool, Target: targetFromArgs(args), ArgsLen: len(args),
 		IsError: isError, Message: errMsg, DurMS: dur.Milliseconds(),
 	}
 	if extra != nil {
@@ -130,8 +134,8 @@ func (l *Logger) Policy(p mcp.Principal, session, tool, decision, ruleID, comman
 // PolicyTarget 是带目标机器的策略判定，机群模式下用。
 func (l *Logger) PolicyTarget(p mcp.Principal, session, tool, target, decision, ruleID, command, workdir, msg string) {
 	l.Write(Record{
-		Event: "policy", User: p.Subject, ClientID: p.ClientID, AuthMode: p.Method,
-		Session: session, Tool: tool, Target: target, Decision: decision, RuleID: ruleID,
+		Event: "policy", User: p.Subject, ClientID: p.ClientID, ClientLabel: p.ClientLabel,
+		AuthMode: p.Method, Session: session, Tool: tool, Target: target, Decision: decision, RuleID: ruleID,
 		Command: command, Workdir: workdir, Message: msg,
 	})
 	l.log.Warn("策略判定", "tool", tool, "target", target, "decision", decision, "rule", ruleID,
@@ -160,4 +164,41 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// LastToolCalls 扫一遍审计日志，返回每个 OAuth 客户端最近一次工具调用的时间。
+// 文件不存在（审计没开或还没写过）返回空表，不算错。
+func LastToolCalls(path string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	marker := []byte(`"event":"tool_call"`)
+	rd := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := rd.ReadBytes('\n')
+		// 先按字面量粗筛，绝大多数行不用解 JSON。
+		if bytes.Contains(line, marker) {
+			var r struct {
+				Time     string `json:"ts"`
+				ClientID string `json:"client_id"`
+			}
+			if json.Unmarshal(line, &r) == nil && r.ClientID != "" {
+				if t, perr := time.Parse(time.RFC3339Nano, r.Time); perr == nil && t.After(out[r.ClientID]) {
+					out[r.ClientID] = t
+				}
+			}
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+	}
 }

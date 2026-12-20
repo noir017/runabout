@@ -13,6 +13,12 @@ type loginView struct {
 	Scope      string
 	Username   string
 	Error      string
+	// Label 是备注框的预填值。
+	Label string
+	// SessionUser 非空时是确认页：浏览器已登录为此人，不显示用户名密码。
+	SessionUser string
+	// Suggested 表示 Label 是从同来源的其它客户端沿用来的，页面要提醒核对。
+	Suggested bool
 }
 
 type errorView struct {
@@ -46,6 +52,7 @@ button:hover { filter:brightness(1.08); }
        background:color-mix(in srgb, var(--danger) 14%, transparent); color:var(--danger); }
 .meta { margin-top:24px; padding-top:16px; border-top:1px solid var(--border);
         font-size:12px; color:var(--muted); }
+.hint { margin:6px 0 0; font-size:12px; color:var(--muted); }
 code { background:var(--bg); padding:1px 5px; border-radius:4px; font-size:12px; }
 `
 
@@ -58,10 +65,20 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
   <p class="sub"><strong>{{.ClientName}}</strong> 请求连接到这台机器的 runabout。
      授权后它将能执行 shell 命令、读写文件。</p>
   <input type="hidden" name="req_id" value="{{.ReqID}}">
+  {{if .SessionUser}}
+  <p class="sub">已登录为 <strong>{{.SessionUser}}</strong>。给这个连接器写个备注，以后好认出是哪个账号。</p>
+  <label for="l">备注（可选，例如：工作号）</label>
+  <input id="l" name="label" maxlength="64" autofocus value="{{.Label}}">
+  {{if .Suggested}}<p class="hint">沿用了同来源上次填的备注，不是这个账号就改掉。</p>{{end}}
+  {{else}}
   <label for="u">用户名</label>
   <input id="u" name="username" autocomplete="username" autofocus required value="{{.Username}}">
   <label for="p">密码</label>
   <input id="p" name="password" type="password" autocomplete="current-password" required>
+  <label for="l">备注（可选，例如：工作号，用来认出是哪个账号）</label>
+  <input id="l" name="label" maxlength="64" autocomplete="off" value="{{.Label}}">
+  {{if .Suggested}}<p class="hint">沿用了同来源上次填的备注，不是这个账号就改掉。</p>{{end}}
+  {{end}}
   {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
   <button type="submit">授权</button>
   <p class="meta">权限范围：<code>{{.Scope}}</code>（全部工具）。

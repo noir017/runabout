@@ -17,8 +17,10 @@ import (
 type Principal struct {
 	Subject  string // 登录用户名，静态令牌时为 token 名
 	ClientID string // OAuth 客户端 ID
-	TokenID  string
-	Method   string // oauth | static | disabled
+	// ClientLabel 是授权时填的客户端备注，审计里用来认出是哪个账号。
+	ClientLabel string
+	TokenID     string
+	Method      string // oauth | static | disabled
 	// AllowedTargets 限制当前身份可访问的机群 target 白名单；为空表示不限制。
 	AllowedTargets []string
 }

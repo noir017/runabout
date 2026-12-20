@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,5 +94,80 @@ func TestRenewAccessToken(t *testing.T) {
 	}
 	if !reopened.data.Tokens[short.Hash].ExpiresAt.Equal(got) {
 		t.Error("续期结果应当落盘，重启后仍然有效")
+	}
+}
+
+func TestCleanLabel(t *testing.T) {
+	cases := map[string]string{
+		"  工作号 ":                "工作号",
+		"a\x00b\nc\td":          "abcd",
+		"":                      "",
+		strings.Repeat("长", 80): strings.Repeat("长", labelMaxRunes),
+	}
+	for in, want := range cases {
+		if got := CleanLabel(in); got != want {
+			t.Errorf("CleanLabel(%q) = %q，应为 %q", in, got, want)
+		}
+	}
+}
+
+// TestClientLabels 覆盖备注的写入、同来源沿用、有歧义时不猜，以及只读汇总。
+func TestClientLabels(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(id string, uris ...string) *Client {
+		c := &Client{ID: id, Name: "Google", RedirectURIs: uris, CreatedAt: time.Now()}
+		s.SaveClient(c)
+		return c
+	}
+	a1 := mk("a1", "https://cb/a", "https://cb/a2")
+	a2 := mk("a2", "https://cb/a2", "https://cb/a") // 顺序不同，来源应相同
+	b1 := mk("b1", "https://cb/b")
+	if a1.Source() != a2.Source() || a1.Source() == b1.Source() {
+		t.Fatalf("来源指纹不对: a1=%s a2=%s b1=%s", a1.Source(), a2.Source(), b1.Source())
+	}
+
+	if got := s.SuggestLabel(a2); got != "" {
+		t.Errorf("同来源还没有备注时不该有建议，得到 %q", got)
+	}
+	if !s.SetClientLabel("a1", "工作号") || s.SetClientLabel("a1", "工作号") || s.SetClientLabel("nope", "x") {
+		t.Error("SetClientLabel 只该在客户端存在且备注有变化时返回 true")
+	}
+	if a1.Label != "" {
+		t.Error("SetClientLabel 不该原地改旧记录")
+	}
+	if got := s.SuggestLabel(a2); got != "工作号" {
+		t.Errorf("同来源应沿用已有备注，得到 %q", got)
+	}
+	if got := s.SuggestLabel(b1); got != "" {
+		t.Errorf("不同来源不该沿用，得到 %q", got)
+	}
+	s.SetClientLabel("a2", "家里号")
+	a3 := mk("a3", "https://cb/a", "https://cb/a2")
+	if got := s.SuggestLabel(a3); got != "" {
+		t.Errorf("同来源有两种备注时不该猜，得到 %q", got)
+	}
+
+	s.IssueAccessToken("a1", "u", "", "", time.Hour, "")
+	s.IssueAccessToken("a1", "u", "", "", 2*time.Hour, "")
+	list, err := ReadClients(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]ClientSummary{}
+	for _, c := range list {
+		byID[c.ID] = c
+	}
+	if len(byID) != 4 || byID["a1"].Label != "工作号" || byID["a1"].Source != a1.Source() {
+		t.Errorf("ReadClients 汇总不对: %+v", list)
+	}
+	if d := time.Until(byID["a1"].TokenExpires); d < time.Hour+50*time.Minute {
+		t.Errorf("TokenExpires 应取最晚到期的令牌，实际还剩 %s", d)
+	}
+	if !byID["b1"].TokenExpires.IsZero() {
+		t.Error("没有令牌的客户端 TokenExpires 应为零值")
 	}
 }

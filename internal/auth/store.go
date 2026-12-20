@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/noir017/runabout/internal/idgen"
 )
@@ -32,6 +35,34 @@ type Client struct {
 	Dynamic bool `json:"dynamic"`
 	// AllowedTargets 限制该客户端可访问的 target 白名单；为空表示不限制。
 	AllowedTargets []string `json:"allowed_targets,omitempty"`
+	// Label 是用户授权时填的备注（如"工作号"）。客户端名常常都一样（同一家平台的
+	// 多个账号都叫 "Google"），只有靠它才分得清哪个授权属于哪个账号。
+	Label string `json:"label,omitempty"`
+}
+
+// Source 是回调地址集合的短指纹。同一个账号反复添加连接器会注册出多个客户端，
+// 但回调地址不变，指纹相同；不同账号的回调地址里带着各自的编号，指纹不同。
+func (c *Client) Source() string {
+	uris := append([]string(nil), c.RedirectURIs...)
+	sort.Strings(uris)
+	return idgen.Hash(strings.Join(uris, "\n"))[:8]
+}
+
+// labelMaxRunes 是备注的长度上限。
+const labelMaxRunes = 64
+
+// CleanLabel 规整用户填的备注：去掉首尾空白与控制字符，超长截断。
+func CleanLabel(s string) string {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s))
+	if r := []rune(s); len(r) > labelMaxRunes {
+		s = strings.TrimSpace(string(r[:labelMaxRunes]))
+	}
+	return s
 }
 
 // AllowsRedirect 判断回调地址是否已登记。
@@ -192,6 +223,44 @@ func (s *Store) Client(id string) (*Client, bool) {
 	return c, ok
 }
 
+// SetClientLabel 给客户端设备注。整条替换而不原地改，理由同 RenewAccessToken。
+func (s *Store) SetClientLabel(id, label string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.data.Clients[id]
+	if !ok || c.Label == label {
+		return false
+	}
+	labeled := *c
+	labeled.Label = label
+	s.data.Clients[id] = &labeled
+	s.save()
+	return true
+}
+
+// SuggestLabel 给授权页的备注框找个默认值：同一来源（回调地址相同）的客户端已有备注
+// 且只有一种时沿用它，同一个账号重新添加连接器就不用再想一遍叫什么。
+// 有的平台所有用户共用一个回调地址，同来源下会出现不同账号的不同备注，这时不猜。
+func (s *Store) SuggestLabel(c *Client) string {
+	if c.Label != "" {
+		return c.Label
+	}
+	src := c.Source()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var label string
+	for _, o := range s.data.Clients {
+		if o.Label == "" || o.Source() != src {
+			continue
+		}
+		if label != "" && label != o.Label {
+			return ""
+		}
+		label = o.Label
+	}
+	return label
+}
+
 func (s *Store) ClientCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -338,6 +407,42 @@ func (s *Store) LookupSession(raw string) (*Session, bool) {
 }
 
 func (sess *Session) Expired() bool { return time.Now().After(sess.ExpiresAt) }
+
+// ClientSummary 是 `runabout clients` 用的客户端概况。
+type ClientSummary struct {
+	ID, Name, Label, Source string
+	CreatedAt               time.Time
+	// TokenExpires 是名下最晚到期的访问令牌的到期时间；零值表示没有令牌。
+	TokenExpires time.Time
+}
+
+// ReadClients 只读加载 dir 下的 OAuth 状态并按客户端汇总，不写盘。
+// 服务运行时也能调：服务写盘走临时文件 + rename，读到的总是完整的某一版。
+func ReadClients(dir string) ([]ClientSummary, error) {
+	path := filepath.Join(dir, "oauth.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 失败: %w", path, err)
+	}
+	var data storeFile
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
+	}
+	expires := map[string]time.Time{}
+	for _, t := range data.Tokens {
+		if t.ExpiresAt.After(expires[t.ClientID]) {
+			expires[t.ClientID] = t.ExpiresAt
+		}
+	}
+	out := make([]ClientSummary, 0, len(data.Clients))
+	for _, c := range data.Clients {
+		out = append(out, ClientSummary{
+			ID: c.ID, Name: c.Name, Label: c.Label, Source: c.Source(),
+			CreatedAt: c.CreatedAt, TokenExpires: expires[c.ID],
+		})
+	}
+	return out, nil
+}
 
 // Stats 返回观测用的计数。
 func (s *Store) Stats() map[string]int {

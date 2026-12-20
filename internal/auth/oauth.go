@@ -45,6 +45,8 @@ type pendingAuth struct {
 	scope         string
 	resource      string
 	createdAt     time.Time
+	// sessionSubject 非空表示浏览器已有登录态，这次只是确认页（填备注），不验密码。
+	sessionSubject string
 }
 
 // authCode 是已签发、待兑换的授权码。
@@ -312,12 +314,15 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	scope := orDefault(q.Get("scope"), ScopeDefault)
 	resource := q.Get("resource")
 
-	// 已有浏览器登录态就直接签码，省一次输密码。
-	if cookie, err := r.Cookie(sessionCookie); err == nil {
-		if sess, ok := s.store.LookupSession(cookie.Value); ok {
+	// 已有浏览器登录态就不再要密码。已有备注的客户端直接签码；还没备注的先过一道
+	// 确认页把备注补上，否则同名客户端（同一平台的多个账号）事后分不清谁是谁。
+	var sessionSubject string
+	if sess, ok := s.browserSession(r); ok {
+		if client.Label != "" {
 			s.completeAuthorize(w, r, client, redirectURI, state, challenge, scope, resource, sess.Subject)
 			return
 		}
+		sessionSubject = sess.Subject
 	}
 
 	reqID := idgen.Secret(18)
@@ -325,10 +330,24 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	s.pending[reqID] = &pendingAuth{
 		clientID: clientID, redirectURI: redirectURI, state: state,
 		codeChallenge: challenge, scope: scope, resource: resource, createdAt: time.Now(),
+		sessionSubject: sessionSubject,
 	}
 	s.mu.Unlock()
 
-	s.renderLogin(w, loginView{ReqID: reqID, ClientName: client.Name, Scope: scope})
+	label := s.store.SuggestLabel(client)
+	s.renderLogin(w, loginView{
+		ReqID: reqID, ClientName: client.Name, Scope: scope,
+		Label: label, Suggested: label != "" && client.Label == "", SessionUser: sessionSubject,
+	})
+}
+
+// browserSession 取请求里仍然有效的浏览器登录态。
+func (s *Server) browserSession(r *http.Request) (*Session, bool) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil, false
+	}
+	return s.store.LookupSession(cookie.Value)
 }
 
 // handleLogin 处理登录表单提交。
@@ -359,12 +378,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username := strings.TrimSpace(r.PostFormValue("username"))
-	password := r.PostFormValue("password")
-	if !s.verifyUser(username, password) {
-		s.audit.Auth("login_failed", username, pend.clientID, "用户名或密码错误")
-		s.log.Warn("登录失败", "user", username, "client", pend.clientID, "ip", clientIP(r))
-		// 重新放回 pending，让用户可以再试一次。
+	label := CleanLabel(r.PostFormValue("label"))
+	// retry 把请求放回 pending 再出一次登录页，让用户可以再试。
+	retry := func(username, msg string, status int) {
 		newID := idgen.Secret(18)
 		pend.createdAt = time.Now()
 		s.mu.Lock()
@@ -372,21 +388,43 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.renderLoginWithStatus(w, loginView{
 			ReqID: newID, ClientName: client.Name, Scope: pend.scope,
-			Error: "用户名或密码不正确", Username: username,
-		}, http.StatusUnauthorized)
-		return
+			Error: msg, Username: username, Label: label, SessionUser: pend.sessionSubject,
+		}, status)
 	}
 
-	// 设浏览器登录态，后续再授权免密。
-	if ttl := s.cfg.Auth.SessionCookieTTL; ttl > 0 {
-		raw := s.store.IssueSession(username, ttl)
-		http.SetCookie(w, &http.Cookie{
-			Name: sessionCookie, Value: raw, Path: "/", HttpOnly: true,
-			Secure: strings.HasPrefix(s.base(), "https://"), SameSite: http.SameSiteLaxMode,
-			Expires: time.Now().Add(ttl),
-		})
+	var username, how string
+	if pend.sessionSubject != "" {
+		// 确认页：凭登录态放行，提交这一刻登录态得还在、还是同一个人。
+		if sess, ok := s.browserSession(r); !ok || sess.Subject != pend.sessionSubject {
+			pend.sessionSubject = ""
+			retry("", "登录状态已失效，请输入密码", http.StatusUnauthorized)
+			return
+		}
+		username, how = pend.sessionSubject, "凭登录态确认"
+	} else {
+		username = strings.TrimSpace(r.PostFormValue("username"))
+		if !s.verifyUser(username, r.PostFormValue("password")) {
+			s.audit.Auth("login_failed", username, pend.clientID, "用户名或密码错误")
+			s.log.Warn("登录失败", "user", username, "client", pend.clientID, "ip", clientIP(r))
+			retry(username, "用户名或密码不正确", http.StatusUnauthorized)
+			return
+		}
+		// 设浏览器登录态，后续再授权免密。
+		if ttl := s.cfg.Auth.SessionCookieTTL; ttl > 0 {
+			raw := s.store.IssueSession(username, ttl)
+			http.SetCookie(w, &http.Cookie{
+				Name: sessionCookie, Value: raw, Path: "/", HttpOnly: true,
+				Secure: strings.HasPrefix(s.base(), "https://"), SameSite: http.SameSiteLaxMode,
+				Expires: time.Now().Add(ttl),
+			})
+		}
 	}
-	s.audit.Auth("login_ok", username, pend.clientID, "")
+
+	if label != "" {
+		s.store.SetClientLabel(client.ID, label)
+		how = strings.TrimPrefix(how+"；备注="+label, "；")
+	}
+	s.audit.Auth("login_ok", username, pend.clientID, how)
 	s.completeAuthorize(w, r, client, pend.redirectURI, pend.state, pend.codeChallenge,
 		pend.scope, pend.resource, username)
 }

@@ -476,11 +476,13 @@ runabout serve [-c config]                 启动服务器（默认子命令）
 runabout hash-password [password]          生成 bcrypt 密码哈希
 runabout gen-token                         生成随机静态 Token
 runabout check-policy [-c config] 'cmd'    检查 Shell 策略如何处理命令
+runabout clients [-c config]               列出 OAuth 客户端：备注、来源、最近调用、令牌到期
 runabout version                           显示版本与许可信息
 ```
 
 - `serve` 为默认子命令。未指定 `-c` 且未设置 `RB_CONFIG` 时，若 `/etc/runabout/config.yaml` 存在会自动加载，否则使用默认值加环境变量。
 - `check-policy` 支持 `-c` 加载配置文件里的自定义规则；退出码：`0` 允许、`2` 拒绝、`3` 需要确认。
+- `clients` 只读，服务运行时也能用。同一平台的多个账号客户端名往往一样，所以授权页有一个可选的「备注」框；浏览器已登录时，还没备注的客户端会先出一个确认页补上。备注也会以 `client_label` 写进审计。「来源」是回调地址的指纹：回调地址里带账号编号的平台，来源相同就是同一个账号。
 
 ## Skills
 

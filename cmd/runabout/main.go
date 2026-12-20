@@ -14,13 +14,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strings"
+	"time"
+	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/term"
 
 	"github.com/noir017/runabout/internal/app"
+	"github.com/noir017/runabout/internal/audit"
+	"github.com/noir017/runabout/internal/auth"
 	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/idgen"
 	"github.com/noir017/runabout/internal/policy"
@@ -33,6 +39,7 @@ const usage = `runabout —— 给 agent 用的服务器基础工具 MCP 服务
   runabout hash-password [密码]     生成 bcrypt 密码哈希，填到 auth.users
   runabout gen-token                生成一个随机静态令牌，填到 auth.static_tokens
   runabout check-policy '命令'      查看某条 shell 命令会被策略如何处理
+  runabout clients [-c 配置文件]    列出已授权的客户端：备注、来源、最近调用、令牌到期
   runabout version                  打印版本与许可信息
 
 环境变量（覆盖配置文件）：
@@ -62,6 +69,8 @@ func run(args []string) error {
 		return nil
 	case "check-policy":
 		return cmdCheckPolicy(args)
+	case "clients":
+		return cmdClients(args)
 	case "version":
 		fmt.Printf("runabout %s\n", app.Version)
 		fmt.Println("Copyright (C) 2026 noir017")
@@ -83,14 +92,122 @@ func cmdServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *cfgPath == "" {
-		if p := os.Getenv("RB_CONFIG"); p != "" {
-			*cfgPath = p
-		} else if _, err := os.Stat("/etc/runabout/config.yaml"); err == nil {
-			*cfgPath = "/etc/runabout/config.yaml"
+	return app.Run(resolveConfigPath(*cfgPath))
+}
+
+// resolveConfigPath 按 -c、RB_CONFIG、/etc/runabout/config.yaml 的顺序找配置文件。
+func resolveConfigPath(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if p := os.Getenv("RB_CONFIG"); p != "" {
+		return p
+	}
+	if _, err := os.Stat("/etc/runabout/config.yaml"); err == nil {
+		return "/etc/runabout/config.yaml"
+	}
+	return ""
+}
+
+// cmdClients 列出已注册的 OAuth 客户端，按最近调用排序。只读，服务运行时也能用。
+func cmdClients(args []string) error {
+	fs := flag.NewFlagSet("clients", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "配置文件路径；不指定则按 serve 的顺序查找")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(resolveConfigPath(*cfgPath))
+	if err != nil {
+		return err
+	}
+	clients, err := auth.ReadClients(cfg.Server.DataDir)
+	if err != nil {
+		return err
+	}
+	lastUse := map[string]time.Time{}
+	if cfg.Audit.Enabled && cfg.Audit.File != "" {
+		if lastUse, err = audit.LastToolCalls(cfg.Audit.File); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：读审计日志没读完，最近调用时间可能不全: %v\n", err)
 		}
 	}
-	return app.Run(*cfgPath)
+	sort.SliceStable(clients, func(i, j int) bool {
+		a, b := lastUse[clients[i].ID], lastUse[clients[j].ID]
+		if !a.Equal(b) {
+			return a.After(b)
+		}
+		return clients[i].CreatedAt.After(clients[j].CreatedAt)
+	})
+
+	stamp := func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.Local().Format("2006-01-02 15:04")
+	}
+	rows := [][]string{{"客户端", "名称", "备注", "来源", "最近调用", "令牌到期", "注册于"}}
+	for _, c := range clients {
+		expires := stamp(c.TokenExpires)
+		if !c.TokenExpires.IsZero() && c.TokenExpires.Before(time.Now()) {
+			expires += "（已过期）"
+		}
+		rows = append(rows, []string{
+			shortID(c.ID), orDash(c.Name), orDash(c.Label), c.Source,
+			stamp(lastUse[c.ID]), expires, c.CreatedAt.Local().Format("2006-01-02"),
+		})
+	}
+	printTable(os.Stdout, rows)
+	fmt.Println("\n来源是回调地址的指纹。回调地址里带账号编号的平台，来源相同就是同一个账号；" +
+		"\n所有用户共用一个回调地址的平台看不出来，只能靠备注。备注在授权页填写。")
+	return nil
+}
+
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// printTable 按终端显示宽度对齐（中日韩字符占两格），text/tabwriter 按字符数算会错位。
+func printTable(w io.Writer, rows [][]string) {
+	widths := map[int]int{}
+	for _, row := range rows {
+		for i, cell := range row {
+			widths[i] = max(widths[i], displayWidth(cell))
+		}
+	}
+	for _, row := range rows {
+		var sb strings.Builder
+		for i, cell := range row {
+			sb.WriteString(cell)
+			if i < len(row)-1 {
+				sb.WriteString(strings.Repeat(" ", widths[i]-displayWidth(cell)+2))
+			}
+		}
+		fmt.Fprintln(w, sb.String())
+	}
+}
+
+func displayWidth(s string) int {
+	n := 0
+	for _, r := range s {
+		switch {
+		case unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul),
+			r >= 0x3000 && r <= 0x303f, // 中日韩标点
+			r >= 0xff01 && r <= 0xff60: // 全角符号
+			n += 2
+		default:
+			n++
+		}
+	}
+	return n
 }
 
 func cmdHashPassword(args []string) error {

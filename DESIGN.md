@@ -20,7 +20,7 @@
 ## 2. 分层
 
 ```
-cmd/runabout        CLI：serve / hash-password / gen-token / check-policy
+cmd/runabout        CLI：serve / hash-password / gen-token / check-policy / clients
   └── internal/app         装配：把各层拼成一个 http.Handler（Build 可被测试直接调用）
         ├── internal/auth      OAuth 2.1 授权服务器 + Bearer 校验中间件
         ├── internal/mcp       JSON-RPC 消息层、工具注册表、Streamable HTTP 传输

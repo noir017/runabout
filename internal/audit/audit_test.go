@@ -51,3 +51,39 @@ func TestToolCallRecordsClientGone(t *testing.T) {
 		t.Errorf("普通非零退出不应标 client_gone: %v", failed)
 	}
 }
+
+// TestLastToolCalls 取每个客户端最近一次工具调用；非 tool_call 事件、坏行、超长行都不影响。
+func TestLastToolCalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	lines := []string{
+		`{"ts":"2026-12-01T10:00:00+08:00","event":"tool_call","client_id":"a"}`,
+		`{"ts":"2026-12-03T10:00:00+08:00","event":"login_ok","client_id":"a"}`,
+		`不是 JSON "event":"tool_call"`,
+		`{"ts":"2026-12-02T10:00:00+08:00","event":"tool_call","client_id":"a","args":"` + strings.Repeat("x", 2<<20) + `"}`,
+		`{"ts":"2026-12-01T09:00:00+08:00","event":"tool_call","client_id":"a"}`,
+		`{"ts":"2026-12-04T10:00:00+08:00","event":"tool_call","auth":"static"}`,
+		`{"ts":"2026-12-05T10:00:00+08:00","event":"tool_call","client_id":"b"}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LastToolCalls(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": "2026-12-02T10:00:00+08:00", "b": "2026-12-05T10:00:00+08:00"}
+	if len(got) != len(want) {
+		t.Fatalf("应只有 %d 个客户端，得到 %v", len(want), got)
+	}
+	for id, ts := range want {
+		w, _ := time.Parse(time.RFC3339, ts)
+		if !got[id].Equal(w) {
+			t.Errorf("%s 最近调用应为 %s，得到 %s", id, w, got[id])
+		}
+	}
+
+	missing, err := LastToolCalls(filepath.Join(t.TempDir(), "none.jsonl"))
+	if err != nil || len(missing) != 0 {
+		t.Errorf("文件不存在应返回空表不报错，得到 %v, %v", missing, err)
+	}
+}

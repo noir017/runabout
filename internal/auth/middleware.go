@@ -97,24 +97,29 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 		if tok.Resource != "" && !s.resourceMatches(tok.Resource) {
 			s.log.Warn("令牌的 resource 与本服务不一致", "token_resource", tok.Resource, "expected", s.base()+"/mcp")
 		}
+		var client *Client
+		if tok.ClientID != "" {
+			client, _ = s.store.Client(tok.ClientID)
+		}
+		var label string
+		if client != nil {
+			label = client.Label
+		}
 		next.ServeHTTP(w, mcp.RequestWithPrincipal(r, mcp.Principal{
 			Subject:        tok.Subject,
 			ClientID:       tok.ClientID,
+			ClientLabel:    label,
 			TokenID:        tok.Hash[:12],
 			Method:         "oauth",
-			AllowedTargets: s.allowedTargetsForClient(tok.ClientID),
+			AllowedTargets: s.allowedTargetsForClient(client, tok.ClientID),
 		}))
 	})
 }
 
-// allowedTargetsForClient 解析 OAuth 客户端的 target 白名单。
-// 同时检查 store 中客户端自身的 allowed_targets 与配置里的 auth.client_policies；
-// 多条命中时取交集（最严格），均未配置时返回 nil（不限制）。
-func (s *Server) allowedTargetsForClient(clientID string) []string {
-	var client *Client
-	if clientID != "" {
-		client, _ = s.store.Client(clientID)
-	}
+// allowedTargetsForClient 解析 OAuth 客户端的 target 白名单。client 是 store 里查到的
+// 客户端，查不到时为 nil。同时检查客户端自身的 allowed_targets 与配置里的
+// auth.client_policies；多条命中时取交集（最严格），均未配置时返回 nil（不限制）。
+func (s *Server) allowedTargetsForClient(client *Client, clientID string) []string {
 	var result []string
 	hasRestriction := false
 	intersect := func(next []string) {

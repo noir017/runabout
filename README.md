@@ -471,11 +471,13 @@ runabout serve [-c config]                 start the server (default subcommand)
 runabout hash-password [password]          bcrypt hash for auth.users
 runabout gen-token                         generate a random static token
 runabout check-policy [-c config] 'cmd'    inspect shell policy decisions
+runabout clients [-c config]               list OAuth clients: label, source, last call, token expiry
 runabout version                           print the version and license info
 ```
 
 - `serve` is the default subcommand. When neither `-c` nor `RB_CONFIG` is set, runabout automatically loads `/etc/runabout/config.yaml` if it exists; otherwise it uses defaults plus environment variables.
 - `check-policy` accepts `-c` to include custom rules from a config file and returns exit status `0` for allow, `2` for deny, and `3` for confirm.
+- `clients` is read-only and safe to run while the server is up. Clients from one platform often share a name (every account shows up as the same client name), so the authorization page has an optional label field; with a live browser session, a client without a label gets a one-step confirm page to set one. The label is also written to audit records as `client_label`. `source` fingerprints the redirect URIs: on platforms whose callback embeds an account ID, the same source means the same account.
 
 ## Skills
 

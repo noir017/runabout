@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -512,6 +513,129 @@ func TestFullFlow(t *testing.T) {
 	out, isErr = h.callTool("shell", map[string]any{"command": "exit 3"})
 	if !isErr || !strings.Contains(out, "exit_code: 3") {
 		t.Errorf("退出码 3 应被标记为错误并如实展示:\n%s", out)
+	}
+}
+
+// TestClientLabelFlow 走一遍客户端备注：密码登录时填的备注落到客户端、进审计；
+// 有登录态时，没备注的新客户端先出确认页（不要密码、预填同来源备注），有备注的直接签码；
+// 确认页提交时登录态已失效则退回密码页。
+func TestClientLabelFlow(t *testing.T) {
+	h := newHarness(t)
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar, CheckRedirect: noRedirect}
+
+	const callback = "https://example.invalid/callback"
+	verifier := "verifier-0123456789-0123456789-0123456789"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	register := func() (id, secret string) {
+		body, _ := json.Marshal(map[string]any{
+			"client_name": "测试客户端", "redirect_uris": []string{callback},
+			"token_endpoint_auth_method": "client_secret_post",
+		})
+		resp, err := browser.Post(h.base+"/oauth/register", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reg struct {
+			ClientID     string `json:"client_id"`
+			ClientSecret string `json:"client_secret"`
+		}
+		decodeBody(t, resp, &reg)
+		return reg.ClientID, reg.ClientSecret
+	}
+	authorize := func(c *http.Client, clientID string) (*http.Response, string) {
+		resp, err := c.Get(fmt.Sprintf("%s/oauth/authorize?response_type=code&client_id=%s&redirect_uri=%s"+
+			"&code_challenge=%s&code_challenge_method=S256&state=s", h.base, clientID, url.QueryEscape(callback), challenge))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, readBody(t, resp)
+	}
+	reqID := func(page string) string {
+		m := regexp.MustCompile(`name="req_id" value="([^"]+)"`).FindStringSubmatch(page)
+		if m == nil {
+			t.Fatalf("页面里找不到 req_id:\n%s", page)
+		}
+		return m[1]
+	}
+	codeOf := func(resp *http.Response) string {
+		loc, _ := url.Parse(resp.Header.Get("Location"))
+		code := loc.Query().Get("code")
+		if resp.StatusCode != http.StatusFound || code == "" {
+			t.Fatalf("应 302 并带授权码，实际 %d %s", resp.StatusCode, resp.Header.Get("Location"))
+		}
+		return code
+	}
+
+	// 1. 无登录态：密码页带备注框，提交后备注落盘
+	c1, s1 := register()
+	resp, page := authorize(browser, c1)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, `name="password"`) || !strings.Contains(page, `name="label"`) {
+		t.Fatalf("首次授权应出带备注框的密码页（%d）:\n%s", resp.StatusCode, page)
+	}
+	resp, err := browser.PostForm(h.base+"/oauth/login", url.Values{
+		"req_id": {reqID(page)}, "username": {"tester"}, "password": {testPassword}, "label": {"  工作号 "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	code := codeOf(resp)
+
+	resp, err = browser.PostForm(h.base+"/oauth/token", url.Values{
+		"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {callback},
+		"client_id": {c1}, "client_secret": {s1}, "code_verifier": {verifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	decodeBody(t, resp, &tok)
+	h.token = tok.AccessToken
+	h.rpc("initialize", map[string]any{
+		"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "t", "version": "1"},
+	})
+	h.callTool("shell", map[string]any{"command": "true"})
+	raw, _ := os.ReadFile(h.auditPath)
+	if !strings.Contains(string(raw), `"client_label":"工作号"`) {
+		t.Errorf("工具调用的审计里应带上备注:\n%s", raw)
+	}
+
+	// 2. 有登录态、同来源的新客户端：确认页，不要密码，预填备注并提醒核对
+	c2, _ := register()
+	resp, page = authorize(browser, c2)
+	if resp.StatusCode != http.StatusOK || strings.Contains(page, `name="password"`) ||
+		!strings.Contains(page, `value="工作号"`) || !strings.Contains(page, "沿用了") {
+		t.Fatalf("应出不要密码、预填备注的确认页（%d）:\n%s", resp.StatusCode, page)
+	}
+	resp, err = browser.PostForm(h.base+"/oauth/login", url.Values{"req_id": {reqID(page)}, "label": {"工作号"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	codeOf(resp)
+
+	// 3. 有登录态、已有备注：直接签码
+	resp, _ = authorize(browser, c1)
+	codeOf(resp)
+
+	// 4. 确认页提交时没带登录态：退回密码页
+	c3, _ := register()
+	_, page = authorize(browser, c3)
+	stranger := &http.Client{CheckRedirect: noRedirect}
+	resp, err = stranger.PostForm(h.base+"/oauth/login", url.Values{"req_id": {reqID(page)}, "label": {"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page = readBody(t, resp)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(page, `name="password"`) {
+		t.Errorf("登录态失效时应 401 退回密码页（%d）:\n%s", resp.StatusCode, page)
 	}
 }
 
