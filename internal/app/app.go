@@ -193,6 +193,9 @@ func Run(cfgPath string) error {
 		return err
 	}
 	log := newLogger()
+	for _, w := range cfg.Warnings() {
+		log.Warn(w)
+	}
 
 	built, err := Build(cfg, log)
 	if err != nil {

@@ -552,3 +552,24 @@ func TestImageURLRequiresBaseURL(t *testing.T) {
 		t.Errorf("错误信息应同时点出 image_url 与 base_url，实际: %v", err)
 	}
 }
+
+// TestLoadWarnsLoosePermission 验证配置文件能被别的用户读到时给出提醒。
+func TestLoadWarnsLoosePermission(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := "auth: {static_tokens: [{name: t, token: x}]}\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for mode, warn := range map[os.FileMode]bool{0o600: false, 0o400: false, 0o640: true, 0o644: true, 0o604: true} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(strings.Join(cfg.Warnings(), "\n"), path); got != warn {
+			t.Errorf("权限 %o：是否提醒应为 %v，实际提醒 %q", mode, warn, cfg.Warnings())
+		}
+	}
+}

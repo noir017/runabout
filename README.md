@@ -181,7 +181,7 @@ Security comes from seven layers:
 2. **OAuth 2.1 + PKCE & Bearer authentication** — remote clients authenticate against the built-in authorization server (RFC 7591 dynamic registration, authorization code + PKCE, local token issuance and rotation), or via static Bearer tokens for automation.
 3. **Process identity & OS/container permissions** — commands run as the Unix user running runabout; OS and container boundaries remain the final enforcement layer.
 4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
-5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally).
+5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally). `server.data_dir`, the config file with its backups (`<config>.*`, `<config>~`) and `.env*` next to it are always included.
 6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time, scoped token before a risky action.
 7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection.
 

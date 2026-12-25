@@ -20,6 +20,9 @@ const DefaultSourceURL = "https://github.com/noir017/runabout"
 type Config struct {
 	// normalized 记录是否已跑过 Normalize，避免派生字段被重复追加。
 	normalized bool
+	// file 是加载来源的绝对路径，没有配置文件时为空；warnings 见 Warnings。
+	file     string
+	warnings []string
 
 	Server Server `yaml:"server"`
 	Auth   Auth   `yaml:"auth"`
@@ -515,6 +518,12 @@ func Load(path string) (*Config, error) {
 		if err := dec.Decode(cfg); err != nil {
 			return nil, fmt.Errorf("解析配置 %s: %w", path, err)
 		}
+		if cfg.file, err = filepath.Abs(path); err != nil {
+			return nil, fmt.Errorf("解析配置路径 %s: %w", path, err)
+		}
+		if w := loosePermission(cfg.file); w != "" {
+			cfg.warnings = append(cfg.warnings, w)
+		}
 	}
 	applyEnv(cfg)
 	if err := cfg.Normalize(); err != nil {
@@ -656,6 +665,10 @@ func (c *Config) Normalize() error {
 	c.Policy.WriteDenyPaths = append(c.Policy.WriteDenyPaths,
 		c.Server.DataDir, filepath.Join(c.Server.DataDir, "**"))
 	c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, filepath.Join(c.Server.DataDir, "**"))
+	// 配置文件同理：写黑名单不必重复加，写入时两份名单都会查。
+	if c.file != "" {
+		c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, configFilePatterns(c.file)...)
+	}
 	return nil
 }
 
