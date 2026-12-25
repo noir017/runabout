@@ -100,6 +100,17 @@ func runStdioHelper() {
 			})
 		case "notifications/initialized":
 			// 通知不需要回复。
+		case "notifications/cancelled":
+			var p struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if path := os.Getenv("RB_STDIO_CANCELLED"); path != "" {
+				if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+					_, _ = fmt.Fprintf(f, "%s\n", p.RequestID)
+					_ = f.Close()
+				}
+			}
 		case "tools/list":
 			respond(id, map[string]any{"tools": []any{
 				map[string]any{"name": "echo", "description": "回显", "inputSchema": map[string]any{"type": "object"}},

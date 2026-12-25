@@ -25,8 +25,15 @@ type flakyUpstream struct {
 	hits atomic.Int32
 }
 
-func (f *flakyUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// drain 读出请求体，并给回一个能再读一遍的请求。
+func drain(r *http.Request) ([]byte, *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return body, r
+}
+
+func (f *flakyUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, r := drain(r)
 	if bytes.Contains(body, []byte(`"tools/call"`)) {
 		f.hits.Add(1)
 		if f.fail.Add(-1) >= 0 {
@@ -34,7 +41,6 @@ func (f *flakyUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
 	f.fakeUpstream.ServeHTTP(w, r)
 }
 

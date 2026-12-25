@@ -279,13 +279,13 @@ func (m *Manager) Call(ctx context.Context, upstreamName, tool string, args json
 	raw, timedOut, err := ep.callOnce(ctx, tool, args)
 	if err != nil && ctx.Err() == nil && ep.retrySafe(tool) && transientCallError(err, timedOut) {
 		m.log.Warn("上游调用遇到连接错误，重试一次", "upstream", ep.cfg.Name, "tool", tool, "err", err)
-		raw, _, err = ep.callOnce(ctx, tool, args)
+		raw, timedOut, err = ep.callOnce(ctx, tool, args)
 		if err != nil {
 			err = fmt.Errorf("%w（已重试一次）", err)
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, explainCallError(ctx, err, ep.cfg.Timeout, timedOut)
 	}
 	// 解析一份用于审计与协议层判定，序列化时仍输出上游原始 JSON。
 	var parsed struct {

@@ -206,7 +206,7 @@ func (t *projectMCPTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 			return blocked, nil
 		}
 		if err != nil {
-			return mcp.ToolError("调用 %s.%s 失败: %v", a.Server, toolName, err), nil
+			return upstreamFailure(cc, "调用 %s.%s 失败: %v", a.Server, toolName, err), nil
 		}
 		return res, nil
 

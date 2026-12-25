@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -246,7 +247,8 @@ func (p *ProjectPool) CallTool(ctx context.Context, workdir, server, tool string
 	defer cancel()
 	raw, err := cli.CallTool(cctx, tool, args)
 	if err != nil {
-		return nil, err
+		timedOut := ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded)
+		return nil, explainCallError(ctx, err, p.cfg.Timeout, timedOut)
 	}
 	var parsed struct {
 		Content []mcp.Content `json:"content"`

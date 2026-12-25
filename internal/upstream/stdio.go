@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -83,18 +84,15 @@ func (c *stdioClient) CallTool(ctx context.Context, name string, args json.RawMe
 	}
 	p, err := c.session(ctx)
 	if err != nil {
-		return nil, err
+		return nil, unsent(err)
 	}
 	params := map[string]any{"name": name, "arguments": arguments}
 	raw, _, err := p.request(ctx, "tools/call", params, maxResponseBytes)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("上游返回了空结果")
-	}
 	if !isJSONObject(raw) {
-		return nil, fmt.Errorf("上游 result 不是 JSON 对象")
+		return nil, sent(fmt.Errorf("上游 result 不是 JSON 对象"))
 	}
 	return raw, nil
 }
@@ -393,7 +391,7 @@ func (p *stdioProc) request(ctx context.Context, method string, params any, limi
 		if err == nil {
 			err = fmt.Errorf("上游进程已退出")
 		}
-		return nil, 0, err
+		return nil, 0, unsent(err)
 	}
 	p.pending[id] = ch
 	p.mu.Unlock()
@@ -401,22 +399,47 @@ func (p *stdioProc) request(ctx context.Context, method string, params any, limi
 	if err := p.write(ctx, payload); err != nil {
 		p.removePending(id)
 		p.fail(err)
-		return nil, 0, err
+		return nil, 0, unsent(err) // 整行没写完，上游解析不出这条请求
 	}
 
 	select {
 	case res := <-ch:
-		if res.err != nil {
+		var answered *answeredError
+		if errors.As(res.err, &answered) {
 			return nil, 0, res.err
+		}
+		if res.err != nil {
+			return nil, 0, sent(res.err) // 进程中途没了，做到哪一步不知道
 		}
 		size := int64(len(res.raw))
 		if size > limit {
-			return nil, 0, fmt.Errorf("上游响应超过 %d 字节上限", limit)
+			return nil, 0, sent(fmt.Errorf("上游响应超过 %d 字节上限", limit))
 		}
 		return res.raw, size, nil
 	case <-ctx.Done():
 		p.removePending(id)
-		return nil, 0, fmt.Errorf("等待上游 %s 响应超时: %w", method, ctx.Err())
+		if method == "tools/call" {
+			p.cancelRemote(ctx, id)
+		}
+		return nil, 0, sent(fmt.Errorf("等待上游 %s 响应超时: %w", method, ctx.Err()))
+	}
+}
+
+// cancelRemote 告诉上游不用再执行 id 这次请求了。正常情况下写管道一瞬间就完，
+// 稍等一下，免得紧接着的关停先把 stdin 关了；管道堵着就不等。
+func (p *stdioProc) cancelRemote(ctx context.Context, id int64) {
+	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", Method: "notifications/cancelled", Params: cancelParams(ctx, id)})
+	if err != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.write(context.Background(), payload)
+	}()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

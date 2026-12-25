@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
@@ -88,7 +89,7 @@ type client interface {
 	CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
 	// Instructions 返回上游 initialize 里带的说明；还没握手成功时为空。
 	Instructions() string
-	// Close 释放传输资源；对 HTTP 客户端是空操作。
+	// Close 释放传输资源。
 	Close()
 }
 
@@ -120,6 +121,8 @@ type Client struct {
 	instructions atomic.Value // string
 
 	nextID atomic.Int64
+	// notices 是还没发完的取消通知，Close 时等一等。
+	notices sync.WaitGroup
 }
 
 func NewClient(cfg config.Upstream) *Client {
@@ -163,8 +166,8 @@ func (c *Client) Instructions() string {
 	return s
 }
 
-// Close 对 HTTP 客户端是空操作，保留接口一致性。
-func (c *Client) Close() {}
+// Close 等补发的取消通知发完，每条最多 cancelNotifyTimeout。
+func (c *Client) Close() { c.notices.Wait() }
 
 // listTools 按 nextCursor 拉取分页工具列表。call 返回一页的原始 result 与字节数，
 // HTTP 与 stdio 客户端共用这套分页、体积与单工具上限逻辑。
@@ -330,7 +333,7 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 func (c *Client) callRetry(ctx context.Context, method string, params any, limit int64, mayRetry bool) (rpcReply, error) {
 	sid, proto, err := c.sessionForCall(ctx)
 	if err != nil {
-		return rpcReply{}, err
+		return rpcReply{}, unsent(err) // 还在握手，这次请求本身没发
 	}
 	rep, err := c.request(ctx, method, params, sid, proto, false, limit)
 	// 重启过的上游认不出旧会话，不少实现回的是 400 而不是规范要求的 404。带着会话收到 400
@@ -411,23 +414,52 @@ func (c *Client) post(ctx context.Context, payload []byte, sid, proto string) (*
 	if proto != "" {
 		req.Header.Set("MCP-Protocol-Version", proto)
 	}
+	// 拿到连接之前的失败（拒绝连接、DNS、TLS 握手）请求肯定没发出去；复用的空闲连接已经断了、
+	// 标准库自己换连接重来时，GetConn 会再触发一次，从头算。
+	var connected atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { connected.Store(false) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}))
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		// 标准库的 *url.Error 会把完整 URL 拼进错误；这里只保留安全的地址。
-		return nil, fmt.Errorf("连接上游 %s 失败: %w", c.safeURL, stripURLError(err))
+		if connected.Load() {
+			return nil, sent(fmt.Errorf("上游 %s 没有回应: %w", c.safeURL, stripURLError(err)))
+		}
+		return nil, unsent(fmt.Errorf("连接上游 %s 失败: %w", c.safeURL, stripURLError(err)))
 	}
 	return resp, nil
+}
+
+// cancelRemote 告诉上游不用再执行 id 这次请求了：断开连接按规范不等于取消。
+// 在后台发，用自己的时限，不拖住调用方。
+func (c *Client) cancelRemote(ctx context.Context, id int64, sid, proto string) {
+	params := cancelParams(ctx, id)
+	c.notices.Go(func() {
+		nctx, cancel := context.WithTimeout(context.Background(), cancelNotifyTimeout)
+		defer cancel()
+		_, _ = c.request(nctx, "notifications/cancelled", params, sid, proto, true, 0)
+	})
 }
 
 // request 发送一条 JSON-RPC 请求并返回原始 result。
 // notify=true 时不解析响应体，只检查 HTTP 状态码。
 // limit 是响应体字节上限（notify 固定为 4KB）。
 // SSE 响应按流逐行读取，拿到匹配 id 的事件立即返回并关闭 body。
-func (c *Client) request(ctx context.Context, method string, params any, sid, proto string, notify bool, limit int64) (rpcReply, error) {
+func (c *Client) request(ctx context.Context, method string, params any, sid, proto string, notify bool, limit int64) (rep rpcReply, err error) {
 	var idPtr *int64
 	if !notify {
 		id := c.nextID.Add(1)
 		idPtr = &id
+	}
+	if method == "tools/call" {
+		defer func() {
+			var ce *callError
+			if ctx.Err() != nil && errors.As(err, &ce) && ce.sent {
+				c.cancelRemote(ctx, *idPtr, sid, proto)
+			}
+		}()
 	}
 	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: idPtr, Method: method, Params: params})
 	if err != nil {
@@ -453,8 +485,11 @@ func (c *Client) request(ctx context.Context, method string, params any, sid, pr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := readLimited(resp.Body, 64<<10)
-		return rpcReply{header: resp.Header, status: resp.StatusCode, size: int64(len(body)), errBody: string(body)},
-			httpStatusError(resp.StatusCode, body)
+		err := httpStatusError(resp.StatusCode, body)
+		if undecided(resp.StatusCode) {
+			err = sent(err)
+		}
+		return rpcReply{header: resp.Header, status: resp.StatusCode, size: int64(len(body)), errBody: string(body)}, err
 	}
 
 	var raw json.RawMessage
@@ -469,14 +504,15 @@ func (c *Client) request(ctx context.Context, method string, params any, sid, pr
 			raw, err = decodeJSONResult(body, *idPtr)
 		}
 	}
-	rep := rpcReply{raw: raw, header: resp.Header, status: resp.StatusCode, size: size}
-	if err != nil {
-		return rep, err
+	rep = rpcReply{raw: raw, header: resp.Header, status: resp.StatusCode, size: size}
+	if err == nil && !isJSONObject(raw) {
+		err = fmt.Errorf("上游 result 不是 JSON 对象")
 	}
-	if !isJSONObject(raw) {
-		return rep, fmt.Errorf("上游 result 不是 JSON 对象")
+	var answered *answeredError
+	if err != nil && !errors.As(err, &answered) {
+		err = sent(err) // 收到了，但读不出结果：它多半已经执行过
 	}
-	return rep, nil
+	return rep, err
 }
 
 // readLimited 读取至多 limit 字节；超出时返回明确错误，而不是悄悄截断。
@@ -561,9 +597,16 @@ func matchEvent(data []string, id int64) (json.RawMessage, bool, error) {
 	return raw, true, nil
 }
 
+// answeredError 是上游用 JSON-RPC error 明确答复的失败。
+type answeredError struct{ rpcError }
+
+func (e *answeredError) Error() string {
+	return fmt.Sprintf("上游返回错误 %d: %s", e.Code, e.Message)
+}
+
 func (r *rpcResponse) result() (json.RawMessage, error) {
 	if r.Error != nil {
-		return nil, fmt.Errorf("上游返回错误 %d: %s", r.Error.Code, r.Error.Message)
+		return nil, &answeredError{*r.Error}
 	}
 	if len(r.Result) == 0 {
 		return nil, fmt.Errorf("上游响应缺少 result")
