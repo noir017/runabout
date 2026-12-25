@@ -47,6 +47,8 @@ type pendingAuth struct {
 	createdAt     time.Time
 	// sessionSubject 非空表示浏览器已有登录态，这次只是确认页（填备注），不验密码。
 	sessionSubject string
+	// firstTime 表示这个来源没授权过，页面要提醒核对回调地址。
+	firstTime bool
 }
 
 // authCode 是已签发、待兑换的授权码。
@@ -246,6 +248,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Scope:           orDefault(req.Scope, ScopeDefault),
 		CreatedAt:       time.Now(),
 		Dynamic:         true,
+		Authorized:      new(bool),
 	}
 	resp := map[string]any{
 		"client_id":                  c.ID,
@@ -324,13 +327,20 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	// 已有浏览器登录态就不再要密码。已有备注的客户端直接签码；还没备注的先过一道
 	// 确认页把备注补上，否则同名客户端（同一平台的多个账号）事后分不清谁是谁。
-	var sessionSubject string
+	// 来源没授权过的照样要密码：注册对外开放、名字随便填，谁都能注册一个叫 ChatGPT、
+	// 回调指向自己域名的客户端再把链接发过来，不能让一次误点就把授权码送出去。
+	var sessionSubject, username string
+	firstTime := !s.store.KnownSource(client)
 	if sess, ok := s.browserSession(r); ok {
 		if client.Label != "" {
 			s.completeAuthorize(w, r, client, redirectURI, state, challenge, scope, resource, sess.Subject)
 			return
 		}
-		sessionSubject = sess.Subject
+		if firstTime {
+			username = sess.Subject
+		} else {
+			sessionSubject = sess.Subject
+		}
 	}
 
 	reqID := idgen.Secret(18)
@@ -338,13 +348,14 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	s.pending[reqID] = &pendingAuth{
 		clientID: clientID, redirectURI: redirectURI, state: state,
 		codeChallenge: challenge, scope: scope, resource: resource, createdAt: time.Now(),
-		sessionSubject: sessionSubject,
+		sessionSubject: sessionSubject, firstTime: firstTime,
 	}
 	s.mu.Unlock()
 
 	label := s.store.SuggestLabel(client)
 	s.renderLogin(w, loginView{
 		ReqID: reqID, ClientName: client.Name, Scope: scope,
+		Callback: callbackHost(redirectURI), FirstTime: firstTime, Username: username,
 		Label: label, Suggested: label != "" && client.Label == "", SessionUser: sessionSubject,
 	})
 }
@@ -396,6 +407,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.renderLoginWithStatus(w, loginView{
 			ReqID: newID, ClientName: client.Name, Scope: pend.scope,
+			Callback: callbackHost(pend.redirectURI), FirstTime: pend.firstTime,
 			Error: msg, Username: username, Label: label, SessionUser: pend.sessionSubject,
 		}, status)
 	}
@@ -439,6 +451,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) completeAuthorize(w http.ResponseWriter, r *http.Request, client *Client,
 	redirectURI, state, challenge, scope, resource, subject string) {
+	s.store.MarkAuthorized(client.ID)
 	code := idgen.Secret(24)
 	s.mu.Lock()
 	s.codes[code] = &authCode{

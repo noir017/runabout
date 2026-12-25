@@ -129,3 +129,39 @@ func TestRevokeRequest(t *testing.T) {
 		t.Errorf("只该动被吊销的那个客户端，剩余 %v", n)
 	}
 }
+
+// TestKnownSource 验证来源算不算授权过：旧版本留下的登记凭备注或令牌推断，没有证据的不算。
+func TestKnownSource(t *testing.T) {
+	dir := t.TempDir()
+	writeLegacyStore(t, dir)
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func(uri string) *Client { return &Client{RedirectURIs: []string{uri}} }
+	if !s.KnownSource(probe("https://client.example/cb")) {
+		t.Error("旧登记名下有令牌，它的来源应算授权过")
+	}
+	s.SaveClient(&Client{ID: "legacy", RedirectURIs: []string{"https://b.example/cb"}})
+	if s.KnownSource(probe("https://b.example/cb")) {
+		t.Error("既没备注也没令牌的旧登记不该算授权过")
+	}
+	s.MarkAuthorized("legacy")
+	if s, err = OpenStore(dir); err != nil || !s.KnownSource(probe("https://b.example/cb")) {
+		t.Errorf("授权过的来源重启后应仍然认识（%v）", err)
+	}
+}
+
+func TestCallbackHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://chat.example/cb":              "chat.example",
+		"https://chat.example@evil.example/cb": "evil.example",
+		"http://127.0.0.1:4312/cb":             "127.0.0.1:4312",
+		"cursor://some.extension/oauth":        "cursor://some.extension",
+		"https://ch\u0430t.example/cb":         `ch\u0430t.example`, // 西里尔字母 а
+	} {
+		if got := callbackHost(in); got != want {
+			t.Errorf("callbackHost(%q) = %q，应为 %q", in, got, want)
+		}
+	}
+}

@@ -3,6 +3,9 @@ package auth
 import (
 	"html/template"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 )
 
 // 登录页与错误页。刻意做成自包含的单个模板：不引外部字体/CSS，
@@ -17,6 +20,10 @@ type loginView struct {
 	Label string
 	// SessionUser 非空时是确认页：浏览器已登录为此人，不显示用户名密码。
 	SessionUser string
+	// Callback 是授权码会发到的主机，注册的名字可以随便填，只有它做不了假。
+	Callback string
+	// FirstTime 表示这个来源以前没授权过。
+	FirstTime bool
 	// Suggested 表示 Label 是从同来源的其它客户端沿用来的，页面要提醒核对。
 	Suggested bool
 }
@@ -52,6 +59,10 @@ button:hover { filter:brightness(1.08); }
        background:color-mix(in srgb, var(--danger) 14%, transparent); color:var(--danger); }
 .meta { margin-top:24px; padding-top:16px; border-top:1px solid var(--border);
         font-size:12px; color:var(--muted); }
+.dest { margin:0 0 16px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; font-size:13px; }
+.dest strong { display:block; font-size:16px; overflow-wrap:anywhere; }
+.warn { margin:0 0 16px; padding:10px 12px; border-radius:8px; font-size:13px;
+        background:color-mix(in srgb, var(--danger) 14%, transparent); }
 .hint { margin:6px 0 0; font-size:12px; color:var(--muted); }
 code { background:var(--bg); padding:1px 5px; border-radius:4px; font-size:12px; }
 `
@@ -64,6 +75,9 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
   <h1>授权访问服务器工具</h1>
   <p class="sub"><strong>{{.ClientName}}</strong> 请求连接到这台机器的 runabout。
      授权后它将能执行 shell 命令、读写文件。</p>
+  <p class="dest">授权后，凭证会发给<strong>{{.Callback}}</strong></p>
+  {{if .FirstTime}}<p class="warn"><strong>首次连接</strong>：这个地址以前没有授权过。上面的名字是对方自己填的，
+     请核对地址，确认是你自己刚发起的连接再输密码。</p>{{end}}
   <input type="hidden" name="req_id" value="{{.ReqID}}">
   {{if .SessionUser}}
   <p class="sub">已登录为 <strong>{{.SessionUser}}</strong>。给这个连接器写个备注，以后好认出是哪个账号。</p>
@@ -93,6 +107,20 @@ var errorTmpl = template.Must(template.New("err").Parse(`<!doctype html>
   <h1>{{.Title}}</h1>
   <p class="sub">{{.Detail}}</p>
 </div></body></html>`))
+
+// callbackHost 返回授权页上展示的回调去向：网页回调是主机名（含端口），
+// 自定义协议没有可信的主机，连协议名一起写。非 ASCII 字符转义掉，免得用形近字冒充。
+func callbackHost(redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return "（无法识别的地址）"
+	}
+	dest := u.Host
+	if u.Scheme != "https" && u.Scheme != "http" {
+		dest = u.Scheme + "://" + u.Host
+	}
+	return strings.Trim(strconv.QuoteToASCII(dest), `"`)
+}
 
 func (s *Server) renderLogin(w http.ResponseWriter, v loginView) {
 	s.renderLoginWithStatus(w, v, http.StatusOK)

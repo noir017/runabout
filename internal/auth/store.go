@@ -39,6 +39,9 @@ type Client struct {
 	// Label 是用户授权时填的备注（如"工作号"）。客户端名常常都一样（同一家平台的
 	// 多个账号都叫 "Google"），只有靠它才分得清哪个授权属于哪个账号。
 	Label string `json:"label,omitempty"`
+	// Authorized 记录用户有没有给它授权过。旧版本留下的登记没有这一项（nil），
+	// 打开 store 时有备注或令牌的补成 true，其余保持 nil：不知道，但不能当垃圾清掉。
+	Authorized *bool `json:"authorized,omitempty"`
 }
 
 // Source 是回调地址集合的短指纹。同一个账号反复添加连接器会注册出多个客户端，
@@ -156,6 +159,7 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("解析 %s 失败: %w（如需重置，删掉该文件并重新授权）", s.path, err)
 	}
 	s.ensureMaps()
+	s.inferAuthorized()
 	s.gc()
 	return s, nil
 }
@@ -210,6 +214,24 @@ func (s *Store) gc() {
 	for k, v := range s.data.Sessions {
 		if now.After(v.ExpiresAt) {
 			delete(s.data.Sessions, k)
+		}
+	}
+}
+
+// inferAuthorized 给旧版本留下的客户端登记补上 Authorized：有备注或令牌就是授权过。
+// 要在 gc 之前调，过期的令牌也是证据。
+func (s *Store) inferAuthorized() {
+	granted := map[string]bool{}
+	for _, t := range s.data.Tokens {
+		granted[t.ClientID] = true
+	}
+	for _, r := range s.data.Refresh {
+		granted[r.ClientID] = true
+	}
+	yes := true
+	for id, c := range s.data.Clients {
+		if c.Authorized == nil && (c.Label != "" || granted[id]) {
+			c.Authorized = &yes
 		}
 	}
 }
@@ -300,6 +322,33 @@ func (s *Store) SetClientLabel(id, label string) bool {
 	s.data.Clients[id] = &labeled
 	s.save()
 	return true
+}
+
+// MarkAuthorized 记下用户给这个客户端授权过。整条替换而不原地改，理由同 RenewAccessToken。
+func (s *Store) MarkAuthorized(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.data.Clients[id]
+	if !ok || (c.Authorized != nil && *c.Authorized) {
+		return
+	}
+	yes, marked := true, *c
+	marked.Authorized = &yes
+	s.data.Clients[id] = &marked
+	s.save()
+}
+
+// KnownSource 报告这个来源（回调地址相同的客户端）以前有没有授权过。
+func (s *Store) KnownSource(c *Client) bool {
+	src := c.Source()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, o := range s.data.Clients {
+		if o.Authorized != nil && *o.Authorized && o.Source() == src {
+			return true
+		}
+	}
+	return false
 }
 
 // SuggestLabel 给授权页的备注框找个默认值：同一来源（回调地址相同）的客户端已有备注

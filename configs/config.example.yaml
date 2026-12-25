@@ -55,7 +55,7 @@ auth:
   access_token_sliding: true
   refresh_token_ttl: 720h
   auth_code_ttl: 5m
-  # 浏览器登录态有效期，用于再次授权时免密。设为 0 表示每次都要输密码。
+  # 浏览器登录态有效期，用于再次授权时免密（没授权过的来源仍要输密码）。设为 0 表示每次都要输密码。
   session_cookie_ttl: 12h
 
   # 放行不带令牌的 initialize 握手。默认关。

@@ -264,3 +264,45 @@ func TestRevokeRunningClient(t *testing.T) {
 		t.Error("吊销应留下审计记录")
 	}
 }
+
+// TestAuthorizePageShowsCallback 验证授权页写明授权码会发到哪里；没授权过的来源即使浏览器
+// 已登录也要输密码，授权过的来源再次连接照旧免密。
+func TestAuthorizePageShowsCallback(t *testing.T) {
+	h := newHarnessWith(t, func(cfg *config.Config) {
+		cfg.Auth.Users = []config.User{{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}}
+	})
+	mine := newFlow(h, "https://chat.example/connector/cb").connect("ChatGPT", "alice", "alice-password")
+
+	evil := *mine // 同一个浏览器，已有登录态
+	evil.callback = "https://evil.example:8443/cb"
+	evil.register("ChatGPT")
+	status, page, _ := evil.open()
+	if status != http.StatusOK || !strings.Contains(page, "evil.example:8443") {
+		t.Errorf("授权页应写明回调主机（%d）:\n%s", status, page)
+	}
+	if !strings.Contains(page, `name="password"`) || !strings.Contains(page, "首次连接") {
+		t.Errorf("没授权过的来源应提示首次连接并要密码:\n%s", page)
+	}
+	status, page, _ = evil.submit(page, url.Values{"label": {"x"}})
+	if status != http.StatusUnauthorized || !strings.Contains(page, "evil.example:8443") || !strings.Contains(page, "首次连接") {
+		t.Errorf("不输密码直接点授权应 401，重出的页面仍要有来源提示（%d）:\n%s", status, page)
+	}
+
+	again := *mine
+	again.register("ChatGPT")
+	status, page, _ = again.open()
+	if status != http.StatusOK || strings.Contains(page, `name="password"`) || strings.Contains(page, "首次连接") ||
+		!strings.Contains(page, "chat.example") {
+		t.Errorf("授权过的来源应免密并照样写明回调主机（%d）:\n%s", status, page)
+	}
+
+	// 输了密码授权过一次之后，这个来源就算认识了。
+	_, page, _ = evil.open()
+	if status, _, _ = evil.submit(page, url.Values{"username": {"alice"}, "password": {"alice-password"}}); status != http.StatusFound {
+		t.Fatalf("输对密码应能授权，实际 %d", status)
+	}
+	evil.register("ChatGPT")
+	if _, page, _ = evil.open(); strings.Contains(page, `name="password"`) {
+		t.Errorf("授权过一次的来源应免密:\n%s", page)
+	}
+}
