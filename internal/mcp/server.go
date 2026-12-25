@@ -117,6 +117,8 @@ type Server struct {
 	instructions func() string
 	log          *slog.Logger
 	auditor      Auditor
+	// warmup 在回答 initialize 和 tools/list 之前调用，见 SetWarmup。
+	warmup func(context.Context)
 
 	mu    sync.RWMutex
 	tools map[string]Handler
@@ -142,6 +144,10 @@ func (s *Server) SetAuditor(a Auditor) {
 		s.auditor = a
 	}
 }
+
+// SetWarmup 设置回答 initialize 和 tools/list 之前要等的事，例如上游定义还没取到。
+// 等多久由 wait 自己控制。客户端可能会缓存这两个结果，一开始给了占位就会一直是占位。
+func (s *Server) SetWarmup(wait func(context.Context)) { s.warmup = wait }
 
 // Register 注册工具，重名会 panic（属于启动期编程错误）。
 func (s *Server) Register(hs ...Handler) {
@@ -199,6 +205,9 @@ func (s *Server) Dispatch(ctx context.Context, sessionID, protoVer string, msg *
 var errNoReply = &RPCError{Message: "请求已取消"}
 
 func (s *Server) call(ctx context.Context, sessionID, protoVer string, msg *Message) (any, *RPCError) {
+	if s.warmup != nil && (msg.Method == "initialize" || msg.Method == "tools/list") {
+		s.warmup(ctx)
+	}
 	switch msg.Method {
 	case "initialize":
 		return s.handleInitialize(msg.Params)

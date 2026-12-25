@@ -550,3 +550,41 @@ func TestHealthzReportsFailingAudit(t *testing.T) {
 		t.Errorf("恢复后应是 ok ok，得到 %s", got)
 	}
 }
+
+// 刚重启就连上来的客户端，第一次 initialize 和 tools/list 等上游取完定义再回，不给占位说明。
+func TestFirstListWaitsForUpstreams(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		result := `{"tools":[{"name":"deploy","description":"发布一个版本","inputSchema":{"type":"object"}}]}`
+		if req.Method == "initialize" {
+			time.Sleep(700 * time.Millisecond)
+			result = `{"protocolVersion":"2025-06-18","instructions":"先看版本再发布"}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, orNull(req.ID), result)
+	}))
+	defer up.Close()
+	s := newService(t, fmt.Sprintf("upstreams:\n  - {name: ci, url: %q, prefix: ci, tools: [deploy], instructions: true}\n", up.URL))
+	replies := make(chan string, 2)
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+	} {
+		go func() { out, _ := s.post("", body); replies <- out }()
+	}
+	got := <-replies + <-replies
+	if !strings.Contains(got, "发布一个版本") || !strings.Contains(got, "先看版本再发布") {
+		t.Errorf("首个列表和说明应来自上游:\n%s", got)
+	}
+}
+
+func orNull(id json.RawMessage) string {
+	if len(id) == 0 {
+		return "null"
+	}
+	return string(id)
+}

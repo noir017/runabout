@@ -1201,6 +1201,27 @@ func TestManagerStartAndClose(t *testing.T) {
 
 // TestManagerInstructions 验证开启 instructions 的上游在握手后追加说明段落，
 // 段头带上游名与工具前缀；未开启或还没连上的上游不出现。
+// 上游一直没反应时最多等一次：先来的几个一起等到时限，之后来的不再等。
+func TestManagerWaitFirstIsBoundedAndShared(t *testing.T) {
+	m, _ := newHanging(t, "initialize")
+	elapsed := func() time.Duration {
+		begin := time.Now()
+		m.WaitFirst(context.Background())
+		return time.Since(begin)
+	}
+	if d := elapsed(); d > 50*time.Millisecond {
+		t.Errorf("没 Start 过不该等，等了 %s", d)
+	}
+	m.firstWait = 150 * time.Millisecond
+	m.Start()
+	if d := elapsed(); d < 100*time.Millisecond || d > 280*time.Millisecond {
+		t.Errorf("第一次应等到时限，等了 %s", d)
+	}
+	if d := elapsed(); d > 50*time.Millisecond {
+		t.Errorf("第二次不该再等，等了 %s", d)
+	}
+}
+
 func TestManagerInstructions(t *testing.T) {
 	fake := newFake()
 	fake.instructions = "上游使用说明"

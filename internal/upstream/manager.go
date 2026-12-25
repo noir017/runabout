@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -24,6 +25,8 @@ const (
 	retryMaxDelay = time.Minute
 	// maxInstructionsPerUpstream 限制单个上游追加到说明里的文本长度。
 	maxInstructionsPerUpstream = 8 << 10
+	// defaultFirstWait 是第一批客户端最多等上游首次拉取多久，见 WaitFirst。
+	defaultFirstWait = 3 * time.Second
 )
 
 // Manager 持有所有上游连接与最近一次拉取到的工具定义。
@@ -41,6 +44,13 @@ type Manager struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+
+	// pending 是还没结束首次拉取的上游数，ready 在归零时关闭；没 Start 过时 ready 为 nil。
+	pending   atomic.Int64
+	ready     chan struct{}
+	firstWait time.Duration
+	waitOnce  sync.Once
+	waitCtx   context.Context
 }
 
 type endpoint struct {
@@ -61,7 +71,7 @@ func New(cfgs []config.Upstream, log *slog.Logger) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-	m := &Manager{log: log, eps: map[string]*endpoint{}}
+	m := &Manager{log: log, eps: map[string]*endpoint{}, firstWait: defaultFirstWait}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	for _, cfg := range cfgs {
 		// 允许直接构造未经过 Normalize 的配置（测试、嵌入使用）。
@@ -101,6 +111,8 @@ func (m *Manager) Start() {
 		return
 	}
 	m.startOnce.Do(func() {
+		m.ready = make(chan struct{})
+		m.pending.Store(int64(len(m.order)))
 		for _, ep := range m.order {
 			m.wg.Add(1)
 			go func(ep *endpoint) {
@@ -109,6 +121,25 @@ func (m *Manager) Start() {
 			}(ep)
 		}
 	})
+}
+
+// WaitFirst 等各上游第一次拉取结束（成功或失败都算），好让刚重启就连上来的客户端拿到完整的
+// 工具定义和说明，而不是占位。最多等 firstWait，而且从第一个来等的人算起、大家共用这一次：
+// 某个上游一直没反应时，后来的客户端不会人人都等满。在 Start 之后调用。
+func (m *Manager) WaitFirst(ctx context.Context) {
+	if m.ready == nil {
+		return
+	}
+	m.waitOnce.Do(func() {
+		wctx, cancel := context.WithTimeout(m.ctx, m.firstWait)
+		context.AfterFunc(wctx, cancel)
+		m.waitCtx = wctx
+	})
+	select {
+	case <-m.ready:
+	case <-m.waitCtx.Done():
+	case <-ctx.Done():
+	}
 }
 
 // Close 停止后台刷新，等待在途请求退出，并释放上游连接（stdio 子进程在这里关停）。
@@ -122,10 +153,13 @@ func (m *Manager) Close() {
 
 func (m *Manager) loop(ctx context.Context, ep *endpoint) {
 	attempt := 0
-	for {
+	for first := true; ; first = false {
 		cctx, cancel := context.WithTimeout(ctx, ep.cfg.Timeout)
 		err := m.refresh(cctx, ep)
 		cancel()
+		if first && m.pending.Add(-1) == 0 {
+			close(m.ready)
+		}
 
 		wait := ep.cfg.RefreshInterval
 		if err != nil {

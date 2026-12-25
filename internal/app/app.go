@@ -139,6 +139,7 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 		return serverInstructions(deps.Fleet) + upMgr.Instructions()
 	}, log)
 	mcpSrv.SetAuditor(aud)
+	mcpSrv.SetWarmup(upMgr.WaitFirst)
 	mcpSrv.Register(tools.All(deps)...)
 	// 工具集合已注册；后台立即拉取上游定义并按周期刷新。
 	upMgr.Start()
