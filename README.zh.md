@@ -201,7 +201,7 @@ runabout 不是沙箱，而是**包在真实 Linux 进程外层的策略与访�
 ## 环境要求
 
 - **Linux**
-- 从源码构建需 Go **1.25+**
+- 从源码构建需 Go **1.26+**
 - 供 ChatGPT 等远程 MCP 客户端访问的公网 **HTTPS** Origin
 - 建议前置反向代理或 Tunnel；runabout 本身默认仅在回环地址监听普通 HTTP
 
@@ -301,7 +301,7 @@ OAuth 状态和审计数据保存在 `mcp-data` Volume（`/var/lib/runabout`）�
 
 ### 极简网关容器
 
-纯远端机群模式（`fleet.expose_local: false`）下，可使用 `deploy/Dockerfile` 的 `gateway` 目标（基于 Alpine 3.21，约 30MB，只含 `runabout`、`openssh-client`、CA 证书与 `tini`，无 Bash / sudo / 开发套件）及 `deploy/docker-compose.gateway.yml`：
+纯远端机群模式（`fleet.expose_local: false`）下，可使用 `deploy/Dockerfile` 的 `gateway` 目标（基于 Alpine 3.24，约 30MB，只含 `runabout`、`openssh-client`、CA 证书与 `tini`，无 Bash / sudo / 开发套件）及 `deploy/docker-compose.gateway.yml`：
 
 ```bash
 cd deploy

@@ -183,6 +183,25 @@ CORS 预检、MCP 握手、工具列表）：
 全通过退出 0，有失败退出 1，可以直接塞进 CI 或部署脚本。
 只依赖 curl/grep/sed，部署现场没装 jq 也能跑。
 
+## 升级和回滚
+
+配置按严格模式解析，旧版本遇到不认识的字段会直接启动失败，所以**先换程序、再改配置**；回滚反过来，
+**先还原配置、再换回旧程序**。先改了配置的话，容器只要在换镜像前重启一次就会反复崩溃。
+
+1. 备份配置，构建或拉取新镜像，先不动正在跑的容器。
+2. 要加新字段就现在改 `config.yaml`，用**新程序**检查一遍：字段写错会报出行号，没问题时输出“判定: allow”。
+
+   ```bash
+   docker run --rm --env-file .env -v "$PWD/config.yaml:/c.yaml:ro" runabout:新版本 check-policy -c /c.yaml true
+   # 裸机
+   ./runabout-新版本 check-policy -c /etc/runabout/config.yaml true
+   ```
+
+3. 马上重建容器：`docker compose up -d`；裸机换掉二进制后 `systemctl restart runabout`。
+4. 看日志里的 `runabout 启动` 带的是新版本号，再跑一遍 `smoke.sh`。
+
+停机时正在跑的命令会被终止，客户端收到“服务正在停机或重启”，审计里标 `shutdown`；尽量挑没人用的时候。
+
 ## 换域名 / 换端口 / 迁移
 
 **换域名**：只改 `.env` 的 `RB_BASE_URL`，然后 `docker compose up -d`（要重建容器才
@@ -215,7 +234,7 @@ docker run --rm -v runabout_mcp-data:/d -v "$PWD":/out alpine tar czf /out/mcp-d
 | 502 且日志 `lookup xxx: no such host` | 容器改过名，入口那侧还指着旧名 |
 | 客户端连不上但服务本机正常 | `base_url` 与客户端里填的地址不一致（尾斜杠、http/https、多了 `/mcp`） |
 | 免密 sudo 在容器里失效 | compose 开了 `security_opt: no-new-privileges`，它与 NOPASSWD sudo 互斥，二者只能选一 |
-| 日志里什么都看不到 | 请求日志是 Debug 级，把 `RB_LOG_LEVEL` 调成 `debug` |
+| 日志里没有请求记录 | 4xx / 5xx 才打 WARN，正常请求是 Debug 级；请求可能根本没到，把 `RB_LOG_LEVEL` 调成 `debug` 确认 |
 | 磁盘被吃满 | Docker build cache 会涨到几个 G，`docker builder prune` |
 
 收紧生产配置见 `runabout-harden`，接入客户端见 `runabout-connect`，

@@ -158,9 +158,14 @@ func (t *HTTPTransport) cors(w http.ResponseWriter, r *http.Request) {
 
 func (t *HTTPTransport) handlePost(w http.ResponseWriter, r *http.Request) {
 	t.cors(w, r)
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
 	if err != nil {
 		httpError(w, http.StatusBadRequest, "读取请求体失败: "+err.Error())
+		return
+	}
+	if len(body) > maxRequestBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, newErrorResponse(nil,
+			Errorf(CodeInvalidRequest, "请求体超过 %d MB 上限，没有执行；内容太大时分几次传", maxRequestBytes>>20)))
 		return
 	}
 	msgs, batch, err := parseMessages(body)

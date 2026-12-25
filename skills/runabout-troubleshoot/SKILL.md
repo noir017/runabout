@@ -7,13 +7,14 @@ description: 排查 runabout 的故障——502、客户端"建立连接时发�
 
 ## 第 0 步：把日志打开（几乎每次都要先做这个）
 
-**请求日志写在 Debug 级**，默认 `RB_LOG_LEVEL=info` 下所有 4xx 都看不见。
-"容器里没报错"在这个前提下不是有效信息 —— 它可能正在每秒回 401。
+默认 `RB_LOG_LEVEL=info` 下，**4xx / 5xx 会打 WARN**（`http 异常响应`，带 method / path / status），
+先在现有日志里找它。**正常的请求只写在 Debug 级**：info 下没有任何请求日志，分不清是请求根本没到、
+还是都正常返回了，要调到 debug 再看。
 
 ```bash
 # Docker
 sed -i 's/^RB_LOG_LEVEL=.*/RB_LOG_LEVEL=debug/' deploy/.env
-docker compose up -d && docker compose logs -f
+docker compose up -d && docker compose logs -f    # 改的是 .env，要 up -d 才会读到
 
 # 裸机
 sudo systemctl edit runabout   # 加 Environment=RB_LOG_LEVEL=debug

@@ -196,7 +196,7 @@ Do not treat runabout's policy as a replacement for Linux permissions. **Never r
 ## Requirements
 
 - Linux
-- Go **1.25+** when building from source
+- Go **1.26+** when building from source
 - A public **HTTPS** origin when connecting from ChatGPT or another remote MCP client
 - A reverse proxy or tunnel is recommended; runabout itself normally listens on loopback over plain HTTP
 
@@ -296,7 +296,7 @@ OAuth state and audit data live in the `mcp-data` volume (`/var/lib/runabout`). 
 
 ### Minimal gateway container
 
-For pure remote fleet mode (`fleet.expose_local: false`), `deploy/Dockerfile` provides a `gateway` target (~30 MB Alpine 3.21 image with only `runabout`, `openssh-client`, CA certs, and `tini` — no Bash, sudo, or dev toolchain) alongside `deploy/docker-compose.gateway.yml`:
+For pure remote fleet mode (`fleet.expose_local: false`), `deploy/Dockerfile` provides a `gateway` target (~30 MB Alpine 3.24 image with only `runabout`, `openssh-client`, CA certs, and `tini` — no Bash, sudo, or dev toolchain) alongside `deploy/docker-compose.gateway.yml`:
 
 ```bash
 cd deploy

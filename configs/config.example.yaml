@@ -2,7 +2,8 @@
 #
 # 所有字段都有默认值，只写要改的即可。环境变量优先级高于本文件：
 #   RB_LISTEN / RB_BASE_URL / RB_DATA_DIR / RB_USER / RB_PASSWORD_HASH
-#   RB_STATIC_TOKEN / RB_AUTH_DISABLED / RB_LOG_LEVEL / RB_LOG_FORMAT
+#   RB_STATIC_TOKEN / RB_AUTH_DISABLED / RB_ALLOW_ANON_INITIALIZE / RB_LOG_LEVEL / RB_LOG_FORMAT
+# RB_CONFIG 指定配置文件的位置，不写 -c 时才看。
 # RB_USER 与 auth.users 里的某个用户同名时，RB_PASSWORD_HASH 覆盖它的密码；不同名则追加一个用户。
 
 server:
@@ -23,6 +24,11 @@ server:
     - "https://chatgpt.com"
     - "https://chat.openai.com"
     - "https://claude.ai"
+
+  # HTTP 读写超时，保持 0（不限）。write_timeout 一旦设了，跑得比它久的工具调用会照常执行完，
+  # 但客户端收不到结果，审计里也看不出来。
+  read_timeout: 0s
+  write_timeout: 0s
 
   session_ttl: 2h
   # 部分客户端不回传 Mcp-Session-Id，默认宽松处理；确定客户端规范可以打开。

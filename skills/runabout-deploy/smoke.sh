@@ -187,8 +187,8 @@ fi
 # ---------- 汇总 ----------
 printf '\n\033[1m结果\033[0m  通过 %d，失败 %d\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
-  printf '排障入手点：把日志级别调到 debug（RB_LOG_LEVEL=debug）再复现一次，\n'
-  printf '否则 4xx 只写在 Debug 级，info 下什么都看不到。\n'
+  printf '排障入手点：先在服务日志里找 WARN「http 异常响应」，4xx / 5xx 都有；\n'
+  printf '一条都没有就把日志级别调到 debug（RB_LOG_LEVEL=debug）再复现一次，看请求到没到。\n'
   exit 1
 fi
 exit 0

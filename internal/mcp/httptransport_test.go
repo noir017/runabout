@@ -194,3 +194,18 @@ func TestShutdownRepliesOverSSE(t *testing.T) {
 		t.Errorf("应有一条审计，得到 %d", ends)
 	}
 }
+
+// 请求体超过上限要说清楚是太大，而不是截断后报 JSON 解析失败。
+func TestOversizedBodyIsExplained(t *testing.T) {
+	ts := newTestTransport(t, time.Second, time.Second, 0)
+	body := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"` + strings.Repeat("a", maxRequestBytes) + `"}}`
+	resp, err := http.Post(ts.URL, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(raw), "16 MB") {
+		t.Errorf("应以 413 说明超过 16 MB，得到 %d %s", resp.StatusCode, raw)
+	}
+}

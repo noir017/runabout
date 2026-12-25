@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -43,9 +44,12 @@ const usage = `runabout —— 给 agent 用的服务器基础工具 MCP 服务
   runabout clients revoke <id>      吊销一个客户端，id 写开头几位即可
   runabout version                  打印版本与许可信息
 
+不写 -c 时依次找 RB_CONFIG 指的文件、/etc/runabout/config.yaml。
+
 环境变量（覆盖配置文件）：
   RB_LISTEN, RB_BASE_URL, RB_DATA_DIR, RB_USER, RB_PASSWORD_HASH,
-  RB_STATIC_TOKEN, RB_AUTH_DISABLED, RB_LOG_LEVEL, RB_LOG_FORMAT
+  RB_STATIC_TOKEN, RB_AUTH_DISABLED, RB_ALLOW_ANON_INITIALIZE,
+  RB_LOG_LEVEL, RB_LOG_FORMAT
 `
 
 func main() {
@@ -59,6 +63,10 @@ func run(args []string) error {
 	cmd := "serve"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd, args = args[0], args[1:]
+	}
+	// 在分发之前统一认：hash-password、gen-token 会把它当普通参数，照样执行。
+	if len(args) > 0 && slices.Contains([]string{"-h", "-help", "--help"}, args[0]) {
+		cmd = "help"
 	}
 	switch cmd {
 	case "serve":
@@ -78,7 +86,7 @@ func run(args []string) error {
 		fmt.Println("License AGPL-3.0-or-later: GNU AGPL version 3 or later <https://gnu.org/licenses/agpl.html>")
 		fmt.Println("源码: " + config.DefaultSourceURL)
 		return nil
-	case "help", "-h", "--help":
+	case "help":
 		fmt.Print(usage)
 		return nil
 	default:
