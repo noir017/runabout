@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -185,10 +186,27 @@ func (m *ProcManager) Remove(id string) {
 	delete(m.procs, id)
 }
 
-// KillAll 在服务退出时结束所有后台进程。
+// killGrace 是 KillAll 发 SIGTERM 后留给进程收尾的时间，到点还在的强杀。
+const killGrace = 3 * time.Second
+
+// KillAll 在服务退出时结束所有后台进程，并等它们真的退出：发完信号就走，
+// 来不及退的会变成孤儿继续跑。
 func (m *ProcManager) KillAll() {
+	var running []*Proc
 	for _, p := range m.List() {
-		_ = p.Signal(syscall.SIGTERM)
+		if p.Running() && p.Signal(syscall.SIGTERM) == nil {
+			running = append(running, p)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), killGrace)
+	defer cancel()
+	for _, p := range running {
+		if !p.Wait(ctx, killGrace) {
+			_ = p.Signal(syscall.SIGKILL)
+		}
+	}
+	for _, p := range running {
+		p.Wait(context.Background(), time.Second)
 	}
 }
 
@@ -267,11 +285,13 @@ func (p *Proc) Signal(sig syscall.Signal) error {
 	return p.proc.Signal(sig)
 }
 
-// Wait 等待进程结束或超时。
-func (p *Proc) Wait(timeout time.Duration) bool {
+// Wait 等待进程结束；timeout 到期或 ctx 结束就不等了，返回进程是否已经结束。
+func (p *Proc) Wait(ctx context.Context, timeout time.Duration) bool {
 	select {
 	case <-p.done:
 		return true
+	case <-ctx.Done():
+		return false
 	case <-time.After(timeout):
 		return false
 	}
@@ -286,8 +306,8 @@ var (
 )
 
 // WaitNew 是 only_new 读取前的等待：进程结束、有了未读的新输出并稳定下来、
-// 或 timeout 到期，先到先返回。agent 常用很长的 wait_ms 轮询，有输出就该尽快交给它。
-func (p *Proc) WaitNew(timeout time.Duration) {
+// timeout 到期或 ctx 结束，先到先返回。agent 常用很长的 wait_ms 轮询，有输出就该尽快交给它。
+func (p *Proc) WaitNew(ctx context.Context, timeout time.Duration) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(newOutputPoll)
@@ -297,6 +317,8 @@ func (p *Proc) WaitNew(timeout time.Duration) {
 	for {
 		select {
 		case <-p.done:
+			return
+		case <-ctx.Done():
 			return
 		case <-deadline.C:
 			return

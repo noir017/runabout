@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/noir017/runabout/internal/idgen"
 )
 
 // Principal 描述一次调用背后的身份，由鉴权中间件注入请求上下文。
@@ -83,13 +85,19 @@ type ContextualHandler interface {
 	DefinitionFor(p Principal) ToolDef
 }
 
-// Auditor 接收工具调用审计事件。extra 是工具附带的执行细节，多数工具为 nil。
+// Auditor 接收工具调用审计事件。每次执行先 ToolStart、后 ToolCall，各一次，detail.CallID 相同；
+// 没有执行就被挡下的（工具不存在、正在停机）只有 ToolCall。
 type Auditor interface {
+	// ToolStart 在工具开始执行前调用。服务中途没了，下次启动靠它补上这次调用的记录。
+	ToolStart(p Principal, session, tool string, args json.RawMessage, detail *CallAudit)
+	// ToolCall 在调用结束后调用，extra 是工具附带的执行细节。
 	ToolCall(p Principal, session, tool string, args json.RawMessage, isError bool, errMsg string,
 		dur time.Duration, extra *CallAudit)
 }
 
 type nopAuditor struct{}
+
+func (nopAuditor) ToolStart(Principal, string, string, json.RawMessage, *CallAudit) {}
 
 func (nopAuditor) ToolCall(Principal, string, string, json.RawMessage, bool, string, time.Duration, *CallAudit) {
 }
@@ -104,6 +112,8 @@ type Server struct {
 
 	mu    sync.RWMutex
 	tools map[string]Handler
+
+	calls callTable
 }
 
 func NewServer(info Implementation, instructions func() string, log *slog.Logger) *Server {
@@ -272,20 +282,32 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 			p.Name, strings.Join(s.ToolNames(), ", "))
 	}
 
-	cc := &CallContext{
-		Ctx:             ctx,
-		Principal:       PrincipalFromContext(ctx),
-		SessionID:       sessionID,
-		ProtocolVersion: protoVer,
-	}
 	args := p.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
+	call := &activeCall{
+		principal: PrincipalFromContext(ctx), session: sessionID, tool: p.Name, args: args,
+		detail: CallAudit{CallID: idgen.New("call")}, start: time.Now(),
+	}
+	ctx, ok = s.calls.begin(ctx, call)
+	if !ok {
+		call.detail.MarkStopped(ErrShutdown)
+		res := ToolError("%s，%s 没有执行，稍后重试。", ErrShutdown, p.Name)
+		s.audit(call, true, res.Content[0].Text, &call.detail)
+		return res, nil
+	}
+	defer s.calls.end(call)
+	s.auditor.ToolStart(call.principal, sessionID, p.Name, args, &call.detail)
 
-	start := time.Now()
+	cc := &CallContext{
+		Ctx:             ctx,
+		Principal:       call.principal,
+		SessionID:       sessionID,
+		ProtocolVersion: protoVer,
+	}
 	res, err := s.safeCall(h, cc, args)
-	dur := time.Since(start)
+	dur := time.Since(call.start)
 
 	errMsg := ""
 	if err != nil {
@@ -294,18 +316,28 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		errMsg = Truncate(res.Content[0].Text, 300)
 	}
 	isErr := err != nil || (res != nil && res.IsError)
-	var extra *CallAudit
-	if res != nil {
-		extra = res.Audit
+	extra := call.detail
+	if res != nil && res.Audit != nil {
+		extra = *res.Audit
+		extra.CallID = call.detail.CallID
 	}
-	s.auditor.ToolCall(cc.Principal, sessionID, p.Name, args, isErr, errMsg, dur, extra)
-
-	if err != nil {
-		// 协议层错误（参数非法等）用 JSON-RPC error；其余按 isError 回给模型。
-		var rpcErr *RPCError
-		if asRPCError(err, &rpcErr) {
-			return nil, rpcErr
+	var rpcErr *RPCError
+	isRPCErr := asRPCError(err, &rpcErr)
+	// 被叫停时没跑完才算数：恰好同时正常结束、或有退出码的，按它自己的结果记。
+	if cause := StopCause(ctx); cause != nil && !isRPCErr && (isErr || res == nil) && extra.ExitCode == nil {
+		explained := extra.stopped()
+		extra.MarkStopped(cause)
+		if !explained {
+			res, err = stoppedResult(h, cause, errMsg), nil
 		}
+	}
+	s.audit(call, isErr, errMsg, &extra)
+
+	if isRPCErr {
+		// 协议层错误（参数非法等）用 JSON-RPC error；其余按 isError 回给模型。
+		return nil, rpcErr
+	}
+	if err != nil {
 		s.log.Warn("工具执行出错", "tool", p.Name, "err", err, "dur", dur)
 		return ToolError("%s 执行失败: %v", p.Name, err), nil
 	}
@@ -316,6 +348,47 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		"dur_ms", dur.Milliseconds(), "is_error", res.IsError)
 	return res, nil
 }
+
+// audit 给一次调用写下唯一的结束记录。
+func (s *Server) audit(c *activeCall, isErr bool, errMsg string, extra *CallAudit) {
+	c.audited.Do(func() {
+		s.auditor.ToolCall(c.principal, c.session, c.tool, c.args, isErr, errMsg, time.Since(c.start), extra)
+	})
+}
+
+// stoppedResult 是工具被叫停、自己又没说明做到哪一步时的返回。做没做完说不准，
+// 除了内置的只读工具，都不能让模型以为可以放心重试。
+func stoppedResult(h Handler, cause error, errMsg string) *CallToolResult {
+	def := h.Definition()
+	next := "它可能已经生效，也可能还在执行，重试前先查实际状态"
+	if a := def.Annotations; a != nil && a.ReadOnlyHint != nil && *a.ReadOnlyHint {
+		next = "这是只读操作，可以重试"
+	}
+	if errMsg != "" {
+		errMsg = "\n\n" + errMsg
+	}
+	return ToolError("%s 没有执行完：%s。%s。%s", def.Name, cause, next, errMsg)
+}
+
+// Shutdown 停止接受新的工具调用，叫停正在执行的，并等它们写完审计。
+// ctx 到期还没结束的，按"可能还在执行"补上审计，之后它们真的结束了也不会再写。可以重复调用。
+func (s *Server) Shutdown(ctx context.Context) {
+	select {
+	case <-s.StopCalls():
+		return
+	case <-ctx.Done():
+	}
+	for _, c := range s.calls.remaining() {
+		extra := c.detail
+		extra.MarkStopped(ErrShutdown)
+		s.audit(c, true, "停机时还没结束，没有等到结果；可能还在执行", &extra)
+		s.log.Warn("停机时仍有调用没结束", "tool", c.tool, "dur", time.Since(c.start))
+	}
+}
+
+// StopCalls 是 Shutdown 的前半步：不再接新调用、叫停在跑的，不等它们结束。
+// 返回的 channel 在全部结束后关闭。
+func (s *Server) StopCalls() <-chan struct{} { return s.calls.shutdown() }
 
 // safeCall 拦截工具里的 panic，避免一个坏工具带崩整个服务。
 func (s *Server) safeCall(h Handler, cc *CallContext, args json.RawMessage) (res *CallToolResult, err error) {

@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-type recordingAuditor struct{ extra *CallAudit }
+type recordingAuditor struct {
+	nopAuditor
+	extra *CallAudit
+}
 
 func (r *recordingAuditor) ToolCall(_ Principal, _, _ string, _ json.RawMessage, _ bool, _ string,
 	_ time.Duration, extra *CallAudit) {

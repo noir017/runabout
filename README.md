@@ -183,7 +183,7 @@ Security comes from seven layers:
 4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
 5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally). `server.data_dir`, the config file with its backups (`<config>.*`, `<config>~`) and `.env*` next to it are always included.
 6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time token before a risky action. The token is bound to that exact call: command, working directory, target, `env`, and `stdin`.
-7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection. Arguments longer than `audit.max_args` keep their head, tail, and a SHA-256 of the whole; with `audit.log_args: false` no command text is written, only its length, its SHA-256 in policy records, and the first line of errors.
+7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection. Every tool call gets exactly one `tool_call` record, including calls cut short by a shutdown (`shutdown`) or a crash (`interrupted`, written on the next start). Arguments longer than `audit.max_args` keep their head, tail, and a SHA-256 of the whole; with `audit.log_args: false` no command text is written, only its length, its SHA-256 in policy records, and the first line of errors.
 
 Upstream passthrough adds three boundaries to be aware of:
 

@@ -346,18 +346,22 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		return t.handedOffResult(cc.Principal, handed, shown, res, target, workdir, timeout), nil
 	}
 	if res.Canceled {
-		// 不是自己的超时，而是调用方断开了（cc.Ctx 被取消）：命令没跑完，退出码没有意义。
-		t.d.Log.Warn("客户端断开，前台命令已终止", "target", target.name, "user", cc.Principal.Subject,
+		// 不是自己的超时，而是调用被叫停了（cc.Ctx 被取消）：命令没跑完，退出码没有意义。
+		cause := mcp.StopCause(cc.Ctx)
+		t.d.Log.Warn("前台命令被叫停", "cause", cause, "target", target.name, "user", cc.Principal.Subject,
 			"dur", res.Duration.Round(time.Millisecond), "command", truncate(a.Command, 200))
 		hint := ""
-		if h := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint); h != "" {
-			hint = "预计超过 4 分钟的命令：" + h
-		} else if opt.background {
-			hint = "预计超过 4 分钟的命令请用 run_in_background=true。"
+		if cause == mcp.ErrClientGone {
+			if h := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint); h != "" {
+				hint = "预计超过 4 分钟的命令：" + h
+			} else if opt.background {
+				hint = "预计超过 4 分钟的命令请用 run_in_background=true。"
+			}
 		}
-		r := mcp.ToolError("%s调用方在命令结束前断开了连接，命令运行 %s 后已被终止。%s",
-			label(target), res.Duration.Round(time.Millisecond), hint)
-		r.Audit = &mcp.CallAudit{ClientGone: true, Truncated: mcp.Ptr(res.Truncated)}
+		r := mcp.ToolError("%s%s，命令没有跑完（运行了 %s）。%s重试前先查它做到了哪一步。%s",
+			label(target), cause, res.Duration.Round(time.Millisecond), stopNote(target), hint)
+		r.Audit = &mcp.CallAudit{Truncated: mcp.Ptr(res.Truncated)}
+		r.Audit.MarkStopped(cause)
 		return r, nil
 	}
 
@@ -434,6 +438,14 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 			ExitCode: mcp.Ptr(res.ExitCode), TimedOut: mcp.Ptr(res.TimedOut), Truncated: mcp.Ptr(res.Truncated),
 		},
 	}).WithStructured(meta), nil
+}
+
+// stopNote 说明命令被叫停之后停到什么程度，不能让模型以为它一定没在跑了。
+func stopNote(target targetInfo) string {
+	if target.remote {
+		return "只断开了到 " + target.name + " 的连接，命令可能还在那台机器上执行，"
+	}
+	return "已向它的进程组发送终止信号，忽略信号的子进程可能还在执行，"
 }
 
 // exitHint 是按退出码追加在命令输出末尾的提示，没有可说的返回空串。

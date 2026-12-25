@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -70,8 +71,19 @@ func serverInstructions(f *fleet.Fleet) string {
 type Built struct {
 	Handler http.Handler
 	Tools   []string
-	Close   func()
+	// Stop 叫停正在执行的工具调用、收掉 GET 下行流，不等它们结束。要在 http.Server.Shutdown
+	// 之前调：后者只等请求自己结束，等不来就一直拖到超时；先叫停，结果还来得及回给客户端。
+	Stop func()
+	// Close 等调用写完审计，再关掉上游、后台任务和审计日志。
+	Close func()
 }
+
+const (
+	// shutdownTimeout 是停机时等 HTTP 请求结束的上限。命令收到终止信号后最多 3 秒就会返回。
+	shutdownTimeout = 10 * time.Second
+	// drainTimeout 是 HTTP 请求都结束后，等还没写完审计的调用的上限（客户端先断开的那些）。
+	drainTimeout = 4 * time.Second
+)
 
 // Build 按配置装配整个服务，但不监听端口。抽出来是为了让集成测试能用
 // httptest 跑完整的 OAuth + MCP 链路，而不必去猜端口。
@@ -174,13 +186,23 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 	return &Built{
 		Handler: withRecover(withRequestLog(log, mux)),
 		Tools:   mcpSrv.ToolNames(),
+		Stop: func() {
+			mcpSrv.StopCalls()
+			transport.CloseStreams()
+		},
 		Close: func() {
-			upMgr.Close()
-			projMCP.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+			defer cancel()
+			mcpSrv.Shutdown(ctx)
+			// 各自都可能要等上几秒，一起关，免得加起来超过外层给的停机时限。
+			var wg sync.WaitGroup
+			for _, stop := range []func(){upMgr.Close, projMCP.Close, deps.Procs.KillAll} {
+				wg.Go(stop)
+			}
+			wg.Wait()
 			if deps.Media != nil {
 				deps.Media.Close()
 			}
-			deps.Procs.KillAll()
 			_ = aud.Close()
 		},
 	}, nil
@@ -240,7 +262,8 @@ func Run(cfgPath string) error {
 		log.Info("收到退出信号，正在关闭")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	built.Stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
 }

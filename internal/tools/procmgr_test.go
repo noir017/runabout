@@ -130,20 +130,20 @@ func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
 	}
 
 	p := testProc("idle")
-	if d := elapsed(func() { p.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
+	if d := elapsed(func() { p.WaitNew(context.Background(), 400*time.Millisecond) }); d < 400*time.Millisecond {
 		t.Errorf("没有新输出应等满，只等了 %s", d)
 	}
 
 	burst := testProc("burst")
 	time.AfterFunc(100*time.Millisecond, func() { burst.out.Write([]byte("一段输出\n")) })
-	if d := elapsed(func() { burst.WaitNew(5 * time.Second) }); d < 300*time.Millisecond || d > 2*time.Second {
+	if d := elapsed(func() { burst.WaitNew(context.Background(), 5*time.Second) }); d < 300*time.Millisecond || d > 2*time.Second {
 		t.Errorf("有新输出后应在安静期过后返回，用了 %s", d)
 	}
 	if got := burst.TakeNew(); got != "一段输出\n" {
 		t.Errorf("应读到新输出，得到 %q", got)
 	}
 	// 上面已经读走了，不再算新输出。
-	if d := elapsed(func() { burst.WaitNew(400 * time.Millisecond) }); d < 400*time.Millisecond {
+	if d := elapsed(func() { burst.WaitNew(context.Background(), 400*time.Millisecond) }); d < 400*time.Millisecond {
 		t.Errorf("已读过的输出不应触发提前返回，只等了 %s", d)
 	}
 
@@ -161,13 +161,13 @@ func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
 			}
 		}
 	}()
-	if d := elapsed(func() { chatty.WaitNew(5 * time.Second) }); d > 2*time.Second {
+	if d := elapsed(func() { chatty.WaitNew(context.Background(), 5*time.Second) }); d > 2*time.Second {
 		t.Errorf("输出不停时最多攒 newOutputMaxHold 就该返回，用了 %s", d)
 	}
 
 	done := testProc("done")
 	time.AfterFunc(50*time.Millisecond, func() { done.markDone(0, nil) })
-	if d := elapsed(func() { done.WaitNew(5 * time.Second) }); d > time.Second {
+	if d := elapsed(func() { done.WaitNew(context.Background(), 5*time.Second) }); d > time.Second {
 		t.Errorf("进程结束应立即返回，用了 %s", d)
 	}
 }

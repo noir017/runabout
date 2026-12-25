@@ -216,8 +216,14 @@ func (t *serversTool) overview(cc *mcp.CallContext) (*mcp.CallToolResult, error)
 			}
 		}(task)
 	}
-	wg.Wait()
-	return t.renderOverview(statuses, false), nil
+	finished := make(chan struct{})
+	go func() { wg.Wait(); close(finished) }()
+	select {
+	case <-finished:
+		return t.renderOverview(statuses, false), nil
+	case <-cc.Ctx.Done():
+		return nil, mcp.StopCause(cc.Ctx) // 探测结果照样进缓存，别的调用方还在等
+	}
 }
 
 func (t *serversTool) probeHost(ctx context.Context, h fleet.Host) hostStatus {

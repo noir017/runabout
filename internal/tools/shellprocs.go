@@ -113,9 +113,13 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	}
 	if wait := time.Duration(a.WaitMS) * time.Millisecond; wait > 0 {
 		if a.OnlyNew {
-			p.WaitNew(wait)
+			p.WaitNew(cc.Ctx, wait)
 		} else {
-			p.Wait(wait)
+			p.Wait(cc.Ctx, wait)
+		}
+		// 调用被叫停时不读输出：only_new 一读就推进游标，这段就没人收得到了。
+		if cause := mcp.StopCause(cc.Ctx); cause != nil {
+			return nil, cause
 		}
 	}
 
@@ -243,7 +247,7 @@ func (t *shellKillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Cal
 	if err := p.Signal(sig); err != nil {
 		return mcp.ToolError("发送信号失败: %v", err), nil
 	}
-	stopped := p.Wait(3 * time.Second)
+	stopped := p.Wait(cc.Ctx, 3*time.Second)
 	target := ""
 	if t.d.fleetEnabled() {
 		target = p.Target

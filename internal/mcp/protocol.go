@@ -146,18 +146,29 @@ type CallToolResult struct {
 	raw json.RawMessage
 }
 
-// CallAudit 是执行类工具（shell、query）附带给审计日志的结果细节，
-// 让成功的调用也能看出退出码、是否超时、是否转了后台。
+// CallAudit 是附带给审计日志的调用细节：执行类工具（shell、query）填退出码、是否超时、
+// 是否转了后台，被叫停的调用填原因。
 type CallAudit struct {
+	// CallID 是这次调用的编号，由 Server 填。
+	CallID    string
 	ExitCode  *int
 	TimedOut  *bool
 	Truncated *bool
 	// Backgrounded 表示前台命令超时后转成了后台进程，ProcessID 是它的 id。
 	Backgrounded bool
 	ProcessID    string
-	// ClientGone 表示调用方在命令结束前断开了，命令随之被终止。
-	ClientGone bool
+	// 以下几项说明调用为什么没跑完就停了，最多一项为 true。
+	ClientGone bool // 调用方断开了连接
+	Shutdown   bool // 服务停机
 }
+
+// MarkStopped 按 StopCause 给的原因打上标记。工具自己标了，就表示它的返回已经讲清楚做到哪一步。
+func (a *CallAudit) MarkStopped(cause error) {
+	a.ClientGone = cause == ErrClientGone
+	a.Shutdown = cause == ErrShutdown
+}
+
+func (a *CallAudit) stopped() bool { return a.ClientGone || a.Shutdown }
 
 // RawResult 用上游返回的原始 JSON 作为序列化结果。Content 与 IsError 仍会
 // 被填写，供审计与协议层判断使用，但不会影响最终输出。

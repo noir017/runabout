@@ -55,6 +55,10 @@ type HTTPTransport struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+
+	// closing 在停机时关闭，让 GET 下行流主动结束：它们没有自己的终点，会一直拖住 http.Server.Shutdown。
+	closing   chan struct{}
+	closeOnce sync.Once
 }
 
 func NewHTTPTransport(srv *Server, opt HTTPOptions) *HTTPTransport {
@@ -74,10 +78,14 @@ func NewHTTPTransport(srv *Server, opt HTTPOptions) *HTTPTransport {
 	if u, err := url.Parse(opt.BaseURL); err == nil {
 		host = u.Host
 	}
-	t := &HTTPTransport{srv: srv, opt: opt, log: opt.Log, host: host, sessions: map[string]*session{}}
+	t := &HTTPTransport{srv: srv, opt: opt, log: opt.Log, host: host, sessions: map[string]*session{},
+		closing: make(chan struct{})}
 	go t.reap()
 	return t
 }
+
+// CloseStreams 结束所有 GET 下行流，停机时用。
+func (t *HTTPTransport) CloseStreams() { t.closeOnce.Do(func() { close(t.closing) }) }
 
 func (t *HTTPTransport) reap() {
 	tick := time.NewTicker(time.Minute)
@@ -391,6 +399,8 @@ func (t *HTTPTransport) handleGet(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-t.closing:
 			return
 		case <-tick.C:
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {

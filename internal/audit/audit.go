@@ -5,7 +5,6 @@
 package audit
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,8 +25,10 @@ import (
 
 // Record 是一条审计记录。
 type Record struct {
-	Time     string `json:"ts"`
-	Event    string `json:"event"`
+	Time  string `json:"ts"`
+	Event string `json:"event"`
+	// CallID 是一次工具调用的编号；每个编号的 tool_call 恰好一条。
+	CallID   string `json:"call_id,omitempty"`
 	User     string `json:"user,omitempty"`
 	ClientID string `json:"client_id,omitempty"`
 	// ClientLabel 是 OAuth 客户端的备注（授权时填），同名客户端靠它区分账号。
@@ -52,10 +53,14 @@ type Record struct {
 	Truncated    *bool  `json:"truncated,omitempty"`
 	Backgrounded bool   `json:"backgrounded,omitempty"`
 	ProcessID    string `json:"process_id,omitempty"`
-	ClientGone   bool   `json:"client_gone,omitempty"`
-	IsError      bool   `json:"is_error,omitempty"`
-	Message      string `json:"message,omitempty"`
-	DurMS        int64  `json:"dur_ms,omitempty"`
+	// 以下几项说明调用为什么没跑完：客户端断开、服务停机、服务异常退出（下次启动时补的记录）。
+	ClientGone  bool   `json:"client_gone,omitempty"`
+	Shutdown    bool   `json:"shutdown,omitempty"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"` // 只有补的记录才有，ts 是补写的时间
+	IsError     bool   `json:"is_error,omitempty"`
+	Message     string `json:"message,omitempty"`
+	DurMS       int64  `json:"dur_ms,omitempty"`
 }
 
 // Logger 是审计日志写入器，并发安全。
@@ -65,6 +70,9 @@ type Logger struct {
 
 	mu sync.Mutex
 	w  io.WriteCloser
+
+	// running 登记进行中的调用；审计没开或目录用不了时为 nil。
+	running *inflight
 }
 
 // New 打开审计日志文件。Enabled 为 false 时返回一个只走 slog 的实例。
@@ -81,60 +89,92 @@ func New(cfg config.Audit, log *slog.Logger) (*Logger, error) {
 		return nil, err
 	}
 	l.w = f
+	running, left, err := openInflight(cfg.File + ".inflight")
+	if err != nil {
+		log.Warn("进行中的调用没法登记，服务异常退出时它们不会有审计记录", "err", err)
+		return l, nil
+	}
+	l.running = running
+	l.recover(left)
 	return l, nil
 }
 
 func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.running != nil {
+		l.running.close()
+	}
 	if l.w != nil {
 		return l.w.Close()
 	}
 	return nil
 }
 
+func now() string { return time.Now().Format(time.RFC3339Nano) }
+
 // Write 落一条记录。写失败只记 warn，绝不影响正常调用。
-func (l *Logger) Write(r Record) {
+func (l *Logger) Write(r Record) { l.write(r) }
+
+// write 报告记录有没有写进文件。
+func (l *Logger) write(r Record) bool {
 	if r.Time == "" {
-		r.Time = time.Now().Format(time.RFC3339Nano)
+		r.Time = now()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.w == nil {
-		return
+		return false
 	}
 	b, err := json.Marshal(r)
 	if err != nil {
 		l.log.Warn("审计记录序列化失败", "err", err)
-		return
+		return false
 	}
 	if _, err := l.w.Write(append(b, '\n')); err != nil {
 		l.log.Warn("审计日志写入失败", "err", err)
+		return false
 	}
+	return true
+}
+
+// ToolStart 实现 mcp.Auditor：登记一次开始执行的调用，不往审计文件里写。
+func (l *Logger) ToolStart(p mcp.Principal, session, tool string, args json.RawMessage, detail *mcp.CallAudit) {
+	l.begin(l.toolRecord(p, session, tool, args, detail))
 }
 
 // ToolCall 实现 mcp.Auditor。
 func (l *Logger) ToolCall(p mcp.Principal, session, tool string, args json.RawMessage,
 	isError bool, errMsg string, dur time.Duration, extra *mcp.CallAudit) {
+	r := l.toolRecord(p, session, tool, args, extra)
+	r.IsError, r.Message, r.DurMS = isError, errMsg, dur.Milliseconds()
+	if !l.cfg.LogArgs {
+		// 报错的后面几行会带参数片段和命令输出，只留首行。
+		r.Message, _, _ = strings.Cut(errMsg, "\n")
+	}
+	l.finish(r)
+}
+
+// toolRecord 填好 tool_call 里和结果无关的部分，以及 extra 带来的执行细节。
+func (l *Logger) toolRecord(p mcp.Principal, session, tool string, args json.RawMessage, extra *mcp.CallAudit) Record {
 	r := Record{
 		Event: "tool_call", User: p.Subject, ClientID: p.ClientID, ClientLabel: p.ClientLabel,
 		AuthMode: p.Method, Session: session, Tool: tool, Target: targetFromArgs(args), ArgsLen: len(args),
-		IsError: isError, Message: errMsg, DurMS: dur.Milliseconds(),
 	}
 	if extra != nil {
+		r.CallID = extra.CallID
 		r.ExitCode, r.TimedOut, r.Truncated = extra.ExitCode, extra.TimedOut, extra.Truncated
-		r.Backgrounded, r.ProcessID, r.ClientGone = extra.Backgrounded, extra.ProcessID, extra.ClientGone
+		r.Backgrounded, r.ProcessID = extra.Backgrounded, extra.ProcessID
+		r.ClientGone, r.Shutdown = extra.ClientGone, extra.Shutdown
 	}
 	switch {
 	case !l.cfg.LogArgs:
-		// 报错的后面几行会带参数片段和命令输出，只留首行。
-		r.Message, _, _ = strings.Cut(errMsg, "\n")
 	case l.cfg.MaxArgs > 0 && len(args) > l.cfg.MaxArgs:
 		r.Args, r.ArgsSHA256 = clipArgs(args, l.cfg.MaxArgs), digest(string(args))
 	case len(args) > 0:
 		r.Args = args
 	}
-	l.Write(r)
+	return r
 }
 
 // 参数超过 max_args 时留多少：开头和结尾最能说明做了什么。max_args 调小时按 4:1 缩。
@@ -209,35 +249,26 @@ func (l *Logger) Auth(event, user, clientID, msg string) {
 // 文件不存在（审计没开或还没写过）返回空表，不算错。
 func LastToolCalls(path string) (map[string]time.Time, error) {
 	out := map[string]time.Time{}
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return out, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	marker := []byte(`"event":"tool_call"`)
-	rd := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := rd.ReadBytes('\n')
+	err := eachLine(path, func(line []byte) {
 		// 先按字面量粗筛，绝大多数行不用解 JSON。
-		if bytes.Contains(line, marker) {
-			var r struct {
-				Time     string `json:"ts"`
-				ClientID string `json:"client_id"`
-			}
-			if json.Unmarshal(line, &r) == nil && r.ClientID != "" {
-				if t, perr := time.Parse(time.RFC3339Nano, r.Time); perr == nil && t.After(out[r.ClientID]) {
-					out[r.ClientID] = t
-				}
-			}
+		if !bytes.Contains(line, marker) {
+			return
 		}
-		if err == io.EOF {
-			return out, nil
+		var r struct {
+			Time      string `json:"ts"`
+			StartedAt string `json:"started_at"`
+			ClientID  string `json:"client_id"`
 		}
-		if err != nil {
-			return out, err
+		if json.Unmarshal(line, &r) != nil || r.ClientID == "" {
+			return
 		}
-	}
+		if r.StartedAt != "" {
+			r.Time = r.StartedAt // 补的记录，ts 是服务重启的时间
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, r.Time); perr == nil && t.After(out[r.ClientID]) {
+			out[r.ClientID] = t
+		}
+	})
+	return out, err
 }

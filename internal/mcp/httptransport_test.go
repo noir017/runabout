@@ -161,3 +161,36 @@ func TestHandlePostStreamingClientCancel(t *testing.T) {
 		resp.Body.Close()
 	}
 }
+
+// 已经切成 SSE 的长调用被停机叫停时，说明要在流结束前发给客户端；GET 下行流主动结束。
+func TestShutdownRepliesOverSSE(t *testing.T) {
+	srv, j := newJournaled(funcTool{name: "change", call: untilStopped})
+	tr := NewHTTPTransport(srv, HTTPOptions{SSEKeepaliveDelay: 10 * time.Millisecond, SSEKeepaliveInterval: 10 * time.Millisecond})
+	ts := httptest.NewServer(tr)
+	defer ts.Close()
+	open := func(method, body string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL, strings.NewReader(body))
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	stream := open(http.MethodGet, "")
+	call := open(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"change"}}`)
+	if ct := call.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("应已切成 SSE，实际 %q", ct)
+	}
+	srv.StopCalls()
+	tr.CloseStreams()
+	if raw, err := io.ReadAll(call.Body); err != nil || !strings.Contains(string(raw), "可能还在执行") {
+		t.Errorf("SSE 里应有停机说明: %q, %v", raw, err)
+	}
+	if _, err := io.ReadAll(stream.Body); err != nil {
+		t.Errorf("GET 下行流应正常结束: %v", err)
+	}
+	if _, ends := j.counts(); ends != 1 {
+		t.Errorf("应有一条审计，得到 %d", ends)
+	}
+}

@@ -1,0 +1,310 @@
+package app_test
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/noir017/runabout/internal/app"
+)
+
+// 测试二进制自己扮演 runabout：停机、强杀要对着一个真进程发信号才测得出来。
+func TestMain(m *testing.M) {
+	if cfg := os.Getenv("RB_APP_HELPER_CONFIG"); cfg != "" {
+		if err := app.Run(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// service 是一个跑在子进程里的 runabout，关掉鉴权，数据目录可以跨重启复用。
+type service struct {
+	t     *testing.T
+	dir   string
+	base  string
+	cmd   *exec.Cmd
+	exit  chan error
+	extra string // 追加到配置文件的内容
+}
+
+func newService(t *testing.T, extra string) *service {
+	t.Helper()
+	t.Parallel() // 每个用例一个子进程、一个数据目录，互不相干
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	s := &service{t: t, dir: t.TempDir(), base: "http://" + addr, extra: extra}
+	conf := fmt.Sprintf("server:\n  listen: %q\n  base_url: %q\n  data_dir: %q\nauth:\n  enabled: false\ntools:\n  shell:\n    default_workdir: %q\n%s",
+		addr, s.base, filepath.Join(s.dir, "data"), s.dir, extra)
+	if err := os.WriteFile(filepath.Join(s.dir, "config.yaml"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.stop(syscall.SIGKILL) })
+	s.start()
+	return s
+}
+
+func (s *service) start() {
+	s.t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.cmd = exec.Command(exe)
+	s.cmd.Env = append(os.Environ(), "RB_APP_HELPER_CONFIG="+filepath.Join(s.dir, "config.yaml"), "HOME="+s.dir)
+	s.cmd.Stderr = &lockedBuffer{}
+	if err := s.cmd.Start(); err != nil {
+		s.t.Fatal(err)
+	}
+	s.exit = make(chan error, 1)
+	go func(c *exec.Cmd, ch chan error) { ch <- c.Wait() }(s.cmd, s.exit)
+	waitFor(s.t, "服务启动", func() bool {
+		resp, err := http.Get(s.base + "/healthz")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return true
+	})
+}
+
+// stop 发信号并等进程退出，返回退出码和用时；没在跑时什么都不做。
+func (s *service) stop(sig syscall.Signal) (int, time.Duration) {
+	if s.cmd == nil {
+		return 0, 0
+	}
+	begin := time.Now()
+	_ = s.cmd.Process.Signal(sig)
+	select {
+	case <-s.exit:
+	case <-time.After(20 * time.Second):
+		_ = s.cmd.Process.Kill()
+		s.t.Errorf("进程 20 秒没退出:\n%s", s.cmd.Stderr)
+	}
+	code := s.cmd.ProcessState.ExitCode()
+	s.cmd = nil
+	return code, time.Since(begin)
+}
+
+// post 发一条 JSON-RPC，session 为空就不带会话头；返回响应体（SSE 时是整个流）。
+func (s *service) post(session, body string) (string, error) {
+	req, _ := http.NewRequest(http.MethodPost, s.base+"/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if session != "" {
+		req.Header.Set("Mcp-Session-Id", session)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	return string(raw), err
+}
+
+func toolCallBody(id int, tool string, args map[string]any) string {
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call",
+		"params": map[string]any{"name": tool, "arguments": args}})
+	return string(b)
+}
+
+type reply struct {
+	body string
+	err  error
+}
+
+// callAsync 在后台调一次工具，结果从返回的 channel 取。
+func (s *service) callAsync(session string, id int, tool string, args map[string]any) <-chan reply {
+	ch := make(chan reply, 1)
+	go func() {
+		body, err := s.post(session, toolCallBody(id, tool, args))
+		ch <- reply{body, err}
+	}()
+	return ch
+}
+
+// audit 读回审计文件里某类事件的全部记录，每一行都必须能解析。
+func (s *service) audit(event string) []map[string]any {
+	s.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(s.dir, "data", "audit.jsonl"))
+	if err != nil && !os.IsNotExist(err) {
+		s.t.Fatal(err)
+	}
+	var out []map[string]any
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		var rec map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+			s.t.Fatalf("审计里有解析不了的行 %q: %v", sc.Text(), err)
+		}
+		if rec["event"] == event {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// job 返回一条先写下自己进程号、睡一会儿再留下痕迹的命令，以及等它跑起来、查它还在不在的函数。
+func (s *service) job(name string, seconds int) (cmd string, started func(), alive func() bool, mark string) {
+	pidFile, mark := filepath.Join(s.dir, name+".pid"), filepath.Join(s.dir, name+".mark")
+	pid := func() int {
+		raw, _ := os.ReadFile(pidFile)
+		n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		return n
+	}
+	s.t.Cleanup(func() {
+		if n := pid(); n > 1 {
+			_ = syscall.Kill(-n, syscall.SIGKILL)
+		}
+	})
+	return fmt.Sprintf("echo $$ > %s; sleep %d; touch %s", pidFile, seconds, mark),
+		func() { s.t.Helper(); waitFor(s.t, name+" 跑起来", func() bool { return pid() > 1 }) },
+		func() bool { return syscall.Kill(-pid(), 0) == nil },
+		mark
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("等不到：%s", what)
+		}
+	}
+}
+
+// 停机时开着下行流、跑着命令：很快以 0 退出，命令被终止，客户端收到说明，每次调用一条审计。
+func TestShutdownStopsRunningCalls(t *testing.T) {
+	s := newService(t, "")
+
+	req, _ := http.NewRequest(http.MethodGet, s.base+"/mcp", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+
+	cmdA, startedA, aliveA, markA := s.job("a", 60)
+	cmdB, startedB, aliveB, markB := s.job("b", 60)
+	a := s.callAsync("", 1, "shell", map[string]any{"command": cmdA})
+	b := s.callAsync("", 1, "shell", map[string]any{"command": cmdB})
+	startedA()
+	startedB()
+	if n := len(s.audit("tool_call")); n != 0 {
+		t.Fatalf("没结束的调用不该有 tool_call，得到 %d 条", n)
+	}
+
+	code, took := s.stop(syscall.SIGTERM)
+	if code != 0 || took > 6*time.Second {
+		t.Errorf("应很快以 0 退出，实际退出码 %d，用时 %s", code, took)
+	}
+	for name, ch := range map[string]<-chan reply{"a": a, "b": b} {
+		if r := <-ch; r.err != nil || !strings.Contains(r.body, "停机或重启") {
+			t.Errorf("%s 的客户端应收到停机说明，得到 %q, %v", name, r.body, r.err)
+		}
+	}
+	if aliveA() || aliveB() || exists(markA) || exists(markB) {
+		t.Error("命令应随停机终止，没有残留进程")
+	}
+	recs := s.audit("tool_call")
+	if len(recs) != 2 {
+		t.Fatalf("两次调用应各有一条审计，得到 %d 条: %v", len(recs), recs)
+	}
+	for _, r := range recs {
+		if r["shutdown"] != true || r["client_gone"] != nil || r["is_error"] != true {
+			t.Errorf("应标成停机终止，而不是客户端断开: %v", r)
+		}
+	}
+
+	// 正常停过的调用，重启后不会再补一条。
+	s.start()
+	if n := len(s.audit("tool_call")); n != 2 {
+		t.Errorf("重启后应还是 2 条，得到 %d 条", n)
+	}
+}
+
+// 正在 shell_output 里等输出的调用，停机时不能把 wait_ms 等满。
+func TestShutdownInterruptsWaitingForOutput(t *testing.T) {
+	s := newService(t, "")
+	cmd, started, alive, _ := s.job("bg", 60)
+	cmd = "trap '' TERM; " + cmd // 不理会 TERM 的也不能留下
+	out, err := s.post("", toolCallBody(1, "shell", map[string]any{"command": cmd, "run_in_background": true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started()
+	id := regexp.MustCompile(`"process_id":"([0-9a-f]+)"`).FindStringSubmatch(out)
+	if id == nil {
+		t.Fatalf("没有进程 id: %s", out)
+	}
+	waiting := s.callAsync("", 2, "shell_output", map[string]any{"process_id": id[1], "wait_ms": 60000})
+	time.Sleep(300 * time.Millisecond)
+	if code, took := s.stop(syscall.SIGTERM); code != 0 || took > 6*time.Second {
+		t.Errorf("应很快以 0 退出，实际退出码 %d，用时 %s", code, took)
+	}
+	if r := <-waiting; !strings.Contains(r.body, "可以重试") {
+		t.Errorf("只读调用应说可以重试: %q, %v", r.body, r.err)
+	}
+	if alive() {
+		t.Error("后台任务应随服务结束")
+	}
+}
+
+// 被强杀时来不及写审计：下次启动补一条，写明可能还在执行；再重启也不会重复补。
+func TestKilledServiceBackfillsAudit(t *testing.T) {
+	s := newService(t, "")
+	if _, err := s.post("", toolCallBody(1, "shell", map[string]any{"command": "echo done"})); err != nil {
+		t.Fatal(err)
+	}
+	cmd, started, _, _ := s.job("orphan", 60)
+	call := s.callAsync("", 2, "shell", map[string]any{"command": cmd})
+	started()
+	s.stop(syscall.SIGKILL)
+	<-call
+
+	for round := 1; round <= 2; round++ {
+		s.start()
+		recs := s.audit("tool_call")
+		if len(recs) != 2 {
+			t.Fatalf("第 %d 次重启后应共 2 条（一条正常、一条补的），得到 %d 条: %v", round, len(recs), recs)
+		}
+		got := recs[1]
+		if got["interrupted"] != true || got["is_error"] != true || got["exit_code"] != nil ||
+			!strings.Contains(fmt.Sprint(got["message"]), "可能还在执行") {
+			t.Errorf("补的记录应标 interrupted 并写明可能还在执行: %v", got)
+		}
+		if args, _ := json.Marshal(got["args"]); !strings.Contains(string(args), "orphan.mark") {
+			t.Errorf("补的记录应带原来的参数: %v", got)
+		}
+		if got["started_at"] == nil || got["tool"] != "shell" || got["call_id"] == nil {
+			t.Errorf("补的记录应带开始时间、工具名和编号: %v", got)
+		}
+		s.stop(syscall.SIGKILL)
+	}
+}
