@@ -218,9 +218,47 @@ func (s *Store) save() {
 	}
 }
 
-// gc 清掉过期条目，顺手控制文件大小。
-func (s *Store) gc() {
+// 注册接口对外开放，没完成过授权的登记只是占地方：放一天、最多留这么多个，超出先清最早的。
+const (
+	pendingClientTTL  = 24 * time.Hour
+	maxPendingClients = 100
+)
+
+// Sweep 清掉过期条目，有变化才落盘。
+func (s *Store) Sweep() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gc() {
+		s.save()
+	}
+}
+
+// gc 清掉过期条目，顺手控制文件大小；返回有没有清掉东西。
+func (s *Store) gc() bool {
+	size := func() int {
+		d := &s.data
+		return len(d.Clients) + len(d.Tokens) + len(d.Refresh) + len(d.Used) + len(d.Sessions)
+	}
+	before := size()
 	now := time.Now()
+	// 旧版本留下的登记 Authorized 是 nil，分不清有没有授权过，不清。
+	var pending []*Client
+	for k, c := range s.data.Clients {
+		if !c.Dynamic || c.Authorized == nil || *c.Authorized {
+			continue
+		}
+		if now.Sub(c.CreatedAt) > pendingClientTTL {
+			delete(s.data.Clients, k)
+		} else {
+			pending = append(pending, c)
+		}
+	}
+	if extra := len(pending) - maxPendingClients; extra > 0 {
+		sort.Slice(pending, func(i, j int) bool { return pending[i].CreatedAt.Before(pending[j].CreatedAt) })
+		for _, c := range pending[:extra] {
+			delete(s.data.Clients, c.ID)
+		}
+	}
 	for k, v := range s.data.Tokens {
 		if now.After(v.ExpiresAt.Add(24 * time.Hour)) {
 			delete(s.data.Tokens, k)
@@ -241,6 +279,7 @@ func (s *Store) gc() {
 			delete(s.data.Sessions, k)
 		}
 	}
+	return size() != before
 }
 
 // adoptLegacy 给旧版本留下的记录补上后来加的字段。要在 gc 之前调：过期的令牌也能证明
@@ -331,6 +370,7 @@ func (s *Store) SaveClient(c *Client) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.Clients[c.ID] = c
+	s.gc()
 	s.save()
 }
 

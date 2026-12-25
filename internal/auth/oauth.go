@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -118,6 +119,7 @@ func (s *Server) reap() {
 			}
 		}
 		s.mu.Unlock()
+		s.store.Sweep()
 	}
 }
 
@@ -204,6 +206,15 @@ type registerRequest struct {
 	Scope                   string   `json:"scope"`
 }
 
+// 注册请求的各项上限。接口对外开放，写进 oauth.json 和审计的内容必须有界。
+const (
+	maxRegisterBody    = 64 << 10
+	maxRedirectURIs    = 10
+	maxRedirectURILen  = 2 << 10
+	maxClientNameRunes = 200
+	maxMetadataLen     = 2 << 10 // scope、grant_types、token_endpoint_auth_method 合计
+)
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, http.MethodPost)
@@ -220,7 +231,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var req registerRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRegisterBody)).Decode(&req); err != nil {
 		oauthError(w, http.StatusBadRequest, "invalid_client_metadata", "请求体不是合法 JSON: "+err.Error())
 		return
 	}
@@ -228,7 +239,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris 不能为空")
 		return
 	}
+	if len(req.RedirectURIs) > maxRedirectURIs {
+		oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("redirect_uris 最多 %d 个", maxRedirectURIs))
+		return
+	}
+	if utf8.RuneCountInString(req.ClientName) > maxClientNameRunes {
+		oauthError(w, http.StatusBadRequest, "invalid_client_metadata", fmt.Sprintf("client_name 不能超过 %d 个字", maxClientNameRunes))
+		return
+	}
+	if len(req.Scope)+len(strings.Join(req.GrantTypes, ","))+len(req.TokenEndpointAuthMethod) > maxMetadataLen {
+		oauthError(w, http.StatusBadRequest, "invalid_client_metadata", "scope、grant_types、token_endpoint_auth_method 过长")
+		return
+	}
 	for _, u := range req.RedirectURIs {
+		if len(u) > maxRedirectURILen {
+			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("单个 redirect_uri 不能超过 %d 字节", maxRedirectURILen))
+			return
+		}
 		parsed, err := url.Parse(u)
 		if err != nil || !parsed.IsAbs() {
 			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uri 必须是绝对地址: "+u)
@@ -273,8 +300,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		resp["client_secret_expires_at"] = 0
 	}
 	s.store.SaveClient(c)
-	s.audit.Auth("oauth_register", "", c.ID, "动态注册: "+c.Name+" → "+strings.Join(c.RedirectURIs, ", "))
-	s.log.Info("动态客户端注册", "client_id", c.ID, "name", c.Name, "redirect", c.RedirectURIs)
+	redirects := strings.Join(c.RedirectURIs, ", ")
+	if r := []rune(redirects); len(r) > 300 {
+		redirects = string(r[:300]) + "…"
+	}
+	s.audit.Auth("oauth_register", "", c.ID, "动态注册: "+c.Name+" → "+redirects)
+	s.log.Info("动态客户端注册", "client_id", c.ID, "name", c.Name, "redirect", redirects)
 	writeJSON(w, http.StatusCreated, resp)
 }
 

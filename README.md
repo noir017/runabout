@@ -345,7 +345,7 @@ Claude Code example:
 claude mcp add --transport http runabout https://your.domain/mcp
 ```
 
-Dynamic client registration is enabled by default (`auth.allow_dynamic_registration: true`) because clients such as ChatGPT rely on it. To protect `/oauth/register`, set `auth.registration_token`.
+Dynamic client registration is enabled by default (`auth.allow_dynamic_registration: true`) because clients such as ChatGPT rely on it. To protect `/oauth/register`, set `auth.registration_token`. Registration is bounded either way: at most 10 redirect URIs of 2 KB each and a 200-character name, and clients that nobody authorizes are dropped after 24 hours (or earlier once there are more than 100 of them, oldest first).
 
 Some clients send a bare `initialize` while validating that the URL is an MCP server, and treat the resulting 401 as "not a valid MCP server" without ever following the OAuth entry point advertised in `WWW-Authenticate`. Gemini custom connectors behave this way (`User-Agent: Google`, server-side, no `Origin` and no `Authorization`). Such clients need the handshake itself to be let through:
 

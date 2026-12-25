@@ -360,3 +360,70 @@ func TestRefreshRetryAndReplay(t *testing.T) {
 		t.Errorf("刷新后旧访问令牌应失效，实际 %d", got)
 	}
 }
+
+// TestRegistrationLimits 验证匿名注册的各项上限：超长的元数据返回 400，
+// 反复注册不会让登记无限增长，已授权的客户端不受影响。
+func TestRegistrationLimits(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	h := newHarnessWith(t, func(cfg *config.Config) {
+		cfg.Server.DataDir = dataDir
+		cfg.Auth.Users = []config.User{{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}}
+	})
+	mine := newFlow(h, "https://a.example/cb").connect("a", "alice", "alice-password")
+
+	uris := func(n, size int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "https://x.example/" + strings.Repeat("a", size-len("https://x.example/"))
+		}
+		return out
+	}
+	base := func(extra map[string]any) map[string]any {
+		meta := map[string]any{"client_name": "x", "redirect_uris": uris(1, 100), "token_endpoint_auth_method": "none"}
+		for k, v := range extra {
+			meta[k] = v
+		}
+		return meta
+	}
+	for name, tc := range map[string]struct {
+		extra map[string]any
+		want  int
+	}{
+		"刚好在上限":  {map[string]any{"client_name": strings.Repeat("名", 200), "redirect_uris": uris(10, 2048)}, http.StatusCreated},
+		"回调太多":   {map[string]any{"redirect_uris": uris(11, 100)}, http.StatusBadRequest},
+		"回调太长":   {map[string]any{"redirect_uris": uris(1, 2049)}, http.StatusBadRequest},
+		"名字太长":   {map[string]any{"client_name": strings.Repeat("名", 201)}, http.StatusBadRequest},
+		"作用域太长":  {map[string]any{"scope": strings.Repeat("s", 20_000)}, http.StatusBadRequest},
+		"整个请求太大": {map[string]any{"logo_uri": strings.Repeat("l", 200_000)}, http.StatusBadRequest},
+	} {
+		if status, body := mine.postRegister(base(tc.extra)); status != tc.want {
+			t.Errorf("%s：应 %d，实际 %d %.200s", name, tc.want, status, body)
+		}
+	}
+
+	var last string
+	for range 150 {
+		_, body := mine.postRegister(base(map[string]any{"redirect_uris": uris(10, 2048)}))
+		last = body
+	}
+	fi, err := os.Stat(filepath.Join(dataDir, "oauth.json"))
+	if err != nil || fi.Size() > 3<<20 {
+		t.Errorf("反复注册后 oauth.json 应有上限，实际 %d 字节（%v）", fi.Size(), err)
+	}
+	if fi, err = os.Stat(h.auditPath); err != nil || fi.Size() > 200<<10 {
+		t.Errorf("注册的审计记录不该带上全部回调地址，实际 %d 字节（%v）", fi.Size(), err)
+	}
+	if got := mine.callStatus(mine.access); got != http.StatusOK {
+		t.Errorf("已授权的客户端不该被挤掉，实际 %d", got)
+	}
+	// 新注册的总能接着走授权，被清掉的是最早那些。
+	var reg struct {
+		ID string `json:"client_id"`
+	}
+	_ = json.Unmarshal([]byte(last), &reg)
+	fresh := *mine
+	fresh.id, fresh.callback = reg.ID, uris(1, 2048)[0]
+	if status, _, _ := fresh.open(); status != http.StatusOK {
+		t.Errorf("刚注册的客户端应能打开授权页，实际 %d", status)
+	}
+}

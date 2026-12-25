@@ -350,7 +350,7 @@ Claude Code 示例：
 claude mcp add --transport http runabout https://your.domain/mcp
 ```
 
-默认启用动态客户端注册（`auth.allow_dynamic_registration: true`），ChatGPT 依赖它自助接入；如需保护 `/oauth/register`，可配置 `auth.registration_token`。
+默认启用动态客户端注册（`auth.allow_dynamic_registration: true`），ChatGPT 依赖它自助接入；如需保护 `/oauth/register`，可配置 `auth.registration_token`。注册本身有上限：回调地址最多 10 个、每个不超过 2 KB，名字不超过 200 字；一直没人授权的客户端 24 小时后清掉，超过 100 个时先清最早的。
 
 有些客户端在"验证这个 URL 是不是 MCP 服务器"的阶段会先裸发一次 `initialize`，拿到 401 就直接判定无效，不会去读 `WWW-Authenticate` 里指出的 OAuth 入口。实测 **Gemini 的自定义连接器**就是这样（`User-Agent: Google`，从 Google 服务端直连，既不带 `Origin` 也不带 `Authorization`）。这种客户端需要放行握手本身：
 

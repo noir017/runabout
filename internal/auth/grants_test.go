@@ -250,3 +250,34 @@ func TestRefreshRotation(t *testing.T) {
 		}
 	})
 }
+
+// TestPendingClientsExpire 验证没完成授权的登记一天后清掉，授权过的和旧版本留下的不清。
+func TestPendingClientsExpire(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-pendingClientTTL - time.Minute)
+	for id, c := range map[string]*Client{
+		"new":        {Dynamic: true, Authorized: new(bool), CreatedAt: time.Now()},
+		"stale":      {Dynamic: true, Authorized: new(bool), CreatedAt: time.Now()},
+		"authorized": {Dynamic: true, Authorized: new(bool), CreatedAt: time.Now()},
+		"legacy":     {Dynamic: true, CreatedAt: old},
+	} {
+		c.ID = id
+		s.SaveClient(c)
+	}
+	s.MarkAuthorized("authorized")
+	s.data.Clients["stale"].CreatedAt = old
+	s.data.Clients["authorized"].CreatedAt = old
+	s.Sweep()
+	if s, err = OpenStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"new": true, "stale": false, "authorized": true, "legacy": true} {
+		if _, got := s.Client(id); got != want {
+			t.Errorf("%s 是否保留应为 %v，实际 %v", id, want, got)
+		}
+	}
+}
