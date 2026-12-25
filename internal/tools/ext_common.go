@@ -51,7 +51,7 @@ func (d *Deps) runExtensionArgv(
 		timeout = 30 * time.Second
 	}
 	if maxOutput <= 0 {
-		maxOutput = 200_000
+		maxOutput = 40_000
 	}
 	ctx, cancel := context.WithTimeout(cc.Ctx, timeout)
 	defer cancel()
@@ -68,8 +68,17 @@ func (d *Deps) runExtensionArgv(
 		Workdir:        workdir,
 		Env:            env,
 		MaxOutputBytes: maxOutput,
+		Spill:          d.extensionSpillConfig(env),
 	})
 	return target, res, err
+}
+
+// extensionSpillConfig 仅在未注入敏感环境变量（如轮次令牌）时启用超限落盘，避免令牌意外落盘。
+func (d *Deps) extensionSpillConfig(env map[string]string) fleet.SpillConfig {
+	if len(env) > 0 {
+		return fleet.SpillConfig{}
+	}
+	return d.spillConfig("ext")
 }
 
 // scrubSecret 从输出或错误信息中抹除明文密钥，防止任何情况下泄露给模型或日志。

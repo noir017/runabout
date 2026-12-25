@@ -1,7 +1,10 @@
 package fleet
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -16,17 +19,39 @@ type CapWriter struct {
 	limit  int
 	binary bool
 
-	mu    sync.Mutex
-	head  []byte
-	tail  []byte
-	total int
+	spillCfg SpillConfig
+
+	mu            sync.Mutex
+	head          []byte
+	tail          []byte
+	total         int
+	newlines      int64
+	lastByte      byte
+	closed        bool
+	spillDisabled bool
+	spillTried    bool
+	spillFailed   bool
+	spillCapped   bool
+	spillPath     string
+	spillBytes    int64
+	spillFile     *os.File
 }
 
 func NewCapWriter(limit int) *CapWriter {
 	if limit <= 0 {
-		limit = 200_000
+		limit = DefaultMaxOutputBytes
 	}
 	return &CapWriter{limit: limit}
+}
+
+// NewCapWriterWithSpill 返回带超限自动落盘能力的文本收集器。
+// spill.MaxBytes <= 0 时与 NewCapWriter 等价，不落盘。
+func NewCapWriterWithSpill(limit int, spill SpillConfig) *CapWriter {
+	w := NewCapWriter(limit)
+	if spill.MaxBytes > 0 {
+		w.spillCfg = spill.normalized()
+	}
+	return w
 }
 
 // NewCapWriterBinary 返回二进制模式的收集器：截断与游标都按原始字节切分，
@@ -39,20 +64,45 @@ func NewCapWriterBinary(limit int) *CapWriter {
 }
 
 // newCapWriter 按调用方是否声明二进制输出选择收集器。
-func newCapWriter(limit int, binary bool) *CapWriter {
+func newCapWriter(limit int, binary bool, spill SpillConfig) *CapWriter {
 	if binary {
 		return NewCapWriterBinary(limit)
 	}
-	return NewCapWriter(limit)
+	return NewCapWriterWithSpill(limit, spill)
 }
 
 func (w *CapWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	// 必须原样返回输入长度：io.Writer 的约定是 n < len(p) 即视为 short write，
 	// exec 会据此判定命令启动失败。
 	written := len(p)
-	w.total += written
+	newTotal := w.total + written
+	if !w.binary && w.spillCfg.MaxBytes > 0 && !w.spillDisabled && !w.closed && newTotal > w.limit {
+		if !w.spillTried {
+			w.spillTried = true
+			f, path, err := createSpillFile(w.spillCfg)
+			if err != nil {
+				slog.Warn("创建超限输出落盘文件失败，降级为纯截断", "dir", w.spillCfg.Dir, "err", err)
+				w.spillFailed = true
+			} else {
+				w.spillFile = f
+				w.spillPath = path
+				// 首次跨过阈值时，head + tail 尚未丢弃任何字节，先完整刷入历史缓冲再写本次数据。
+				w.writeSpillLocked(w.head)
+				w.writeSpillLocked(w.tail)
+				w.writeSpillLocked(p)
+			}
+		} else {
+			w.writeSpillLocked(p)
+		}
+	}
+	w.newlines += int64(bytes.Count(p, []byte{'\n'}))
+	w.lastByte = p[len(p)-1]
+	w.total = newTotal
 	headCap := w.limit / 2
 	if len(w.head) < headCap {
 		n := headCap - len(w.head)
@@ -71,6 +121,78 @@ func (w *CapWriter) Write(p []byte) (int, error) {
 		w.tail = w.tail[len(w.tail)-tailCap:]
 	}
 	return written, nil
+}
+
+func (w *CapWriter) writeSpillLocked(chunk []byte) {
+	if len(chunk) == 0 || w.spillFile == nil || w.spillCapped || w.spillFailed {
+		return
+	}
+	remain := w.spillCfg.MaxBytes - w.spillBytes
+	if remain <= 0 {
+		w.spillCapped = true
+		w.closeSpillFileLocked()
+		return
+	}
+	toWrite := chunk
+	hitCap := false
+	if int64(len(toWrite)) > remain {
+		toWrite = toWrite[:remain]
+		hitCap = true
+	}
+	n, err := w.spillFile.Write(toWrite)
+	w.spillBytes += int64(n)
+	if err != nil {
+		slog.Warn("写入超限输出落盘文件失败，降级为纯截断", "path", w.spillPath, "err", err)
+		w.spillFailed = true
+		path := w.spillPath
+		w.spillPath = ""
+		w.spillBytes = 0
+		w.spillCapped = false
+		w.closeSpillFileLocked()
+		if path != "" {
+			_ = os.Remove(path)
+		}
+		return
+	}
+	if hitCap {
+		w.spillCapped = true
+		w.closeSpillFileLocked()
+	}
+}
+
+func (w *CapWriter) closeSpillFileLocked() {
+	if w.spillFile != nil {
+		_ = w.spillFile.Close()
+		w.spillFile = nil
+	}
+}
+
+// Close 关闭落盘文件句柄（若已创建）。可安全重复调用。
+func (w *CapWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	if w.spillFile == nil {
+		return nil
+	}
+	err := w.spillFile.Close()
+	w.spillFile = nil
+	return err
+}
+
+// DiscardSpill 关闭并删除已创建的落盘文件，且阻止后续写入再触发落盘。
+// 用于不再展示给调用方的分支流（如前台正常结束时丢弃备用的 combined 落盘，或转后台后丢弃 stdout/stderr 落盘）。
+func (w *CapWriter) DiscardSpill() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.spillDisabled = true
+	w.closeSpillFileLocked()
+	if w.spillPath != "" {
+		_ = os.Remove(w.spillPath)
+		w.spillPath = ""
+	}
+	w.spillBytes = 0
+	w.spillCapped = false
 }
 
 // Since 返回绝对写入偏移 off 之后仍然保留的输出。
@@ -219,9 +341,43 @@ func (w *CapWriter) Total() int {
 	return w.total
 }
 
+// Lines 返回已写入的总行数。
+func (w *CapWriter) Lines() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.linesLocked()
+}
+
+func (w *CapWriter) linesLocked() int64 {
+	if w.total == 0 {
+		return 0
+	}
+	if w.lastByte == '\n' {
+		return w.newlines
+	}
+	return w.newlines + 1
+}
+
 // Truncated 报告是否发生了截断。
 func (w *CapWriter) Truncated() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.total > len(w.head)+len(w.tail)
+}
+
+// SpillInfo 返回当前落盘状态快照。未触发落盘或降级失败时 Path 为空。
+func (w *CapWriter) SpillInfo() SpillInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.spillPath == "" {
+		return SpillInfo{}
+	}
+	return SpillInfo{
+		Path:       w.spillPath,
+		Bytes:      w.spillBytes,
+		TotalBytes: int64(w.total),
+		Lines:      w.linesLocked(),
+		Capped:     w.spillCapped,
+		MaxBytes:   w.spillCfg.MaxBytes,
+	}
 }

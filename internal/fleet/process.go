@@ -22,18 +22,52 @@ type outputs struct {
 func attachOutputs(cmd *exec.Cmd, spec Spec, merge bool) outputs {
 	limit := spec.MaxOutputBytes
 	if merge {
-		out := newCapWriter(limit, spec.Binary)
+		out := newCapWriter(limit, spec.Binary, spec.Spill)
 		cmd.Stdout, cmd.Stderr = out, out
 		return outputs{stdout: out, stderr: out, combined: out}
 	}
-	o := outputs{stdout: newCapWriter(limit, spec.Binary), stderr: newCapWriter(limit, spec.Binary)}
+	stdoutSpill, stderrSpill := spec.Spill, spec.Spill
+	if stdoutSpill.MaxBytes > 0 {
+		stdoutSpill.Prefix = joinSpillPrefix(spec.Spill.Prefix, "stdout")
+	}
+	if stderrSpill.MaxBytes > 0 {
+		stderrSpill.Prefix = joinSpillPrefix(spec.Spill.Prefix, "stderr")
+	}
+	o := outputs{
+		stdout: newCapWriter(limit, spec.Binary, stdoutSpill),
+		stderr: newCapWriter(limit, spec.Binary, stderrSpill),
+	}
 	cmd.Stdout, cmd.Stderr = o.stdout, o.stderr
 	if spec.Detach != nil {
-		o.combined = newCapWriter(limit, spec.Binary)
+		o.combined = newCapWriter(limit, spec.Binary, spec.Spill)
 		cmd.Stdout = teeWriter{o.stdout, o.combined}
 		cmd.Stderr = teeWriter{o.stderr, o.combined}
 	}
 	return o
+}
+
+func (o outputs) close() {
+	if o.stdout != nil {
+		_ = o.stdout.Close()
+	}
+	if o.stderr != nil && o.stderr != o.stdout {
+		_ = o.stderr.Close()
+	}
+	if o.combined != nil && o.combined != o.stdout && o.combined != o.stderr {
+		_ = o.combined.Close()
+	}
+}
+
+func (o outputs) discardAllSpills() {
+	if o.stdout != nil {
+		o.stdout.DiscardSpill()
+	}
+	if o.stderr != nil && o.stderr != o.stdout {
+		o.stderr.DiscardSpill()
+	}
+	if o.combined != nil && o.combined != o.stdout && o.combined != o.stderr {
+		o.combined.DiscardSpill()
+	}
 }
 
 // teeWriter 把同一段输出写进两个收集器。CapWriter 总是整段接收，不会短写。
@@ -60,12 +94,14 @@ func startProcess(cmd *exec.Cmd, out outputs, stop context.CancelFunc) (*process
 	cmd.Cancel = func() error { return killGroup(cmd) }
 	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Start(); err != nil {
+		out.close()
 		stop()
 		return nil, err
 	}
 	p := &process{cmd: cmd, out: out, stop: stop, done: make(chan struct{})}
 	go func() {
 		p.waitErr = cmd.Wait()
+		p.out.close()
 		close(p.done)
 		stop()
 	}()
@@ -122,9 +158,16 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, stop
 	case <-ctx.Done():
 		select {
 		case <-p.done:
-			// 恰好在同一时刻结束，按正常结束算。
+		// 恰好在同一时刻结束，按正常结束算。
 		default:
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) && spec.Detach != nil && spec.Detach(p) {
+				// 转交后台后，后续只读 combined；立即清理并关闭 stdout/stderr 的落盘分支。
+				if out.stdout != nil && out.stdout != out.combined {
+					out.stdout.DiscardSpill()
+				}
+				if out.stderr != nil && out.stderr != out.combined {
+					out.stderr.DiscardSpill()
+				}
 				return Result{
 					Stdout:    out.stdout.String(),
 					Stderr:    out.stderr.String(),
@@ -139,15 +182,26 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, stop
 			<-p.done
 		}
 	}
+	// 前台正常结束或被终止：备用的 combined 落盘不再需要，立即清理。
+	if out.combined != nil && out.combined != out.stdout && out.combined != out.stderr {
+		out.combined.DiscardSpill()
+	}
 	res := Result{
-		Stdout:    out.stdout.String(),
-		Stderr:    out.stderr.String(),
-		Duration:  time.Since(start),
-		Truncated: out.stdout.Truncated() || out.stderr.Truncated(),
+		Stdout:      out.stdout.String(),
+		Stderr:      out.stderr.String(),
+		Duration:    time.Since(start),
+		Truncated:   out.stdout.Truncated() || out.stderr.Truncated(),
+		StdoutSpill: out.stdout.SpillInfo(),
+		StderrSpill: out.stderr.SpillInfo(),
 	}
 	if killed {
 		res.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		res.Canceled = !res.TimedOut
+		if res.Canceled {
+			out.discardAllSpills()
+			res.StdoutSpill = SpillInfo{}
+			res.StderrSpill = SpillInfo{}
+		}
 	}
 	if p.waitErr == nil {
 		return res, nil

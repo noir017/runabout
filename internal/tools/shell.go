@@ -65,16 +65,16 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 默认工作目录：%s；可用 workdir 指定，相对路径都相对于它。
 - %s
 - %s
-- stdin 为空时命令的标准输入是 /dev/null，交互式命令会直接失败而不是卡住；需要喂输入就填 stdin。
-- 输出超过 %d 字节会保留头尾、省略中间。
+	- stdin 为空时命令的标准输入是 /dev/null，交互式命令会直接失败而不是卡住；需要喂输入就填 stdin。
+	- %s
 
-安全策略：普通操作（rm 单个文件、git、包管理、systemctl 状态查询等）直接执行。
+	安全策略：普通操作（rm 单个文件、git、包管理、systemctl 状态查询等）直接执行。
 少数破坏性操作会被拦下：
 - 直接拒绝：rm -rf /、格式化磁盘、写块设备、fork bomb 之类没有正当用途的命令。
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
   confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
-  token 一次性、限时，且只对签发它的那条命令和目标机器有效。`,
-			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), cfg.MaxOutputBytes),
+	  token 一次性、限时，且只对签发它的那条命令和目标机器有效。`,
+			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc()),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
 			"workdir":           strProp("工作目录，默认 " + workdirDoc),
@@ -123,6 +123,16 @@ func (t *shellTool) timeoutDoc() string {
 	return fmt.Sprintf("默认超时 %s，最长 %s。超时的命令不会被杀，而是自动转为后台进程继续运行"+
 		"（返回进程 id，之后用 shell_output 取输出、shell_kill 结束）；后台进程已满时才连同子进程一起杀掉。",
 		cfg.DefaultTimeout, cfg.MaxTimeout)
+}
+
+// outputLimitDoc 是工具说明里关于输出上限与超限落盘的一条。
+func (t *shellTool) outputLimitDoc() string {
+	cfg := t.d.Cfg.Tools.Shell
+	if cfg.MaxSpillBytes > 0 {
+		return fmt.Sprintf("输出超过 %d 字节会保留头尾、省略中间，并自动将完整输出落盘到本机临时文件（单文件上限 %s），返回落盘路径供 read/search 查阅。",
+			cfg.MaxOutputBytes, formatHumanBytes(cfg.MaxSpillBytes))
+	}
+	return fmt.Sprintf("输出超过 %d 字节会保留头尾、省略中间。", cfg.MaxOutputBytes)
 }
 
 func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -264,6 +274,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		Env:            a.Env,
 		Stdin:          a.Stdin,
 		MaxOutputBytes: cfg.MaxOutputBytes,
+		Spill:          t.d.spillConfig("shell"),
 	}
 	started := time.Now()
 	var (
@@ -286,7 +297,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
 	}
 	if res.Detached {
-		return t.handedOffResult(handed, shown, res, target, workdir, timeout), nil
+		return t.handedOffResult(cc.Principal, handed, shown, res, target, workdir, timeout), nil
 	}
 	if res.Canceled {
 		// 不是自己的超时，而是调用方断开了（cc.Ctx 被取消）：命令没跑完，退出码没有意义。
@@ -323,7 +334,22 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）已被终止；下次可调大 timeout_ms", timeout)
 	}
 	if res.Truncated {
-		sb.WriteString("\n⚠️ 输出过长，已省略中间部分")
+		localTarget := t.d.spillReadTarget(cc.Principal, target)
+		var notices []string
+		if n := formatSpillNotice("stdout", res.StdoutSpill, localTarget, false); n != "" {
+			notices = append(notices, n)
+		}
+		if n := formatSpillNotice("stderr", res.StderrSpill, localTarget, false); n != "" {
+			notices = append(notices, n)
+		}
+		if len(notices) == 0 {
+			sb.WriteString("\n⚠️ 输出过长，已省略中间部分")
+		} else {
+			for _, n := range notices {
+				sb.WriteByte('\n')
+				sb.WriteString(n)
+			}
+		}
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(section("stdout", res.Stdout))
@@ -342,6 +368,18 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	}
 	if target.labeled {
 		meta["target"] = target.name
+	}
+	if res.StdoutSpill.Path != "" {
+		meta["stdout_spill_path"] = res.StdoutSpill.Path
+		if res.StdoutSpill.Capped {
+			meta["stdout_spill_capped"] = true
+		}
+	}
+	if res.StderrSpill.Path != "" {
+		meta["stderr_spill_path"] = res.StderrSpill.Path
+		if res.StderrSpill.Capped {
+			meta["stderr_spill_capped"] = true
+		}
 	}
 	return (&mcp.CallToolResult{
 		Content: []mcp.Content{mcp.TextContent(sb.String())},
@@ -371,6 +409,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 		Env:            a.Env,
 		Stdin:          a.Stdin,
 		MaxOutputBytes: t.d.Cfg.Tools.Shell.MaxOutputBytes,
+		Spill:          t.d.spillConfig("shell"),
 		MergeStderr:    true,
 	})
 	if err != nil {
@@ -433,11 +472,17 @@ func (t *shellTool) adopt(proc fleet.Process, a shellArgs, target targetInfo, wo
 }
 
 // handedOffResult 是前台命令超时转后台后的返回。
-func (t *shellTool) handedOffResult(p *Proc, shown string, res fleet.Result, target targetInfo, workdir string, timeout time.Duration) *mcp.CallToolResult {
+func (t *shellTool) handedOffResult(principal mcp.Principal, p *Proc, shown string, res fleet.Result, target targetInfo, workdir string, timeout time.Duration) *mcp.CallToolResult {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s命令运行超过 %s 仍未结束，已转为后台进程继续运行，没有被终止。\n", label(target), timeout)
 	fmt.Fprintf(&sb, "进程 id: %s\nPID: %d\n工作目录: %s\n\n", p.ID, p.proc.Pid(), workdir)
-	sb.WriteString("已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。\n\n")
+	sb.WriteString("已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。\n")
+	spill := p.out.SpillInfo()
+	if spill.Path != "" {
+		sb.WriteString(formatSpillNotice("", spill, t.d.spillReadTarget(principal, target), p.Running()))
+		sb.WriteByte('\n')
+	}
+	sb.WriteByte('\n')
 	sb.WriteString(section("output（截至目前，stdout 与 stderr 按时间合并）", shown))
 	sb.WriteString(t.longJobNote())
 
@@ -452,6 +497,12 @@ func (t *shellTool) handedOffResult(p *Proc, shown string, res fleet.Result, tar
 	}
 	if target.labeled {
 		meta["target"] = target.name
+	}
+	if spill.Path != "" {
+		meta["spill_path"] = spill.Path
+		if spill.Capped {
+			meta["spill_capped"] = true
+		}
 	}
 	r := mcp.Text(sb.String()).WithStructured(meta)
 	r.Audit = &mcp.CallAudit{

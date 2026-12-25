@@ -45,7 +45,7 @@ func newTestDeps(t *testing.T) (*Deps, string) {
 	return &Deps{
 		Cfg: cfg, Paths: policy.NewPathGuard(cfg.Policy, dir), Shell: guard,
 		Confirm: policy.NewConfirmStore(cfg.Policy.ConfirmTTL), Audit: aud,
-		Procs: NewProcManager(4), Log: log,
+		Procs: NewProcManager(4), SpillDir: filepath.Join(dir, ".spill"), Log: log,
 	}, dir
 }
 

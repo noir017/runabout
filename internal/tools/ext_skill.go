@@ -102,17 +102,28 @@ func (t *skillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		return mcp.ToolError("%sskill %s 失败：%s", label(target), a.Action, msg), nil
 	}
 	if res.Truncated {
-		out += "\n\n⚠️ 输出过长，已省略中间部分"
+		if n := formatSpillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
+			out += "\n\n" + n
+		} else {
+			out += "\n\n⚠️ 输出过长，已省略中间部分"
+		}
 	}
 	if out == "" {
 		out = "(空)"
 	}
-	return mcp.Text(out).WithStructured(map[string]any{
+	meta := map[string]any{
 		"action":    a.Action,
 		"target":    target.name,
 		"exit_code": res.ExitCode,
 		"truncated": res.Truncated,
-	}), nil
+	}
+	if res.StdoutSpill.Path != "" {
+		meta["spill_path"] = res.StdoutSpill.Path
+		if res.StdoutSpill.Capped {
+			meta["spill_capped"] = true
+		}
+	}
+	return mcp.Text(out).WithStructured(meta), nil
 }
 
 // validateSkillRelFile 严格校验技能目录下的附属相对路径，防止路径穿越。

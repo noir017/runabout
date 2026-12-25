@@ -289,6 +289,8 @@ type ShellCfg struct {
 	MaxTimeout     time.Duration `yaml:"max_timeout"`
 	DefaultWorkdir string        `yaml:"default_workdir"`
 	MaxOutputBytes int           `yaml:"max_output_bytes"`
+	// MaxSpillBytes 是超限输出自动落盘的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
+	MaxSpillBytes int64 `yaml:"max_spill_bytes"`
 	// MaxBackground 限制同时运行的后台进程数。
 	MaxBackground int `yaml:"max_background"`
 	// BackgroundOnTimeout 为 true（默认）时，前台命令超时不杀，而是转成后台进程继续跑，
@@ -433,7 +435,8 @@ func Default() *Config {
 				Path:           "/bin/bash",
 				DefaultTimeout: 120 * time.Second,
 				MaxTimeout:     time.Hour,
-				MaxOutputBytes: 200_000,
+				MaxOutputBytes: 40_000,
+				MaxSpillBytes:  10 << 20,
 				MaxBackground:  16,
 				// 网页端常不传 timeout_ms，被默认超时杀掉的长命令只能从头再跑一遍。
 				BackgroundOnTimeout: true,
@@ -577,6 +580,12 @@ func (c *Config) Normalize() error {
 	}
 	if c.Tools.Shell.MaxTimeout < c.Tools.Shell.DefaultTimeout {
 		c.Tools.Shell.MaxTimeout = c.Tools.Shell.DefaultTimeout
+	}
+	if c.Tools.Shell.MaxOutputBytes <= 0 {
+		c.Tools.Shell.MaxOutputBytes = 40_000
+	}
+	if c.Tools.Shell.MaxSpillBytes < 0 {
+		c.Tools.Shell.MaxSpillBytes = 0
 	}
 	// 空前缀会匹配所有变量（连 PATH 都剔掉），只当写错了忽略。
 	prefixes := c.Tools.Shell.EnvStripPrefixes[:0:0]
@@ -776,7 +785,7 @@ func (c *Config) normalizeExtensions() error {
 		sk.Timeout = 30 * time.Second
 	}
 	if sk.MaxOutputBytes <= 0 {
-		sk.MaxOutputBytes = 200_000
+		sk.MaxOutputBytes = 40_000
 	}
 	if sk.Enabled && !known[sk.Target] {
 		return fmt.Errorf("extensions.skill.target 指向未知机器 %q", sk.Target)
@@ -800,7 +809,7 @@ func (c *Config) normalizeExtensions() error {
 		ft.Timeout = 60 * time.Second
 	}
 	if ft.MaxOutputBytes <= 0 {
-		ft.MaxOutputBytes = 200_000
+		ft.MaxOutputBytes = 40_000
 	}
 	if ft.Enabled {
 		if !known[ft.Target] {

@@ -163,7 +163,11 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		return mcp.ToolError("%sfleetherd_task %s 失败：%s", label(target), action, msg), nil
 	}
 	if res.Truncated {
-		stdout += "\n\n⚠️ 输出过长，已省略中间部分"
+		if n := formatSpillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
+			stdout += "\n\n" + n
+		} else {
+			stdout += "\n\n⚠️ 输出过长，已省略中间部分"
+		}
 	}
 
 	meta := map[string]any{
@@ -171,6 +175,12 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		"target":    target.name,
 		"exit_code": res.ExitCode,
 		"truncated": res.Truncated,
+	}
+	if res.StdoutSpill.Path != "" {
+		meta["spill_path"] = res.StdoutSpill.Path
+		if res.StdoutSpill.Capped {
+			meta["spill_capped"] = true
+		}
 	}
 	if parentTopic != "" {
 		meta["parent_topic"] = parentTopic

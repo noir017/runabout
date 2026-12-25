@@ -141,6 +141,15 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 			fmt.Fprintf(&sb, "错误: %v\n", runErr)
 		}
 	}
+	spill := p.out.SpillInfo()
+	if spill.Path != "" {
+		localTarget := ""
+		if t.d.fleetEnabled() && p.Target != t.d.fleetOrLocal().LocalName() && t.d.localUsableFor(cc.Principal) {
+			localTarget = t.d.fleetOrLocal().LocalName()
+		}
+		sb.WriteString(formatSpillNotice("", spill, localTarget, running))
+		sb.WriteByte('\n')
+	}
 	sb.WriteString("\n")
 	sb.WriteString(section("output", out))
 	if !running {
@@ -150,6 +159,13 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	meta := map[string]any{
 		"process_id": p.ID, "running": running, "exit_code": code,
 		"output": out, "total_bytes": p.out.Total(),
+	}
+	if spill.Path != "" {
+		meta["spill_path"] = spill.Path
+		meta["spill_bytes"] = spill.Bytes
+		if spill.Capped {
+			meta["spill_capped"] = true
+		}
 	}
 	if t.d.fleetEnabled() {
 		meta["target"] = p.Target

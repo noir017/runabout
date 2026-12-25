@@ -95,7 +95,10 @@ tools:
     max_timeout: 1h
     # 默认工作目录，留空则用进程启动目录。
     default_workdir: "/workspace"
-    max_output_bytes: 200000
+    # 单次命令返回给模型的最大输出字节数（~40 KB），超出后保留头尾摘要。
+    max_output_bytes: 40000
+    # 超限输出自动落盘到本机临时文件（/tmp/runabout-output）的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
+    max_spill_bytes: 10485760
     max_background: 16
     # 前台命令超时不杀，自动转成后台进程继续跑（返回进程 id，之后用 shell_output /
     # shell_kill 跟进）；后台进程已满时照旧杀掉。转后台的进程和 run_in_background 一样
@@ -270,7 +273,7 @@ extensions:
     target: "local"
     binary: "fleetherd"
     timeout: 30s
-    max_output_bytes: 200000
+    max_output_bytes: 40000
 
   # fleetherd_task 工具（agents | new | send | read | list | status | stop）：
   # 严格白名单 + argv 传参转发 task-* 子命令；带 session_ref 时仅在工具内部读取 web-bridge 映射。
@@ -289,7 +292,7 @@ extensions:
     #  - "--title"
     #  - "{title}"
     timeout: 60s
-    max_output_bytes: 200000
+    max_output_bytes: 40000
 
 # 可选：上游 MCP 透传（默认关闭）。配置后，白名单内的上游工具会以
 # <prefix>_<工具名> 出现在 tools/list，tools/call 原样转发给上游。

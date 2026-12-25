@@ -38,7 +38,9 @@ type Deps struct {
 	// Media 是可选的临时媒体仓库；仅 tools.fs.image_url.enabled 时非 nil，
 	// 此时 read 才暴露 image_url 参数。
 	Media *media.Store
-	Log   *slog.Logger
+	// SpillDir 可选覆盖超限输出落盘目录；留空使用 fleet.DefaultSpillDir()。
+	SpillDir string
+	Log      *slog.Logger
 
 	localOnce  sync.Once
 	localFleet *fleet.Fleet

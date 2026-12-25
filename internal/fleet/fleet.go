@@ -40,6 +40,8 @@ type Spec struct {
 	Env            map[string]string
 	Stdin          string
 	MaxOutputBytes int
+	// Spill 控制超限输出自动落盘；MaxBytes <= 0 时不落盘。Binary 为 true 时始终不落盘。
+	Spill SpillConfig
 	// MergeStderr 把 stderr 并进 stdout，后台任务按时间顺序读输出时需要。
 	MergeStderr bool
 	// Binary 按原始字节收集输出，不做 UTF-8 对齐；读取任意文件时用。
@@ -60,6 +62,9 @@ type Result struct {
 	Duration  time.Duration
 	TimedOut  bool
 	Truncated bool
+	// StdoutSpill / StderrSpill 记录超限落盘信息；未落盘时 Path 为空。
+	StdoutSpill SpillInfo
+	StderrSpill SpillInfo
 	// Canceled 表示 ctx 被取消（不是超时）而杀掉了进程，通常是调用方断开了。
 	Canceled bool
 	// Detached 表示超时后进程交给了 Spec.Detach，仍在运行；ExitCode 无意义。
