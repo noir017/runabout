@@ -3,6 +3,7 @@
 # 所有字段都有默认值，只写要改的即可。环境变量优先级高于本文件：
 #   RB_LISTEN / RB_BASE_URL / RB_DATA_DIR / RB_USER / RB_PASSWORD_HASH
 #   RB_STATIC_TOKEN / RB_AUTH_DISABLED / RB_LOG_LEVEL / RB_LOG_FORMAT
+# RB_USER 与 auth.users 里的某个用户同名时，RB_PASSWORD_HASH 覆盖它的密码；不同名则追加一个用户。
 
 server:
   # 只监听回环，HTTPS 由外层反代（Cloudflare Tunnel / Nginx / Caddy）提供。

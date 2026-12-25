@@ -414,7 +414,7 @@ RB_LOG_LEVEL
 RB_LOG_FORMAT
 ```
 
-`RB_CONFIG` selects the configuration file when `-c` is not supplied.
+`RB_CONFIG` selects the configuration file when `-c` is not supplied. If `RB_USER` names a user already in `auth.users`, `RB_PASSWORD_HASH` replaces that user's hash; otherwise it adds a user.
 
 Commonly changed settings:
 

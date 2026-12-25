@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -609,5 +610,37 @@ func TestBlankAllowedTargetsRejected(t *testing.T) {
 				t.Errorf("应拒绝启动并指出 %s，实际: %v", tc.want, err)
 			}
 		})
+	}
+}
+
+// TestEnvUserOverridesSameName 验证用环境变量改同名用户的密码真的生效：旧哈希不能留着，
+// 否则新密码登不上、旧密码还能用。
+func TestEnvUserOverridesSameName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := "auth: {users: [{username: bob, password_hash: h-bob}, {username: alice, password_hash: h-old}]}\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for user, want := range map[string][]User{
+		"alice": {{"bob", "h-bob"}, {"alice", "h-new"}},
+		"carol": {{"bob", "h-bob"}, {"alice", "h-old"}, {"carol", "h-new"}},
+	} {
+		t.Setenv("RB_USER", user)
+		t.Setenv("RB_PASSWORD_HASH", "h-new")
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cfg.Auth.Users, want) {
+			t.Errorf("RB_USER=%s 时用户应为 %v，实际 %v", user, want, cfg.Auth.Users)
+		}
+	}
+}
+
+func TestDuplicateUsersRejected(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.Users = []User{{Username: "alice", PasswordHash: "h1"}, {Username: "bob", PasswordHash: "h2"}, {Username: "alice", PasswordHash: "h3"}}
+	if err := cfg.Normalize(); err == nil || !strings.Contains(err.Error(), "auth.users[2]") {
+		t.Errorf("重复的用户名应拒绝启动并指出是哪一项，实际 %v", err)
 	}
 }

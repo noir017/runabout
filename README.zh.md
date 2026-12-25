@@ -419,7 +419,7 @@ RB_LOG_LEVEL
 RB_LOG_FORMAT
 ```
 
-未通过 `-c` 指定配置文件时，可用 `RB_CONFIG` 指定路径。
+未通过 `-c` 指定配置文件时，可用 `RB_CONFIG` 指定路径。`RB_USER` 与 `auth.users` 里的用户同名时，`RB_PASSWORD_HASH` 覆盖它的密码；不同名则追加一个用户。
 
 常用配置速查：
 

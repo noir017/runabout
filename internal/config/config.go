@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -554,7 +555,12 @@ func applyEnv(cfg *Config) {
 		cfg.Auth.Enabled = false
 	}
 	if u, p := os.Getenv("RB_USER"), os.Getenv("RB_PASSWORD_HASH"); u != "" && p != "" {
-		cfg.Auth.Users = append(cfg.Auth.Users, User{Username: u, PasswordHash: p})
+		// 同名就覆盖：环境变量优先。只追加的话登录仍认排在前面的旧哈希。
+		if i := slices.IndexFunc(cfg.Auth.Users, func(x User) bool { return x.Username == u }); i >= 0 {
+			cfg.Auth.Users[i].PasswordHash = p
+		} else {
+			cfg.Auth.Users = append(cfg.Auth.Users, User{Username: u, PasswordHash: p})
+		}
 	}
 	if v := os.Getenv("RB_STATIC_TOKEN"); v != "" {
 		cfg.Auth.StaticTokens = append(cfg.Auth.StaticTokens, StaticToken{Name: "env", Token: v})
@@ -593,6 +599,11 @@ func (c *Config) Normalize() error {
 	if c.Auth.Enabled && len(c.Auth.Users) == 0 && len(c.Auth.StaticTokens) == 0 {
 		return fmt.Errorf("auth.enabled 为 true 时必须配置至少一个 auth.users 或 auth.static_tokens；" +
 			"用 `runabout hash-password` 生成 password_hash")
+	}
+	for i, u := range c.Auth.Users {
+		if j := slices.IndexFunc(c.Auth.Users, func(x User) bool { return x.Username == u.Username }); j < i {
+			return fmt.Errorf("auth.users[%d] 与 auth.users[%d] 的用户名都是 %q：两个密码只有一个会生效，删掉不用的那条", i, j, u.Username)
+		}
 	}
 	if c.Tools.Shell.Path == "" {
 		c.Tools.Shell.Path = "/bin/bash"
