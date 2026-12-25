@@ -178,7 +178,7 @@ runabout is not a sandbox. It is a **policy and access-control layer around a re
 Security comes from seven layers:
 
 1. **Edge HTTPS** — TLS is terminated by Cloudflare Tunnel, Nginx, Caddy, or another ingress layer.
-2. **OAuth 2.1 + PKCE & Bearer authentication** — remote clients authenticate against the built-in authorization server (RFC 7591 dynamic registration, authorization code + PKCE, local token issuance and rotation), or via static Bearer tokens for automation.
+2. **OAuth 2.1 + PKCE & Bearer authentication** — remote clients authenticate against the built-in authorization server (RFC 7591 dynamic registration, authorization code + PKCE, local token issuance and rotation), or via static Bearer tokens for automation. Failed logins are throttled per username and source address (after five misses the wait doubles from 1 second up to 5 minutes). The source is read from `CF-Connecting-IP` / `X-Forwarded-For` while `server.trust_proxy` is on, which is the default; turn it off if clients reach runabout directly, because they can forge those headers.
 3. **Process identity & OS/container permissions** — commands run as the Unix user running runabout; OS and container boundaries remain the final enforcement layer.
 4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
 5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally). `server.data_dir`, the config file with its backups (`<config>.*`, `<config>~`) and `.env*` next to it are always included.

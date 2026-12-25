@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -425,5 +426,63 @@ func TestRegistrationLimits(t *testing.T) {
 	fresh.id, fresh.callback = reg.ID, uris(1, 2048)[0]
 	if status, _, _ := fresh.open(); status != http.StatusOK {
 		t.Errorf("刚注册的客户端应能打开授权页，实际 %d", status)
+	}
+}
+
+// fromIP 让请求带上反代写的来源头。
+type fromIP string
+
+func (ip fromIP) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("CF-Connecting-IP", string(ip))
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestLoginThrottled 验证连续输错密码后要等，等待期内输对也不行；别的来源不受影响，
+// 等够了再输对就恢复。来源头只在 trust_proxy 打开时采信。
+func TestLoginThrottled(t *testing.T) {
+	for _, trust := range []bool{true, false} {
+		t.Run(fmt.Sprintf("trust_proxy=%v", trust), func(t *testing.T) {
+			h := newHarnessWith(t, func(cfg *config.Config) {
+				cfg.Server.TrustProxy = trust
+				cfg.Auth.Users = []config.User{{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}}
+			})
+			from := func(ip string) *flow {
+				f := newFlow(h, "https://a.example/cb").register("a")
+				f.browser.Transport = fromIP(ip)
+				return f
+			}
+			login := func(f *flow, password string) int {
+				_, page, _ := f.open()
+				status, page, _ := f.submit(page, url.Values{"username": {"alice"}, "password": {password}})
+				if status == http.StatusTooManyRequests && (!strings.Contains(page, "秒后再试") || !strings.Contains(page, "req_id")) {
+					t.Errorf("被限速时应说明等多久，并能接着登录:\n%s", page)
+				}
+				return status
+			}
+			attacker := from("203.0.113.7")
+			for i := range 5 {
+				if got := login(attacker, "wrong"); got != http.StatusUnauthorized {
+					t.Fatalf("第 %d 次输错应 401，实际 %d", i+1, got)
+				}
+			}
+			if got := login(attacker, "alice-password"); got != http.StatusTooManyRequests {
+				t.Errorf("连续输错 5 次后应要求等待，实际 %d", got)
+			}
+			want := http.StatusFound
+			if !trust {
+				want = http.StatusTooManyRequests // 头是客户端自己写的，不能靠换它绕开
+			}
+			if got := login(from("203.0.113.8"), "alice-password"); got != want {
+				t.Errorf("换一个来源头登录应 %d，实际 %d", want, got)
+			}
+			time.Sleep(1100 * time.Millisecond)
+			if got := login(attacker, "alice-password"); got != http.StatusFound {
+				t.Errorf("等够之后输对应能登录，实际 %d", got)
+			}
+			if got := login(from("203.0.113.7"), "wrong"); got != http.StatusUnauthorized {
+				t.Errorf("登录成功后应重新计数，实际 %d", got)
+			}
+		})
 	}
 }

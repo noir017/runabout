@@ -201,7 +201,8 @@ type Server struct {
 	// BaseURL 对外可访问的根地址（含 scheme，不带尾斜杠）。
 	// OAuth 元数据、redirect_uri 校验、资源标识都以它为准，必须与 ChatGPT 里填的地址一致。
 	BaseURL string `yaml:"base_url"`
-	// TrustProxy 为 true 时信任 X-Forwarded-Proto/Host 来推导请求 URL。
+	// TrustProxy 为 true 时从 CF-Connecting-IP、X-Forwarded-For 取客户端 IP，用于登录限速和日志。
+	// 这些头谁都能写，前面没有会覆盖或追加它们的反代时要关掉。
 	TrustProxy bool `yaml:"trust_proxy"`
 	// AllowedOrigins 是允许的浏览器 Origin 白名单，用于防 DNS rebinding。
 	// 空列表表示只拒绝明确不匹配 BaseURL 的 Origin；"*" 表示不校验。

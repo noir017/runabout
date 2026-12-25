@@ -14,6 +14,8 @@ server:
   # OAuth 元数据、回调校验、资源标识全都以它为准，写错了整条授权链路都不通。
   base_url: "https://mcp.example.com"
 
+  # 从反代写的 CF-Connecting-IP / X-Forwarded-For 取客户端 IP，用于登录限速和日志。
+  # 直接对外监听、前面没有反代时设成 false：这些头客户端可以自己写，会绕过限速。
   trust_proxy: true
 
   # 浏览器 Origin 白名单（防 DNS rebinding）。非浏览器客户端不带 Origin，不受影响。

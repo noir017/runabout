@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +74,10 @@ type Server struct {
 	audit *audit.Logger
 	log   *slog.Logger
 
+	logins loginLimiter
+	// fakeHash 供用户名不存在时比对，见 verifyUser。
+	fakeHash string
+
 	mu      sync.Mutex
 	pending map[string]*pendingAuth
 	codes   map[string]*authCode
@@ -89,6 +96,7 @@ func New(cfg *config.Config, store *Store, aud *audit.Logger, log *slog.Logger) 
 	s := &Server{
 		cfg: cfg, store: store, audit: aud, log: log,
 		pending: map[string]*pendingAuth{}, codes: map[string]*authCode{},
+		fakeHash: fakeHashFor(cfg.Auth.Users),
 	}
 	// 关掉鉴权的调试实例不碰这一步：它可能没配用户，会把旧授权全标成失效。
 	if cfg.Auth.Enabled {
@@ -407,6 +415,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodPost)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
 		s.renderError(w, http.StatusBadRequest, "表单解析失败", err.Error())
 		return
@@ -444,6 +453,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}, status)
 	}
 
+	ip := s.clientIP(r)
 	var username, how string
 	if pend.sessionSubject != "" {
 		// 确认页：凭登录态放行，提交这一刻登录态得还在、还是同一个人。
@@ -455,12 +465,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username, how = pend.sessionSubject, "凭登录态确认"
 	} else {
 		username = strings.TrimSpace(r.PostFormValue("username"))
+		key := loginKey(username, ip)
+		if wait := s.logins.begin(key, time.Now()); wait > 0 {
+			secs := int((wait + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			retry(username, fmt.Sprintf("输错次数太多，请 %d 秒后再试", secs), http.StatusTooManyRequests)
+			return
+		}
 		if !s.verifyUser(username, r.PostFormValue("password")) {
 			s.audit.Auth("login_failed", username, pend.clientID, "用户名或密码错误")
-			s.log.Warn("登录失败", "user", username, "client", pend.clientID, "ip", clientIP(r))
+			s.log.Warn("登录失败", "user", username, "client", pend.clientID, "ip", ip)
 			retry(username, "用户名或密码不正确", http.StatusUnauthorized)
 			return
 		}
+		s.logins.succeed(key)
 		// 设浏览器登录态，后续再授权免密。
 		if ttl := s.cfg.Auth.SessionCookieTTL; ttl > 0 {
 			raw := s.store.IssueSession(username, ttl)
@@ -519,9 +537,23 @@ func (s *Server) verifyUser(username, password string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil
 	}
 	// 用户名不存在时也走一次 bcrypt，避免通过响应时间探测用户名是否存在。
-	_ = bcrypt.CompareHashAndPassword(
-		[]byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"), []byte(password))
+	_ = bcrypt.CompareHashAndPassword([]byte(s.fakeHash), []byte(password))
 	return false
+}
+
+// fakeHashFor 返回一个谁也对不上的哈希，强度取已配置用户里最高的：强度每加 1 耗时翻倍，
+// 和真用户不一致的话，光看响应时间就能分出用户名存不存在。
+func fakeHashFor(users []config.User) string {
+	cost := 0
+	for _, u := range users {
+		if c, err := bcrypt.Cost([]byte(u.PasswordHash)); err == nil {
+			cost = max(cost, c)
+		}
+	}
+	if cost == 0 {
+		cost = 12 // hash-password 用的强度
+	}
+	return fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", cost)
 }
 
 // ---------- 令牌端点 ----------
@@ -726,14 +758,22 @@ func bearer(r *http.Request) string {
 	return ""
 }
 
-func clientIP(r *http.Request) string {
-	if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
-		return ip
+// clientIP 返回请求的来源地址，不带端口。代理头谁都能自己写，只在 server.trust_proxy
+// 打开时采信。X-Forwarded-For 取最右边那个：那是反代追加的，左边的可以由客户端自己填。
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.Server.TrustProxy {
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		for _, v := range []string{r.Header.Get("CF-Connecting-IP"), xff[strings.LastIndex(xff, ",")+1:]} {
+			if a, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
+				return a.String()
+			}
+		}
 	}
-	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		return strings.TrimSpace(strings.Split(ip, ",")[0])
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
 	}
-	return r.RemoteAddr
+	return host
 }
 
 func orDefault(v, def string) string {
