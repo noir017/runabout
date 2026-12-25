@@ -83,7 +83,8 @@ func (t *queryTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 	if err := t.d.Shell.CheckReadOnlyRequest(req); err != nil {
 		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "query", auditTarget(target),
 			"denied", "readonly", a.Command, workdir, err.Error())
-		return mcp.ToolError("query 拒绝执行：%s\n\n这条命令无法证明是只读的。需要执行请改用 shell。", err.Error()), nil
+		// 原因里会带命令片段，不放首行：audit.log_args 关闭时审计只留报错的首行。
+		return mcp.ToolError("query 拒绝执行：这条命令无法证明是只读的。需要执行请改用 shell。\n\n原因：%s", err.Error()), nil
 	}
 
 	cfg := t.d.Cfg.Tools.Shell

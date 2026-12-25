@@ -266,7 +266,7 @@ func toolArguments(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	var obj map[string]json.RawMessage
 	if raw[0] != '{' || json.Unmarshal(raw, &obj) != nil {
-		return nil, fmt.Errorf("arguments 必须是 JSON 对象，收到 %s", truncate(string(raw), 200))
+		return nil, fmt.Errorf("arguments 必须是 JSON 对象\n收到 %s", truncate(string(raw), 200))
 	}
 	return raw, nil
 }

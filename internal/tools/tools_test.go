@@ -838,3 +838,42 @@ func TestConfirmTokenBindsEnvAndStdin(t *testing.T) {
 		t.Fatalf("空 env 与不传 env 应等价:\n%s", out)
 	}
 }
+
+// log_args: false 时，经由真实分发路径的各种失败都不该把命令写进审计：
+// 命令非零退出、策略拦截、query 拒绝、参数格式错误。
+func TestAuditHidesCommandsWhenLogArgsOff(t *testing.T) {
+	d, dir := newTestDeps(t)
+	file := filepath.Join(dir, "audit.jsonl")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	aud, err := audit.New(config.Audit{Enabled: true, File: file, LogArgs: false}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aud.Close()
+	d.Audit = aud
+	s := mcp.NewServer(mcp.Implementation{Name: "t"}, nil, log)
+	s.SetAuditor(aud)
+	s.Register(&shellTool{d: d}, &queryTool{d: d})
+	for _, params := range []string{
+		`{"name":"shell","arguments":{"command":"echo MARKER-1 >&2; exit 3"}}`,
+		`{"name":"shell","arguments":{"command":"rm -rf /etc/MARKER-2"}}`,
+		`{"name":"shell","arguments":{"command":"rm -rf / MARKER-3"}}`,
+		`{"name":"shell","arguments":{"command":"echo MARKER-4","timeout_ms":{}}}`,
+		`{"name":"query","arguments":{"command":"MARKER-5 $X"}}`,
+		`{"name":"query","arguments":{"command":"cat \"$MARKER-6\""}}`,
+	} {
+		s.Dispatch(context.Background(), "sess", mcp.ProtocolLatest, &mcp.Message{
+			JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: json.RawMessage(params),
+		})
+	}
+	got := readFile(t, file)
+	if n := strings.Count(got, `"event":"tool_call"`); n != 6 {
+		t.Fatalf("应有 6 条调用记录，得到 %d:\n%s", n, got)
+	}
+	if strings.Contains(got, "MARKER") {
+		t.Errorf("审计里不该出现命令原文或输出:\n%s", got)
+	}
+	if !strings.Contains(got, `"rule_id":"rm-recursive"`) || !strings.Contains(got, `"exit_code":3`) {
+		t.Errorf("规则 id 和退出码仍应留下:\n%s", got)
+	}
+}

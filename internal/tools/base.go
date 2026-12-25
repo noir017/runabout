@@ -97,7 +97,8 @@ func decodeArgs(raw json.RawMessage, v any) error {
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("参数格式不正确: %w（收到 %s）", err, truncate(string(raw), 300))
+		// 参数原文放在第二行：audit.log_args 关闭时审计只留报错的首行。
+		return fmt.Errorf("参数格式不正确: %w\n收到 %s", err, truncate(string(raw), 300))
 	}
 	return nil
 }
@@ -227,16 +228,7 @@ func arrProp(desc string, item map[string]any) map[string]any {
 
 // ---------- 文本处理 ----------
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	// 按 rune 边界截断，避免把多字节字符切一半。
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "…"
-}
+func truncate(s string, n int) string { return mcp.Truncate(s, n) }
 
 // truncateMiddle 保留头尾、省略中间，适合日志这类"开头和结尾都重要"的输出。
 func truncateMiddle(s string, limit int) (string, bool) {
