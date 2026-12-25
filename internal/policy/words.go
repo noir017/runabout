@@ -70,6 +70,30 @@ func unquotedWord(w *syntax.Word) bool {
 	return true
 }
 
+// hasGlob 报告一个词里有没有没加引号的通配符；lit 是它还原后的字面值，
+// 用来看不加引号的变量代入之后带不带通配符。
+func hasGlob(w *syntax.Word, lit string) bool {
+	if !strings.ContainsAny(lit, "*?[") {
+		return false
+	}
+	for _, p := range w.Parts {
+		switch p := p.(type) {
+		case *syntax.Lit:
+			for i := 0; i < len(p.Value); i++ {
+				switch p.Value[i] {
+				case '\\':
+					i++
+				case '*', '?', '[':
+					return true
+				}
+			}
+		case *syntax.ParamExp:
+			return true
+		}
+	}
+	return false
+}
+
 // braceCount 算一个词会展开成多少个词，超过上限就不再细算。
 func braceCount(w *syntax.Word) int {
 	total := 1

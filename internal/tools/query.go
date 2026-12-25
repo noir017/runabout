@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/noir017/runabout/internal/mcp"
+	"github.com/noir017/runabout/internal/policy"
 )
 
 type queryTool struct{ d *Deps }
@@ -78,7 +79,8 @@ func (t *queryTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}
-	if err := t.d.Shell.CheckReadOnlyForTarget(target.name, a.Command); err != nil {
+	req := policy.ShellRequest{Target: target.name, Command: a.Command, Workdir: workdir, Local: !target.remote}
+	if err := t.d.Shell.CheckReadOnlyRequest(req); err != nil {
 		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "query", auditTarget(target),
 			"denied", "readonly", a.Command, workdir, err.Error())
 		return mcp.ToolError("query 拒绝执行：%s\n\n这条命令无法证明是只读的。需要执行请改用 shell。", err.Error()), nil

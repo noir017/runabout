@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/noir017/runabout/internal/config"
-	"github.com/noir017/runabout/internal/globmatch"
 )
 
 // Finding 是一条命中的风险判定。
@@ -71,8 +70,11 @@ type ShellGuard struct {
 	extraRules  []compiledExtra
 	secretPaths []string
 	denyPaths   []string
-	targetDeny  map[string][]string
-	selfNames   []string
+	// 专门放这些文件的目录，见 protectedDirs。
+	secretDirs []string
+	denyDirs   []string
+	targetDeny map[string][]string
+	selfNames  []string
 	// downgrade 把内置 deny 规则降级为 confirm（按规则 id）。
 	downgrade map[string]bool
 }
@@ -137,6 +139,8 @@ func NewShellGuard(p config.Policy, selfNames []string) (*ShellGuard, error) {
 	// 凭据路径直接复用 policy.read_deny_paths，两处不必各配一遍。
 	g.secretPaths = normalizePatterns(p.ReadDenyPaths, home)
 	g.denyPaths = normalizePatterns(p.DenyPaths, home)
+	g.secretDirs = protectedDirs(g.secretPaths, home)
+	g.denyDirs = protectedDirs(g.denyPaths, home)
 	if len(p.TargetDenyPaths) > 0 {
 		g.targetDeny = make(map[string][]string, len(p.TargetDenyPaths))
 		for tgt, pats := range p.TargetDenyPaths {
@@ -163,32 +167,8 @@ func (g *ShellGuard) forTarget(target string) *ShellGuard {
 	}
 	cp := *g
 	cp.denyPaths = append(append([]string(nil), g.denyPaths...), extra...)
+	cp.denyDirs = protectedDirs(cp.denyPaths, g.home)
 	return &cp
-}
-
-func (g *ShellGuard) matchSecret(target string) (string, bool) {
-	t := cleanTarget(target, g.home)
-	if t == "" {
-		return "", false
-	}
-	if pat, ok := globmatch.MatchAny(g.secretPaths, t); ok {
-		return pat, true
-	}
-	return globmatch.MatchAny(g.secretPaths, strings.TrimSpace(target))
-}
-
-func (g *ShellGuard) matchDenyPath(target string) (string, bool) {
-	if len(g.denyPaths) == 0 {
-		return "", false
-	}
-	t := cleanTarget(target, g.home)
-	if t == "" {
-		return "", false
-	}
-	if pat, ok := globmatch.MatchAny(g.denyPaths, t); ok {
-		return pat, true
-	}
-	return globmatch.MatchAny(g.denyPaths, strings.TrimSpace(target))
 }
 
 // Inspect 审查一段 shell 命令。
@@ -198,9 +178,34 @@ func (g *ShellGuard) Inspect(command string) Verdict {
 
 // InspectForTarget 按目标机器审查一段 shell 命令（叠加该 target 的专属 deny_paths）。
 func (g *ShellGuard) InspectForTarget(target, command string) Verdict {
-	g = g.forTarget(target)
+	return g.InspectRequest(ShellRequest{Target: target, Command: command})
+}
+
+// ShellRequest 是一次待审查的命令及其执行环境。
+type ShellRequest struct {
+	Target  string
+	Command string
+	// Workdir 是命令的工作目录；空表示不知道（远端登录用户的家目录）。
+	Workdir string
+	// Local 表示在本机执行，路径可以解开软链接再比对。
+	Local bool
+}
+
+// parse 解析命令，并带上它开始执行时的环境。
+func (r ShellRequest) parse(home string) *Script {
+	ctx := scope{local: r.Local}
+	if r.Workdir != "" {
+		ctx.dirs = []pathWord{{text: r.Workdir}}
+	}
+	return parseScript(r.Command, home, ctx)
+}
+
+// InspectRequest 审查一次命令执行。
+func (g *ShellGuard) InspectRequest(req ShellRequest) Verdict {
+	g = g.forTarget(req.Target)
+	command := req.Command
 	v := Verdict{Action: ActionAllow}
-	script := ParseShell(command, g.home)
+	script := req.parse(g.home)
 	if script.ParseErr != nil {
 		v.ParseError = script.ParseErr.Error()
 	}

@@ -739,3 +739,33 @@ func TestShellOutputOnlyNewReturnsEarly(t *testing.T) {
 		t.Errorf("不带 only_new 应照旧等满 wait_ms，只等了 %s", took)
 	}
 }
+
+// 判定要带上工作目录：把 workdir 设成 .ssh 再读相对路径，和写全路径一样要确认；
+// query 不能靠同样的办法读出来。
+func TestShellCredentialsUseWorkdir(t *testing.T) {
+	d, dir := newTestDeps(t)
+	ssh := filepath.Join(dir, ".ssh")
+	if err := os.MkdirAll(ssh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ssh, "id_test"), []byte("KEY-MATERIAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ssh, "id_test"), filepath.Join(dir, "notes.txt")); err != nil {
+		t.Skipf("无法创建符号链接: %v", err)
+	}
+	for _, args := range []map[string]any{
+		{"command": "cat id_test", "workdir": ssh},
+		{"command": "cat id_test", "workdir": ".ssh"},
+		{"command": "cat notes.txt"},
+	} {
+		out, isErr := call(t, &shellTool{d: d}, args)
+		if !isErr || strings.Contains(out, "KEY-MATERIAL") || !strings.Contains(out, "confirm_token") {
+			t.Errorf("shell %v 应要求确认:\n%s", args, out)
+		}
+		out, isErr = call(t, &queryTool{d: d}, args)
+		if !isErr || strings.Contains(out, "KEY-MATERIAL") {
+			t.Errorf("query %v 应拒绝:\n%s", args, out)
+		}
+	}
+}

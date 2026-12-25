@@ -188,7 +188,9 @@ func (t *shellTool) gate(cc *mcp.CallContext, target targetInfo, command, workdi
 // tool 是发起执行的工具名（进审计与令牌指纹）；retry 告诉 agent 拿到令牌后怎么重发。
 // 返回非 nil 表示这次调用应当被拦下。
 func (d *Deps) policyGate(cc *mcp.CallContext, tool string, target targetInfo, command, workdir, token, retry string) *mcp.CallToolResult {
-	verdict := d.Shell.InspectForTarget(target.name, command)
+	verdict := d.Shell.InspectRequest(policy.ShellRequest{
+		Target: target.name, Command: command, Workdir: workdir, Local: !target.remote,
+	})
 	fp := policy.Fingerprint(tool, target.name, command, workdir)
 
 	if token != "" {

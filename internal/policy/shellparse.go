@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -13,6 +14,7 @@ import (
 type Cmd struct {
 	Argv       []string
 	Unresolved []bool
+	Globs      []bool // 对应的词里有没加引号的通配符，实际参数要等 shell 展开
 	Redirects  []Redir
 	Text       string
 	// Assigns 是命令前缀里的变量赋值（PATH=... ls 里的 PATH）。
@@ -27,8 +29,13 @@ type Cmd struct {
 	// 前缀命令自己带的脚本（env -S）。
 	effArgv    []string
 	effUnres   []bool
+	effGlobs   []bool
 	unknownOpt string
 	scripts    []string
+
+	// dirs 是执行到这条命令时可能所在的目录，local 表示它确实在本机执行。
+	dirs  []pathWord
+	local bool
 }
 
 // newCmd 补齐从 Argv 推出来的字段；Cmd 只能经它建出来。
@@ -41,6 +48,7 @@ type Redir struct {
 	Op         string
 	Target     string
 	Unresolved bool
+	Glob       bool
 }
 
 // Pipeline 是一条管道里按顺序排列的命令。
@@ -63,8 +71,12 @@ const maxNestedParse = 3
 // ParseErr 非空），由调用方决定如何降级处理。home 用于展开 ~ 与 $HOME，
 // 这两者直接影响"是不是在删整个家目录"的判定。
 func ParseShell(src, home string) *Script {
+	return parseScript(src, home, scope{})
+}
+
+func parseScript(src, home string, ctx scope) *Script {
 	sc := &Script{Raw: src}
-	parseInto(sc, src, home, scope{})
+	parseInto(sc, src, home, ctx)
 	return sc
 }
 
@@ -72,6 +84,42 @@ func ParseShell(src, home string) *Script {
 type scope struct {
 	depth   int
 	foreign bool
+	local   bool       // 在本机执行，路径可以拿本机文件系统核对
+	dirs    []pathWord // 开始执行时可能所在的目录
+}
+
+// maxDirs 限制同时跟踪的目录个数。
+const maxDirs = 16
+
+// chdir 记下一次 cd。cd 可能在子 shell、分支里，也可能失败，所以旧目录仍然保留：
+// 后面的相对路径对每个可能的目录都比一遍。
+func (s *scope) chdir(c *Cmd) {
+	if !in(c.Name(), "cd", "pushd") {
+		return
+	}
+	to := pathWord{text: "~"}
+	if argv, unres := c.Effective(); len(argv) > 1 {
+		i := 1
+		for i < len(argv)-1 && strings.HasPrefix(argv[i], "-") {
+			i++
+		}
+		if unres[i] || argv[i] == "-" {
+			return
+		}
+		to = pathWord{argv[i], c.effGlobs[i]}
+	}
+	dirs := []pathWord{to}
+	if len(s.dirs) > 0 {
+		dirs = nil
+		for _, d := range slices.Backward(s.dirs) { // 最近的目录排在前面，超限时先丢旧的
+			dirs = append(dirs, d.join(to))
+		}
+	}
+	for _, d := range dirs {
+		if len(s.dirs) < maxDirs && !slices.Contains(s.dirs, d) {
+			s.dirs = append(s.dirs, d)
+		}
+	}
 }
 
 // addCmd 登记一条命令，并把它要执行的内层脚本、内层命令也过一遍规则，
@@ -81,8 +129,12 @@ func (sc *Script) addCmd(c *Cmd, home string) {
 	if c.Depth >= maxNestedParse {
 		return
 	}
+	inner := scope{depth: c.Depth + 1, foreign: c.Foreign}
+	if c.Name() != "ssh" && !c.Foreign {
+		inner.local, inner.dirs = c.local, slices.Clone(c.dirs)
+	}
 	for _, nested := range nestedScripts(c) {
-		parseInto(sc, nested, home, scope{depth: c.Depth + 1, foreign: c.Foreign})
+		parseInto(sc, nested, home, inner)
 	}
 	if inner := c.innerCmd(); inner != nil {
 		sc.addCmd(inner, home)
@@ -128,6 +180,7 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 				return true
 			}
 			sc.addCmd(c, home)
+			ctx.chdir(c)
 			return true
 		}
 		// 复合语句（如 while read ...; done < secret）或纯重定向语句同样可能带文件重定向。
@@ -169,7 +222,8 @@ func flattenPipe(b *syntax.BinaryCmd, inner map[*syntax.BinaryCmd]bool) []*synta
 }
 
 func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
-	c := &Cmd{Depth: ctx.depth, Foreign: ctx.foreign, Text: nodeText(st, src)}
+	c := &Cmd{Depth: ctx.depth, Foreign: ctx.foreign, Text: nodeText(st, src),
+		local: ctx.local, dirs: slices.Clone(ctx.dirs)}
 	if ce, ok := st.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range ce.Assigns {
 			if a.Name != nil {
@@ -182,6 +236,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 				// 展开结果太多或看不准，按"整个词都看不出来"处理。
 				c.Argv = append(c.Argv, "${"+nodeText(w, src)+"}")
 				c.Unresolved = append(c.Unresolved, true)
+				c.Globs = append(c.Globs, false)
 				continue
 			}
 			for _, w := range words {
@@ -191,6 +246,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 				}
 				c.Argv = append(c.Argv, lit)
 				c.Unresolved = append(c.Unresolved, !ok)
+				c.Globs = append(c.Globs, hasGlob(w, lit))
 			}
 		}
 	}
@@ -199,7 +255,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 			continue
 		}
 		lit, ok := wordLiteral(r.Word, vars)
-		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok})
+		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok, Glob: hasGlob(r.Word, lit)})
 	}
 	return newCmd(c)
 }

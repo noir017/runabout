@@ -149,7 +149,7 @@ func (s optSpec) skip(argv []string) skipped {
 // peel 剥掉命令前面的 sudo/nice/env 之类，算出实际执行的 argv（总是原 argv 的后缀）。
 // 每剥一层至少少一个词，套多少层都会停。
 func (c *Cmd) peel() {
-	argv, unres := c.Argv, c.Unresolved
+	argv, unres, globs := c.Argv, c.Unresolved, c.Globs
 	for len(argv) > 1 {
 		name := baseName(argv[0])
 		spec, ok := wrapperSpecs[name]
@@ -157,7 +157,7 @@ func (c *Cmd) peel() {
 			break
 		}
 		r := spec.skip(argv)
-		argv, unres = argv[r.next:], unres[r.next:]
+		argv, unres, globs = argv[r.next:], unres[r.next:], globs[r.next:]
 		if r.unknown != "" && c.unknownOpt == "" {
 			c.unknownOpt = name + " " + r.unknown
 		}
@@ -166,7 +166,7 @@ func (c *Cmd) peel() {
 			c.scripts = append(c.scripts, r.script+" "+quoteArgs(argv))
 		}
 	}
-	c.effArgv, c.effUnres = argv, unres
+	c.effArgv, c.effUnres, c.effGlobs = argv, unres, globs
 }
 
 // innerCmd 取出 docker exec、chroot 之类要执行的内层命令，没有就返回 nil。
@@ -222,7 +222,7 @@ func (c *Cmd) innerCmd() *Cmd {
 		return nil
 	}
 	return newCmd(&Cmd{
-		Argv: argv[r.next:], Unresolved: unres[r.next:],
+		Argv: argv[r.next:], Unresolved: unres[r.next:], Globs: c.effGlobs[r.next:],
 		Text: strings.Join(argv[r.next:], " "), Depth: c.Depth + 1, Foreign: true,
 	})
 }

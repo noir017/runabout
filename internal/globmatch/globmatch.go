@@ -113,3 +113,109 @@ func splitTopLevel(s string) []string {
 	}
 	return append(out, s[start:])
 }
+
+// Overlaps 判断一个带 shell 通配的路径（* ? [..]，不跨层级）展开后，
+// 有没有可能命中 pattern。只看写法，不碰文件系统；说不准时返回 true。
+func Overlaps(pattern, shellGlob string) bool {
+	for _, p := range expandBraces(filepath.ToSlash(pattern)) {
+		if overlapPath(strings.Split(p, "/"), strings.Split(shellGlob, "/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func overlapPath(pat, seg []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			if len(pat) == 1 {
+				return len(seg) > 0
+			}
+			for i := 0; i <= len(seg); i++ {
+				if overlapPath(pat[1:], seg[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(seg) == 0 || !overlapSegment(pat[0], seg[0]) {
+			return false
+		}
+		pat, seg = pat[1:], seg[1:]
+	}
+	return len(seg) == 0
+}
+
+// overlapSegment 判断有没有同一个文件名能同时匹配两个单层通配。
+func overlapSegment(pat, sh string) bool {
+	if pat == "" || sh == "" {
+		return pat == sh
+	}
+	// shell 的通配默认不匹配以点开头的名字。
+	if pat[0] == '.' && strings.IndexByte("*?[", sh[0]) >= 0 {
+		return false
+	}
+	a, b := globTokens(pat), globTokens(sh)
+	// next[j] 表示 a[i+1:] 与 b[j:] 能对上同一个串，cur 是 a[i:] 的。
+	next := make([]bool, len(b)+1)
+	next[len(b)] = true
+	for j := len(b) - 1; j >= 0 && b[j] == tokStar; j-- {
+		next[j] = true
+	}
+	for i := len(a) - 1; i >= 0; i-- {
+		cur := make([]bool, len(b)+1)
+		cur[len(b)] = a[i] == tokStar && next[len(b)]
+		for j := len(b) - 1; j >= 0; j-- {
+			switch {
+			case a[i] == tokStar:
+				cur[j] = next[j] || cur[j+1]
+			case b[j] == tokStar:
+				cur[j] = cur[j+1] || next[j]
+			default:
+				cur[j] = next[j+1] && (a[i] == b[j] || a[i] == tokAny || b[j] == tokAny)
+			}
+		}
+		next = cur
+	}
+	return next[0]
+}
+
+const (
+	tokStar rune = -1 // 任意多个字符
+	tokAny  rune = -2 // 任意一个字符；字符类也按它算
+)
+
+func globTokens(s string) []rune {
+	var out []rune
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		switch rs[i] {
+		case '*':
+			out = append(out, tokStar)
+		case '?':
+			out = append(out, tokAny)
+		case '[':
+			end := -1
+			for j := i + 2; j < len(rs); j++ {
+				if rs[j] == ']' {
+					end = j
+					break
+				}
+			}
+			if end < 0 {
+				out = append(out, '[')
+				continue
+			}
+			out = append(out, tokAny)
+			i = end
+		case '\\':
+			if i+1 < len(rs) {
+				i++
+			}
+			out = append(out, rs[i])
+		default:
+			out = append(out, rs[i])
+		}
+	}
+	return out
+}

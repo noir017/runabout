@@ -32,3 +32,36 @@ func TestMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlaps(t *testing.T) {
+	cases := []struct {
+		pattern, glob string
+		want          bool
+	}{
+		{"**/.ssh/id_*", "/home/u/.ssh/*", true},
+		{"**/.ssh/id_*", "/home/u/.ssh/id_r?a", true},
+		{"**/.ssh/id_*", "/home/u/.s*/id_rsa", true},
+		{"**/.ssh/id_*", "/home/*/.ssh/[a-z]d*", true},
+		{"**/.ssh/id_*", "/home/u/.ssh/config*", false},
+		{"**/.ssh/id_*", "/home/u/*/id_rsa", false}, // * 不匹配 .ssh
+		{"**/.ssh/*_rsa", "/home/u/.ssh/*_key", false},
+		{"**/.ssh/*_rsa", "/home/u/.ssh/a*a", true},
+		{"/etc/shadow", "/etc/*", true},
+		{"/etc/shadow", "/etc/*.conf", false},
+		{"/etc/shadow", "/etc/s????w", true},
+		{"/etc/shadow", "/etc/s???w", false},
+		{"/etc/shadow", "/etc/*/x", false},
+		{"**/.netrc", "/home/u/*", false},
+		{"**/.netrc", "/home/u/.*", true},
+		{"/srv/{a,b}/key", "/srv/b/k*", true},
+		{"/srv/keys/**", "/srv/k*/x", true},
+		{"/srv/keys/**", "/srv/k*", false},
+		{"/a/**/b", "/a/*", true},
+		{"/a/b", "/a/[", false},
+	}
+	for _, tc := range cases {
+		if got := Overlaps(tc.pattern, tc.glob); got != tc.want {
+			t.Errorf("Overlaps(%q, %q) = %v，应为 %v", tc.pattern, tc.glob, got, tc.want)
+		}
+	}
+}

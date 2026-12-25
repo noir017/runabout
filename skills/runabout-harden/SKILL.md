@@ -123,7 +123,7 @@ policy:
 - **shell 工具不受 `write_deny_paths` / `read_deny_paths` 约束**，它只走 shell 规则。
   想挡住某类文件操作，文件工具和 shell 规则两边都要写。
 - 加自己的机密路径到 `read_deny_paths`（例如 `~/.config/rclone/rclone.conf`、
-  应用的 `.env`），它同时会让 shell 里的 `cat`/`base64` 之类需要二次确认。
+  应用的 `.env`），它同时会让 shell 里会读出内容的命令（`cat`、`grep -r`、`cp` 等）需要二次确认。
 - 想缩小工具面直接下线工具：`tools.disabled: ["edit"]`（只留 `apply_patch` 改文件）。
 
 ## 审计

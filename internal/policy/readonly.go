@@ -88,39 +88,25 @@ func checkReadOnlyAST(src string) error {
 // CheckReadOnly 在只读白名单之上再套一层现有 shell 规则：shell 里需要确认的
 // 命令不能走 query，否则 query 会成为绕开确认的通道（例如读取私钥）。
 func (g *ShellGuard) CheckReadOnly(command string) error {
-	return g.CheckReadOnlyForTarget("", command)
+	return g.CheckReadOnlyRequest(ShellRequest{Command: command})
 }
 
-// CheckReadOnlyForTarget 按目标机器执行只读校验（叠加该 target 的专属 deny_paths）。
-func (g *ShellGuard) CheckReadOnlyForTarget(target, command string) error {
-	if err := CheckReadOnly(command); err != nil {
+// CheckReadOnlyRequest 对一次命令执行做只读校验（叠加该 target 的专属 deny_paths）。
+func (g *ShellGuard) CheckReadOnlyRequest(req ShellRequest) error {
+	if err := CheckReadOnly(req.Command); err != nil {
 		return err
 	}
-	g = g.forTarget(target)
-	script := ParseShell(command, g.home)
-	for _, c := range script.Cmds {
-		targets, _ := c.Targets()
-		for _, t := range targets {
-			if hit, ok := g.matchDenyPath(t); ok {
-				return fmt.Errorf("命令涉及敏感路径 %s（命中 %s），只读查询不允许", t, hit)
-			}
-			if hit, ok := g.matchSecret(t); ok {
-				return fmt.Errorf("命令涉及凭据类路径 %s（命中 %s），只读查询不允许", t, hit)
-			}
-		}
-		for _, r := range c.Redirects {
-			if r.Op != "<" {
-				continue
-			}
-			if hit, ok := g.matchDenyPath(r.Target); ok {
-				return fmt.Errorf("命令从敏感路径 %s 读取（命中 %s），只读查询不允许", r.Target, hit)
-			}
-			if hit, ok := g.matchSecret(r.Target); ok {
-				return fmt.Errorf("命令从凭据类路径 %s 读取（命中 %s），只读查询不允许", r.Target, hit)
+	tg := g.forTarget(req.Target)
+	for _, c := range req.parse(tg.home).Cmds {
+		// 不管什么命令，直接点名受保护的文件一律不行；通配、目录由下面的 shell 规则判断。
+		words, _ := operandPaths(c, c.Name())
+		for _, w := range words {
+			if act, why := tg.protected(c, pathWord{text: w.text}); act != ActionAllow {
+				return fmt.Errorf("命令涉及敏感路径 %s，只读查询不允许", why)
 			}
 		}
 	}
-	if v := g.Inspect(command); v.Action != ActionAllow {
+	if v := g.InspectRequest(req); v.Action != ActionAllow {
 		return fmt.Errorf("命令命中安全规则，需要确认或禁止：%s", v.Explain())
 	}
 	return nil

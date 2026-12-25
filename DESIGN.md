@@ -108,6 +108,8 @@ e2e 测试里专门验了这一条。
   "证明不了安全"的情况归到 confirm（`eval-dynamic` 规则），而不是假装安全。
 - `$'...'`（ANSI-C 转义）在共享解析器里不解码，`shellrules` 只能按原始文本匹配，真实路径以
   bash 解码结果为准；这是 shell 规则的已知边界。query 直接拒绝这类词。
+- 凭据判定看不到运行时才有的路径：`cat "$f"`、`xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
+  远端的软链接，以及 `tar c ~`、`grep -r x ~` 这种从更上层目录扫下来的。
 - 只剥 `wrapperSpecs` 表里的前缀命令：`flock`、`watch`、`nsenter`、`systemd-run`、`docker run` 之类后面跟的命令看不到。
 - 拿到 shell 的人可以写个脚本文件再执行，脚本内容不过规则。这不是漏洞而是设计：
   shell 按需求就是完整权限，拦截层的目标是**挡住误操作和顺手的灾难**，
@@ -118,7 +120,15 @@ e2e 测试里专门验了这一条。
 - **路径黑名单只作用于文件工具**，不作用于 shell。原因：shell 明确要完整权限，
   而文件工具是模型最常"顺手"调用的东西，凭据文件（私钥、云 token）一旦被 `read` 出来就进了对话历史，
   等于泄露给模型服务方。所以 `**/.ssh/id_*`、`**/.aws/credentials`、`**/.config/gh/hosts.yml`
-  这些默认禁读；shell 里 `cat` 它们则是 confirm 级——因为 `git push`（用密钥但不打印）必须放行。
+  这些默认禁读；shell 里读它们则是 confirm 级——因为 `git push`（用密钥但不打印）必须放行。
+- **shell 读凭据的判定**（`credentials.go`，`read-credentials` 规则）：名单是反过来的，只有知道不输出内容的
+  命令（`ls`、`stat`、`chmod`、`ssh`、`git` 等）不管，其余命令的参数碰到凭据路径就确认。
+  - 相对路径按工作目录和脚本里 `cd` 过的目录都比一遍；本机执行时再解一次软链接，和 `read` 一致。
+  - 通配（`cat ~/.ssh/*`）不展开，只看写法有没有可能碰到；递归读（`grep -r`、`tar c`、`cp -r`、`rsync -a` 等）
+    的目录参数若是专门放凭据的目录（`~/.ssh`、`~/.aws`）也确认。`/etc` 和家目录不算，否则
+    `grep -r xxx /etc` 也要确认。
+  - 只是拿去用的不管：`scp -i`、`--private-key`、`--kubeconfig`；公钥 `*.pub` 不管。
+  - `deny_paths` 走同一套判定：读、写、删都直接拒绝；只是可能碰到、或命令不认识的，要求确认。
 - **软链接逃逸**：本机 `Resolve` 会对路径中已存在的部分做 `EvalSymlinks`，保留不存在的尾部，
   所以 `/tmp/x -> /etc/shadow` 挡得住。匹配时同时用解析后路径和原始输入比一遍。
   远端路径按字面匹配，不解析符号链接（见"机群"一节的已知边界）。
