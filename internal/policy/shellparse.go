@@ -20,6 +20,21 @@ type Cmd struct {
 	Assigns []string
 	// Depth 表示嵌套层级：0 为顶层，1 表示来自 bash -c "..." 之类的内层脚本。
 	Depth int
+	// Foreign 表示命令在容器或 chroot 里执行，参数里的路径不是这台机器上的。
+	Foreign bool
+
+	// 以下由 peel 算出：剥掉前缀命令后的 argv、前缀命令里不认识的选项、
+	// 前缀命令自己带的脚本（env -S）。
+	effArgv    []string
+	effUnres   []bool
+	unknownOpt string
+	scripts    []string
+}
+
+// newCmd 补齐从 Argv 推出来的字段；Cmd 只能经它建出来。
+func newCmd(c *Cmd) *Cmd {
+	c.peel()
+	return c
 }
 
 type Redir struct {
@@ -49,15 +64,36 @@ const maxNestedParse = 3
 // 这两者直接影响"是不是在删整个家目录"的判定。
 func ParseShell(src, home string) *Script {
 	sc := &Script{Raw: src}
-	parseInto(sc, src, 0, home)
+	parseInto(sc, src, home, scope{})
 	return sc
 }
 
-func parseInto(sc *Script, src string, depth int, home string) {
+// scope 是一段（可能嵌套的）脚本所处的环境。
+type scope struct {
+	depth   int
+	foreign bool
+}
+
+// addCmd 登记一条命令，并把它要执行的内层脚本、内层命令也过一遍规则，
+// 否则一层引号（bash -c "..."、ssh host "..."）或一层容器就能绕过所有拦截。
+func (sc *Script) addCmd(c *Cmd, home string) {
+	sc.Cmds = append(sc.Cmds, c)
+	if c.Depth >= maxNestedParse {
+		return
+	}
+	for _, nested := range nestedScripts(c) {
+		parseInto(sc, nested, home, scope{depth: c.Depth + 1, foreign: c.Foreign})
+	}
+	if inner := c.innerCmd(); inner != nil {
+		sc.addCmd(inner, home)
+	}
+}
+
+func parseInto(sc *Script, src, home string, ctx scope) {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(src), "cmd")
 	if err != nil {
-		if depth == 0 {
+		if ctx.depth == 0 {
 			sc.ParseErr = err
 		}
 		return
@@ -73,7 +109,7 @@ func parseInto(sc *Script, src string, depth int, home string) {
 			if len(stmts) > 1 {
 				pl := &Pipeline{}
 				for _, st := range stmts {
-					pl.Cmds = append(pl.Cmds, buildCmd(st, src, depth, vars))
+					pl.Cmds = append(pl.Cmds, buildCmd(st, src, ctx, vars))
 				}
 				sc.Pipelines = append(sc.Pipelines, pl)
 			}
@@ -87,23 +123,16 @@ func parseInto(sc *Script, src string, depth int, home string) {
 			return true
 		}
 		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
-			c := buildCmd(st, src, depth, vars)
+			c := buildCmd(st, src, ctx, vars)
 			if len(c.Argv) == 0 && len(c.Redirects) == 0 {
 				return true
 			}
-			sc.Cmds = append(sc.Cmds, c)
-			// bash -c "..." / ssh host "..." 里的命令同样要过一遍规则，
-			// 否则一层引号就能绕过所有拦截。
-			if depth < maxNestedParse {
-				for _, nested := range nestedScripts(c) {
-					parseInto(sc, nested, depth+1, home)
-				}
-			}
+			sc.addCmd(c, home)
 			return true
 		}
 		// 复合语句（如 while read ...; done < secret）或纯重定向语句同样可能带文件重定向。
 		if len(st.Redirs) > 0 {
-			c := buildCmd(st, src, depth, vars)
+			c := buildCmd(st, src, ctx, vars)
 			if len(c.Redirects) > 0 {
 				sc.Cmds = append(sc.Cmds, c)
 			}
@@ -139,8 +168,8 @@ func flattenPipe(b *syntax.BinaryCmd, inner map[*syntax.BinaryCmd]bool) []*synta
 	return out
 }
 
-func buildCmd(st *syntax.Stmt, src string, depth int, vars *varScope) *Cmd {
-	c := &Cmd{Depth: depth, Text: nodeText(st, src)}
+func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
+	c := &Cmd{Depth: ctx.depth, Foreign: ctx.foreign, Text: nodeText(st, src)}
 	if ce, ok := st.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range ce.Assigns {
 			if a.Name != nil {
@@ -148,9 +177,21 @@ func buildCmd(st *syntax.Stmt, src string, depth int, vars *varScope) *Cmd {
 			}
 		}
 		for _, w := range ce.Args {
-			lit, ok := wordLiteral(w, vars)
-			c.Argv = append(c.Argv, lit)
-			c.Unresolved = append(c.Unresolved, !ok)
+			words, ok := expandBraces(w)
+			if !ok {
+				// 展开结果太多或看不准，按"整个词都看不出来"处理。
+				c.Argv = append(c.Argv, "${"+nodeText(w, src)+"}")
+				c.Unresolved = append(c.Unresolved, true)
+				continue
+			}
+			for _, w := range words {
+				lit, ok := wordLiteral(w, vars)
+				if lit == "" && ok && unquotedWord(w) {
+					continue // {,rm} -rf 里的空词会被 bash 丢掉，不能占住命令名的位置
+				}
+				c.Argv = append(c.Argv, lit)
+				c.Unresolved = append(c.Unresolved, !ok)
+			}
 		}
 	}
 	for _, r := range st.Redirs {
@@ -160,7 +201,7 @@ func buildCmd(st *syntax.Stmt, src string, depth int, vars *varScope) *Cmd {
 		lit, ok := wordLiteral(r.Word, vars)
 		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok})
 	}
-	return c
+	return newCmd(c)
 }
 
 func nodeText(n syntax.Node, src string) string {
@@ -183,14 +224,14 @@ func wordLiteral(w *syntax.Word, vars *varScope) (string, bool) {
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			sb.WriteString(p.Value)
+			sb.WriteString(unescape(p.Value))
 		case *syntax.SglQuoted:
 			sb.WriteString(p.Value)
 		case *syntax.DblQuoted:
 			for _, ip := range p.Parts {
 				switch q := ip.(type) {
 				case *syntax.Lit:
-					sb.WriteString(q.Value)
+					sb.WriteString(unescapeQuoted(q.Value))
 				case *syntax.ParamExp:
 					if v, ok := vars.param(q, true); ok {
 						sb.WriteString(v)
@@ -228,53 +269,8 @@ func paramName(p *syntax.ParamExp) string {
 	return "?"
 }
 
-// wrapperCmds 是不改变"真正要执行什么"的前缀命令，判定风险时应剥掉。
-var wrapperCmds = map[string]bool{
-	"sudo": true, "doas": true, "nohup": true, "setsid": true, "stdbuf": true,
-	"nice": true, "ionice": true, "time": true, "eatmydata": true, "command": true,
-	"builtin": true, "exec": true,
-}
-
 // Effective 返回剥掉 sudo/nohup/env 之类包装后的实际 argv 与对齐的 unresolved 标记。
-func (c *Cmd) Effective() ([]string, []bool) {
-	argv, unres := c.Argv, c.Unresolved
-	for i := 0; i < 8 && len(argv) > 1; i++ {
-		base := baseName(argv[0])
-		switch {
-		case wrapperCmds[base]:
-			// 跳过包装命令自己的选项（-u user、-E 等）。
-			j := 1
-			for j < len(argv) && strings.HasPrefix(argv[j], "-") {
-				j++
-			}
-			argv, unres = argv[j:], unres[j:]
-		case base == "env":
-			j := 1
-			for j < len(argv) && (strings.HasPrefix(argv[j], "-") || strings.Contains(argv[j], "=")) {
-				j++
-			}
-			argv, unres = argv[j:], unres[j:]
-		case base == "timeout":
-			j := 1
-			for j < len(argv) && strings.HasPrefix(argv[j], "-") {
-				j++
-			}
-			if j < len(argv) {
-				j++ // 时长参数
-			}
-			argv, unres = argv[j:], unres[j:]
-		case base == "xargs":
-			j := 1
-			for j < len(argv) && strings.HasPrefix(argv[j], "-") {
-				j++
-			}
-			argv, unres = argv[j:], unres[j:]
-		default:
-			return argv, unres
-		}
-	}
-	return argv, unres
-}
+func (c *Cmd) Effective() ([]string, []bool) { return c.effArgv, c.effUnres }
 
 // Name 返回剥掉包装后的命令名（不含目录）。
 func (c *Cmd) Name() string {
@@ -363,6 +359,17 @@ func baseName(cmd string) string {
 // nestedScripts 提取需要递归解析的内层脚本文本。
 func nestedScripts(c *Cmd) []string {
 	argv, unres := c.Effective()
+	if len(c.scripts) > 0 {
+		return c.scripts
+	}
+	// runuser 会被当前缀命令剥掉，-c 要从原始 argv 里找。
+	for i, a := range c.Argv {
+		if in(baseName(a), "su", "runuser") && i <= len(c.Argv)-len(argv) {
+			if script, ok := suScript(c.Argv[i:]); ok {
+				return []string{script}
+			}
+		}
+	}
 	if len(argv) < 2 {
 		return nil
 	}

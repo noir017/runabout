@@ -531,6 +531,17 @@ func builtinCmdRules() []cmdRule {
 			},
 		},
 		{
+			id:     "wrapper-unknown-option",
+			reason: "前缀命令带了不认识的选项，看不准真正要执行的是哪条命令",
+			hint:   "去掉这个选项，或改用常见写法（如 sudo --user=root）再试",
+			match: func(c *Cmd, g *ShellGuard) (Action, string) {
+				if c.unknownOpt == "" {
+					return ActionAllow, ""
+				}
+				return ActionConfirm, c.unknownOpt
+			},
+		},
+		{
 			id:     "eval-dynamic",
 			reason: "执行内容无法静态确定的动态命令",
 			hint:   "把要执行的命令直接写出来，拦截规则才能真正起作用",

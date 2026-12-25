@@ -71,15 +71,21 @@ RM=rm; $RM -rf /              # 动态命令名
 1. **解析**（`shellparse.go`）：用 `mvdan.cc/sh/v3/syntax` 解析成 AST，遍历所有 `Stmt`，
    把每条简单命令还原成 `Argv []string` + `Unresolved []bool`。
    - 词还原时展开单双引号，`$HOME` 和 `~` 会被真实展开（直接影响"是不是在删家目录"的判定）；
-     其他变量与命令替换标记为 unresolved。
-   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs` 这类不改变语义的包装。
-   - 递归解析 `bash -c "…"` 和 `ssh host "…"` 里的内层脚本（深度上限 3），一层引号不能当护身符。
+     其他变量与命令替换标记为 unresolved。花括号先展开、反斜杠先还原，和 bash 真正执行的 argv 一致；
+     展开结果太多（`{1..100000}`）或写法看不准的，整个词按 unresolved 算。
+   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs`/`busybox` 这类不改变语义的前缀命令。
+     它们各自哪些选项带值，统一写在 `wrappers.go` 的 `wrapperSpecs` 表里，剥的时候连值一起跳过
+     （`sudo -u root rm` 里的 `root` 不是命令）；遇到表里没有的选项就说不准命令从哪开始，要求确认
+     （`wrapper-unknown-option` 规则）。加一个前缀命令只要在表里加一行。
+   - 递归解析 `bash -c "…"`、`su -c "…"`、`env -S "…"` 和 `ssh host "…"` 里的内层脚本（深度上限 3），
+     一层引号不能当护身符。`docker exec`（含 podman、compose）和 `chroot` 里的命令也照样检查，
+     但那里的路径不是宿主机的，deny 一律降成 confirm。
    - 管道单独建视图，供"下载后直接喂给解释器"这类跨命令规则使用。
 2. **风险分级**（`risk.go`）：`classifyPath` 把路径映射到 allow/confirm/deny。
    阶梯是：根目录、家目录、`/etc` `/usr` `/boot` 等关键目录 → deny；关键目录的子目录、
    任意一级绝对路径、`/home/别人`、裸 `*`、`.` → confirm；项目内的具体路径 → allow。
    路径先 `filepath.Clean`，所以 `$HOME/..` 会被识别成 `/home`。
-3. **规则**（`shellrules.go`）：24 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
+3. **规则**（`shellrules.go`）：25 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
    AST 不好表达的模式（fork bomb），以及**语法解析失败时的降级**——解析不了又含破坏性关键词，
    宁可要人确认也不闭眼执行。
 4. **裁决**（`guard.go`）：取所有 finding 里最严格的动作，配置可按 id 关闭规则或把 deny 降级为 confirm。
@@ -102,6 +108,7 @@ e2e 测试里专门验了这一条。
   "证明不了安全"的情况归到 confirm（`eval-dynamic` 规则），而不是假装安全。
 - `$'...'`（ANSI-C 转义）在共享解析器里不解码，`shellrules` 只能按原始文本匹配，真实路径以
   bash 解码结果为准；这是 shell 规则的已知边界。query 直接拒绝这类词。
+- 只剥 `wrapperSpecs` 表里的前缀命令：`flock`、`watch`、`nsenter`、`systemd-run`、`docker run` 之类后面跟的命令看不到。
 - 拿到 shell 的人可以写个脚本文件再执行，脚本内容不过规则。这不是漏洞而是设计：
   shell 按需求就是完整权限，拦截层的目标是**挡住误操作和顺手的灾难**，
   不是防御一个存心搞破坏的对手。真要防后者，需要的是容器隔离和只读挂载，不是命令过滤。
@@ -314,6 +321,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - `internal/policy/guard_test.go`：**40+ 条"必须放行"的日常命令**（`rm -rf ./node_modules`、
   `git reset --hard`、`docker compose up`、`chmod -R 755 ./public`、`dd of=/tmp/swapfile`……）
   和成组的"必须拦下"用例，外加专门的绕过尝试（`nohup sudo`、`sh -c` 嵌套、复合语句、`$HOME` 展开）。
+  `everyday_test.go` 另有上百条日常命令的判定对照，改规则前后必须一致。
   这两类用例同等重要：**误拦一条常用命令，助理就变得难用**。
 - `internal/policy/readonly_test.go`：成组的 query 放行/拒绝用例，覆盖白名单、写重定向、命令替换、
   子命令级拦截（systemctl/docker/ip/find/journalctl）和"不能借 query 读私钥"。

@@ -1,0 +1,282 @@
+package policy
+
+import (
+	"regexp"
+	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// optSpec 描述一个命令自己的选项：哪些带值、哪些不带。剥前缀命令、找容器里的命令时
+// 都靠它跳过选项连同选项的值，否则 sudo -u root rm 里的 root 会被当成命令名。
+//
+// 新增前缀命令只在 wrapperSpecs 里加一行；不在表里的选项一律算"不认识"，
+// 由 wrapper-unknown-option 规则要求确认，所以宁可漏写也不要乱写。
+type optSpec struct {
+	flags    string          // 不带值的短选项
+	values   string          // 带值的短选项，值紧贴（-uroot）或是下一个词
+	attached string          // 值只能紧贴的短选项（xargs -i{}），不吃下一个词
+	long     map[string]bool // 不带值，或值只能写成 --name=value 的长选项
+	longVals map[string]bool // 带值的长选项，值用 = 连接或是下一个词
+	digits   bool            // 认 -10、--5 这种数字写法（nice）
+	dash     bool            // 单独的 - 也是选项（env）
+	assigns  bool            // 命令之前可以有 NAME=值
+	operands int             // 选项之后、命令之前的位置参数个数（timeout 的时长）
+	script   string          // 值本身是一段命令行的选项（env -S）
+}
+
+// wrapperSpecs 是前缀命令：它们不改变"真正要执行什么"，判定风险时应剥掉。
+var wrapperSpecs = map[string]optSpec{
+	"sudo": {flags: "ABbEeHiKklnPSsVvN", values: "CDghpRrTtUuac", assigns: true,
+		long: set(`askpass background bell edit help list login no-update non-interactive preserve-env
+			preserve-groups remove-timestamp reset-timestamp set-home shell stdin validate version`),
+		longVals: set(`auth-type chdir chroot close-from command-timeout group host login-class
+			other-user prompt role type user`)},
+	"doas":      {flags: "Lns", values: "aCu"},
+	"nohup":     {long: set(`help version`)},
+	"setsid":    {flags: "cfwhV", long: set(`ctty fork wait help version`)},
+	"stdbuf":    {values: "ioe", long: set(`help version`), longVals: set(`input output error`)},
+	"nice":      {values: "n", digits: true, long: set(`help version`), longVals: set(`adjustment`)},
+	"ionice":    {flags: "thV", values: "cnpPu", long: set(`ignore help version`), longVals: set(`class classdata pid pgid uid`)},
+	"time":      {flags: "apqvV", values: "fo", long: set(`append portability quiet verbose version help`), longVals: set(`format output`)},
+	"timeout":   {flags: "fpv", values: "ks", operands: 1, long: set(`foreground preserve-status verbose help version`), longVals: set(`kill-after signal`)},
+	"eatmydata": {},
+	"command":   {flags: "pvV"},
+	"builtin":   {},
+	"exec":      {flags: "cl", values: "a"},
+	"env": {flags: "i0v", values: "uCSa", dash: true, assigns: true, script: "S",
+		long: set(`ignore-environment null debug list-signal-handling block-signal default-signal
+			ignore-signal help version`),
+		longVals: set(`unset chdir split-string argv0`)},
+	"xargs": {flags: "0oprtx", values: "aEdILnPs", attached: "eil",
+		long: set(`null open-tty interactive no-run-if-empty verbose exit show-limits
+			eof replace max-lines help version`),
+		longVals: set(`arg-file delimiter max-args max-procs max-chars process-slot-var`)},
+	"busybox": {flags: "s", long: set(`help install list list-full`)},
+	"toybox":  {long: set(`help version`)},
+	// runuser -u 用户 [--] 命令；不带 -u 时用法同 su，-c 的内容由 suScript 取。
+	"runuser": suSpec,
+}
+
+// suSpec 是 su 的选项。su 本身不是前缀命令，要执行的内容在 -c 里。
+var suSpec = optSpec{flags: "flmpPhV", values: "cgGsuw", dash: true,
+	long: set(`fast login preserve-environment pty help version`),
+	longVals: set(`command session-command group supp-group shell user
+		whitelist-environment`)}
+
+// 容器和 chroot 里的命令：先跳过这些选项，才轮到容器名（新根目录）和真正的命令。
+var (
+	chrootSpec = optSpec{operands: 1, long: set(`skip-chdir help version`), longVals: set(`userspec groups`)}
+	dockerSpec = optSpec{flags: "Dv", values: "cHl", long: set(`debug tls tlsverify version help`),
+		longVals: set(`config context host log-level tlscacert tlscert tlskey`)}
+	composeSpec = optSpec{values: "fp", long: set(`all-resources compatibility dry-run help version verbose`),
+		longVals: set(`ansi env-file file parallel profile progress project-directory project-name`)}
+	containerExecSpec = optSpec{flags: "ditTl", values: "euw", operands: 1,
+		long:     set(`detach interactive latest no-TTY no-tty privileged tty help`),
+		longVals: set(`detach-keys env env-file index preserve-fds user workdir`)}
+)
+
+var numericOpt = regexp.MustCompile(`^-[-+]?[0-9]+$`)
+
+// skipped 是跳过一个命令自己的选项之后的结果。
+type skipped struct {
+	next    int    // 第一个不属于它自己的词的下标
+	unknown string // 遇到的第一个不认识的选项
+	script  string // script 选项的值（env -S）
+}
+
+// skip 跳过 argv[0] 自己的选项、赋值和位置参数。
+func (s optSpec) skip(argv []string) skipped {
+	var r skipped
+	i := 1
+	// value 处理一个带值的选项：attached 是紧贴的值，没有就吃掉下一个词。
+	value := func(name, attached string, has bool) {
+		if !has && i+1 < len(argv) {
+			i++
+			attached = argv[i]
+		}
+		if s.script != "" && (name == s.script || name == "split-string") {
+			r.script = attached
+		}
+	}
+	unknown := func(a string) {
+		if r.unknown == "" {
+			r.unknown = a
+		}
+	}
+	end := false
+	for ; i < len(argv); i++ {
+		a := argv[i]
+		if s.assigns && !strings.HasPrefix(a, "-") && strings.IndexByte(a, '=') > 0 {
+			continue
+		}
+		if end || !strings.HasPrefix(a, "-") || (a == "-" && !s.dash) {
+			break
+		}
+		switch {
+		case a == "-":
+		case a == "--":
+			end = true
+		case s.digits && numericOpt.MatchString(a):
+		case strings.HasPrefix(a, "--"):
+			name, val, has := strings.Cut(a[2:], "=")
+			if s.longVals[name] {
+				value(name, val, has)
+			} else if !s.long[name] {
+				unknown(a)
+			}
+		default:
+		cluster:
+			for j := 1; j < len(a); j++ {
+				ch := a[j : j+1]
+				switch {
+				case strings.Contains(s.values, ch):
+					value(ch, a[j+1:], j+1 < len(a))
+					break cluster
+				case strings.Contains(s.attached, ch):
+					break cluster
+				case !strings.Contains(s.flags, ch):
+					unknown(a)
+					break cluster
+				}
+			}
+		}
+	}
+	r.next = min(i+s.operands, len(argv))
+	return r
+}
+
+// peel 剥掉命令前面的 sudo/nice/env 之类，算出实际执行的 argv（总是原 argv 的后缀）。
+// 每剥一层至少少一个词，套多少层都会停。
+func (c *Cmd) peel() {
+	argv, unres := c.Argv, c.Unresolved
+	for len(argv) > 1 {
+		name := baseName(argv[0])
+		spec, ok := wrapperSpecs[name]
+		if !ok {
+			break
+		}
+		r := spec.skip(argv)
+		argv, unres = argv[r.next:], unres[r.next:]
+		if r.unknown != "" && c.unknownOpt == "" {
+			c.unknownOpt = name + " " + r.unknown
+		}
+		if r.script != "" {
+			// env -S 把值拆成词，后面再接上剩余的参数。
+			c.scripts = append(c.scripts, r.script+" "+quoteArgs(argv))
+		}
+	}
+	c.effArgv, c.effUnres = argv, unres
+}
+
+// innerCmd 取出 docker exec、chroot 之类要执行的内层命令，没有就返回 nil。
+func (c *Cmd) innerCmd() *Cmd {
+	argv, unres := c.Effective()
+	if len(argv) < 2 {
+		return nil
+	}
+	var r skipped
+	switch name := baseName(argv[0]); name {
+	case "chroot":
+		r = chrootSpec.skip(argv)
+	case "docker", "podman", "nerdctl", "docker-compose":
+		at := 0
+		// step 把 at 移到下一个子命令；子命令之前有不认识的选项时，后面又出现 exec 就算看不准。
+		step := func(s optSpec) string {
+			g := s.skip(argv[at:])
+			at += g.next
+			if g.unknown != "" && r.unknown == "" {
+				r.unknown = g.unknown
+			}
+			if at < len(argv) {
+				return argv[at]
+			}
+			return ""
+		}
+		verb := ""
+		if name == "docker-compose" {
+			verb = step(composeSpec)
+		} else if verb = step(dockerSpec); verb == "compose" {
+			verb = step(composeSpec)
+		} else if verb == "container" {
+			verb = step(optSpec{})
+		}
+		if verb != "exec" {
+			if r.unknown != "" && in("exec", argv[at:]...) && c.unknownOpt == "" {
+				c.unknownOpt = name + " " + r.unknown
+			}
+			return nil
+		}
+		e := containerExecSpec.skip(argv[at:])
+		r.next = at + e.next
+		if r.unknown == "" {
+			r.unknown = e.unknown
+		}
+	default:
+		return nil
+	}
+	if r.unknown != "" && c.unknownOpt == "" {
+		c.unknownOpt = baseName(argv[0]) + " " + r.unknown
+	}
+	if r.next >= len(argv) {
+		return nil
+	}
+	return newCmd(&Cmd{
+		Argv: argv[r.next:], Unresolved: unres[r.next:],
+		Text: strings.Join(argv[r.next:], " "), Depth: c.Depth + 1, Foreign: true,
+	})
+}
+
+// suScript 取出 su / runuser 的 -c 内容。su 的选项可以写在用户名后面，所以逐个词找。
+func suScript(argv []string) (string, bool) {
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		next := func(attached string, has bool) (string, bool) {
+			if has {
+				return attached, true
+			}
+			if i+1 < len(argv) {
+				return argv[i+1], true
+			}
+			return "", false
+		}
+		if strings.HasPrefix(a, "--") {
+			name, val, has := strings.Cut(a[2:], "=")
+			if in(name, "command", "session-command") {
+				return next(val, has)
+			}
+			if suSpec.longVals[name] && !has {
+				i++
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		for j := 1; j < len(a); j++ {
+			if a[j] == 'c' {
+				return next(a[j+1:], j+1 < len(a))
+			}
+			if strings.IndexByte(suSpec.values, a[j]) >= 0 {
+				if j+1 == len(a) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return "", false
+}
+
+// quoteArgs 把 argv 拼回一段 shell 文本，每个词都加引号保持原样。
+func quoteArgs(argv []string) string {
+	out := make([]string, 0, len(argv))
+	for _, a := range argv {
+		q, err := syntax.Quote(a, syntax.LangBash)
+		if err != nil {
+			q = "''" // 含 NUL 的词进不了真正的 argv
+		}
+		out = append(out, q)
+	}
+	return strings.Join(out, " ")
+}

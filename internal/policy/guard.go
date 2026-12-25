@@ -221,6 +221,9 @@ func (g *ShellGuard) InspectForTarget(target, command string) Verdict {
 	for _, c := range script.Cmds {
 		for _, r := range g.cmdRules {
 			if act, detail := r.match(c, g); act != ActionAllow {
+				if act == ActionDeny && c.Foreign {
+					act = ActionConfirm // 容器、chroot 里的路径看不准是什么，不直接拒绝
+				}
 				add(r.id, act, r.reason, detail, r.hint, c.Text)
 			}
 		}
