@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -73,7 +76,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 直接拒绝：rm -rf /、格式化磁盘、写块设备、fork bomb 之类没有正当用途的命令。
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
   confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
-	  token 一次性、限时，且只对签发它的那条命令和目标机器有效。`,
+	  token 一次性、限时，且只对签发它的那次调用有效：命令、workdir、target、env、stdin 都要原样不变。`,
 			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc()),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
@@ -160,7 +163,7 @@ func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 	}
 
 	// ---- 安全策略 ----
-	if res := t.gate(cc, target, a.Command, workdir, a.ConfirmToken); res != nil {
+	if res := t.gate(cc, target, a, workdir); res != nil {
 		return res, nil
 	}
 
@@ -179,19 +182,54 @@ func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 }
 
 // gate 执行策略判定与二次确认。返回非 nil 表示这次调用应当被拦下。
-func (t *shellTool) gate(cc *mcp.CallContext, target targetInfo, command, workdir, token string) *mcp.CallToolResult {
-	return t.d.policyGate(cc, "shell", target, command, workdir, token,
-		"请用【完全相同的 command、workdir 和 target】再调用一次 shell")
+func (t *shellTool) gate(cc *mcp.CallContext, target targetInfo, a shellArgs, workdir string) *mcp.CallToolResult {
+	env := ""
+	if len(a.Env) > 0 {
+		b, _ := json.Marshal(a.Env) // 键已排序，同样的 env 结果总是一样
+		env = string(b)
+	}
+	return t.d.policyGate(cc, gateRequest{
+		tool: "shell", target: target, command: a.Command, workdir: workdir, stdin: a.Stdin, env: env,
+		note: referencedEnv(a.Command+"\n"+a.Stdin, a.Env), token: a.ConfirmToken,
+		retry: "请用【完全相同的 command、workdir、target、env 和 stdin】再调用一次 shell",
+	})
+}
+
+// referencedEnv 列出脚本里引用到的 env 变量和取值，确认的人才知道 "$DIR" 到底是哪个目录。
+func referencedEnv(script string, env map[string]string) string {
+	var lines []string
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		if re, err := regexp.Compile(`\$\{?[!#]?` + regexp.QuoteMeta(k) + `\b`); err == nil && re.MatchString(script) {
+			lines = append(lines, "  "+k+"="+truncate(env[k], 200))
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n\n命令引用到的 env：\n" + strings.Join(lines, "\n")
+}
+
+// gateRequest 是一次待判定的执行。
+type gateRequest struct {
+	tool    string // 发起执行的工具名，进审计与令牌指纹
+	target  targetInfo
+	command string
+	workdir string
+	stdin   string
+	env     string // env 的规范形式或摘要，只进令牌指纹
+	note    string // 附在确认提示里的补充说明
+	token   string
+	retry   string // 告诉 agent 拿到令牌后怎么重发
 }
 
 // policyGate 用 shell 的规则检查一条将要在 target 上执行的命令，并处理二次确认令牌。
-// tool 是发起执行的工具名（进审计与令牌指纹）；retry 告诉 agent 拿到令牌后怎么重发。
 // 返回非 nil 表示这次调用应当被拦下。
-func (d *Deps) policyGate(cc *mcp.CallContext, tool string, target targetInfo, command, workdir, token, retry string) *mcp.CallToolResult {
+func (d *Deps) policyGate(cc *mcp.CallContext, r gateRequest) *mcp.CallToolResult {
+	tool, target, command, workdir, token := r.tool, r.target, r.command, r.workdir, r.token
 	verdict := d.Shell.InspectRequest(policy.ShellRequest{
-		Target: target.name, Command: command, Workdir: workdir, Local: !target.remote,
+		Target: target.name, Command: command, Workdir: workdir, Stdin: r.stdin, Local: !target.remote,
 	})
-	fp := policy.Fingerprint(tool, target.name, command, workdir)
+	fp := policy.Fingerprint(tool, target.name, command, workdir, r.stdin, r.env)
 
 	if token != "" {
 		// 带了令牌：无论本次判定如何，都先校验令牌与命令、目标机器是否对得上。
@@ -220,9 +258,9 @@ func (d *Deps) policyGate(cc *mcp.CallContext, tool string, target targetInfo, c
 		tok, ttl := d.Confirm.Issue(fp, cc.Principal.Subject, firstRuleID(verdict))
 		d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "confirm_required",
 			firstRuleID(verdict), command, workdir, "")
-		return mcp.ToolError("%s\n\n命令尚未执行。如果确认要继续，%s，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）\n\n"+
+		return mcp.ToolError("%s%s\n\n命令尚未执行。如果确认要继续，%s，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）\n\n"+
 			"如果不确定，请先向用户说明这条命令会做什么、影响哪些数据，得到同意后再执行。",
-			verdict.Explain(), retry, tok, ttl)
+			verdict.Explain(), r.note, r.retry, tok, ttl)
 	}
 	return nil
 }

@@ -61,6 +61,8 @@ type Script struct {
 	Raw       string
 	Cmds      []*Cmd
 	Pipelines []*Pipeline
+	// StdinScript 是会被当脚本执行的标准输入，没有就是空。
+	StdinScript string
 	// ParseErr 非空表示语法没解析成功，此时只能退化到文本规则。
 	ParseErr error
 }
@@ -141,14 +143,33 @@ func (sc *Script) addCmd(c *Cmd, home string) {
 	}
 }
 
-func parseInto(sc *Script, src, home string, ctx scope) {
+// addStdin 在脚本里有命令会把标准输入当 shell 脚本执行时，把标准输入也解析进来。
+func (sc *Script) addStdin(stdin, home string) {
+	for _, c := range sc.Cmds {
+		if !runsStdinScript(c) {
+			continue
+		}
+		sc.StdinScript = stdin
+		ctx := scope{depth: c.Depth, foreign: c.Foreign}
+		if c.Name() != "ssh" && !c.Foreign {
+			ctx.local, ctx.dirs = c.local, slices.Clone(c.dirs)
+		}
+		ctx.depth = min(ctx.depth, maxNestedParse-1) // 套得再深也要看一眼
+		if err := parseInto(sc, stdin, home, ctx); err != nil && sc.ParseErr == nil {
+			sc.ParseErr = err // bash 边读边执行，语法不全也会先跑前面几行
+		}
+		return // 标准输入只有一份，先读到的那个命令拿走
+	}
+}
+
+func parseInto(sc *Script, src, home string, ctx scope) error {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(src), "cmd")
 	if err != nil {
 		if ctx.depth == 0 {
 			sc.ParseErr = err
 		}
-		return
+		return err
 	}
 	// 每段脚本（含 bash -c 的内层）各有自己的变量作用域。
 	vars := newVarScope(file, home)
@@ -192,6 +213,7 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 		}
 		return true
 	})
+	return nil
 }
 
 func isPipe(op syntax.BinCmdOperator) bool {

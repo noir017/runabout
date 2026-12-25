@@ -58,12 +58,15 @@ type projectMCPServer struct {
 }
 
 // StdioLaunch 描述 project_mcp 即将启动的 stdio 子进程，供调用方在启动前做策略检查。
-// 刻意不带 env：.mcp.json 的 env 里常有令牌，不能进策略说明和审计日志。
+// 刻意不带 env 的内容：.mcp.json 的 env 里常有令牌，不能进策略说明和审计日志；
+// 只给一个摘要，让确认令牌能认出 env 变没变。
 type StdioLaunch struct {
 	MCPPath string
 	Server  string
 	Argv    []string
 	Workdir string
+	// EnvDigest 是展开后 env 的摘要，没有 env 时为空。
+	EnvDigest string
 }
 
 // LaunchGate 在新建 stdio 子进程之前调用；返回非 nil 就不启动，错误原样交回给调用方。
@@ -393,7 +396,8 @@ func (p *ProjectPool) buildClient(mcpPath, server string, srv projectMCPServer, 
 			cwd = resolvedCwd
 		}
 		if gate != nil {
-			launch := StdioLaunch{MCPPath: mcpPath, Server: server, Argv: append([]string(nil), argv...), Workdir: cwd}
+			launch := StdioLaunch{MCPPath: mcpPath, Server: server, Argv: append([]string(nil), argv...), Workdir: cwd,
+				EnvDigest: envDigest(env)}
 			if err := gate(launch); err != nil {
 				return nil, err
 			}
@@ -410,6 +414,16 @@ func (p *ProjectPool) buildClient(mcpPath, server string, srv projectMCPServer, 
 	default:
 		return nil, fmt.Errorf("server %q 使用了不支持的传输类型 %q", server, srv.Type)
 	}
+}
+
+// envDigest 算 env 的摘要；json 按键排序，同样的内容摘要总是一样。
+func envDigest(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(env)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // loadMCPFile 校验 workdir 在白名单根目录下，查找并解析 .mcp.json。

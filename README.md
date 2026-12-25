@@ -168,7 +168,7 @@ project_mcp:
 - `.mcp.json` is looked up from `workdir` upwards, stopping at the git root or the allowed root; symlinks must still resolve inside an allowed root. Only files on runabout's own machine are read, so the tool refuses callers that may not use the local target (`expose_local: false` or a target allowlist without it).
 - Streamable HTTP (with `headers`) and stdio (`command`/`args`/`env`/`cwd`) are supported. `${VAR}` and `${VAR:-default}` are expanded from runabout's environment, except variables matching `tools.shell.env_strip_prefixes`.
 - Connections are cached per `.mcp.json` content; editing the file rebuilds them on the next call, so rotating a token needs no restart.
-- Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited.
+- Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited, but changing it invalidates the token.
 - Tokens stay in runabout's memory; `servers` shows only names, transports, and redacted URLs.
 
 ## Security model
@@ -182,7 +182,7 @@ Security comes from seven layers:
 3. **Process identity & OS/container permissions** — commands run as the Unix user running runabout; OS and container boundaries remain the final enforcement layer.
 4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
 5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally).
-6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time, scoped token before a risky action.
+6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time token before a risky action. The token is bound to that exact call: command, working directory, target, `env`, and `stdin`.
 7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection.
 
 Upstream passthrough adds three boundaries to be aware of:

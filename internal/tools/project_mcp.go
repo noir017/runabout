@@ -219,8 +219,10 @@ func (t *projectMCPTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 // 否则往白名单目录里写一份 .mcp.json 就能让 runabout 起任意进程，绕开 shell 的拦截与确认。
 func (t *projectMCPTool) launchGate(cc *mcp.CallContext, target targetInfo, token string) upstream.LaunchGate {
 	return func(l upstream.StdioLaunch) error {
-		if res := t.d.policyGate(cc, "project_mcp", target, shellCommandLine(l.Argv), l.Workdir, token,
-			"请用完全相同的参数再调用一次 project_mcp"); res != nil {
+		if res := t.d.policyGate(cc, gateRequest{
+			tool: "project_mcp", target: target, command: shellCommandLine(l.Argv), workdir: l.Workdir,
+			env: l.EnvDigest, token: token, retry: "请用完全相同的参数再调用一次 project_mcp",
+		}); res != nil {
 			return &launchBlocked{res: res}
 		}
 		return nil

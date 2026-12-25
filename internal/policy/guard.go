@@ -187,6 +187,8 @@ type ShellRequest struct {
 	Command string
 	// Workdir 是命令的工作目录；空表示不知道（远端登录用户的家目录）。
 	Workdir string
+	// Stdin 是喂给命令的标准输入。命令把它当脚本执行时（bash、sh -s），内容一样要过规则。
+	Stdin string
 	// Local 表示在本机执行，路径可以解开软链接再比对。
 	Local bool
 }
@@ -197,15 +199,22 @@ func (r ShellRequest) parse(home string) *Script {
 	if r.Workdir != "" {
 		ctx.dirs = []pathWord{{text: r.Workdir}}
 	}
-	return parseScript(r.Command, home, ctx)
+	sc := parseScript(r.Command, home, ctx)
+	if strings.TrimSpace(r.Stdin) != "" {
+		sc.addStdin(r.Stdin, home)
+	}
+	return sc
 }
 
 // InspectRequest 审查一次命令执行。
 func (g *ShellGuard) InspectRequest(req ShellRequest) Verdict {
 	g = g.forTarget(req.Target)
-	command := req.Command
 	v := Verdict{Action: ActionAllow}
 	script := req.parse(g.home)
+	command := req.Command
+	if script.StdinScript != "" {
+		command += "\n" + script.StdinScript // 下面按原文匹配的规则两边都要看
+	}
 	if script.ParseErr != nil {
 		v.ParseError = script.ParseErr.Error()
 	}
