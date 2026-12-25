@@ -25,7 +25,7 @@ func (t *shellListTool) Definition() mcp.ToolDef {
 }
 
 func (t *shellListTool) Call(cc *mcp.CallContext, _ json.RawMessage) (*mcp.CallToolResult, error) {
-	procs := t.d.Procs.List()
+	procs := t.d.Procs.ListFor(cc.Principal)
 	if len(procs) == 0 {
 		return mcp.Text("当前没有后台任务。"), nil
 	}
@@ -107,7 +107,7 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, mcp.Errorf(mcp.CodeInvalidParams, "%s", err.Error())
 	}
-	p, err := t.d.Procs.Find(a.ProcessID)
+	p, err := t.d.Procs.Find(cc.Principal, a.ProcessID)
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}
@@ -224,7 +224,7 @@ func (t *shellKillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Cal
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, mcp.Errorf(mcp.CodeInvalidParams, "%s", err.Error())
 	}
-	p, err := t.d.Procs.Find(a.ProcessID)
+	p, err := t.d.Procs.Find(cc.Principal, a.ProcessID)
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}

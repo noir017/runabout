@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/noir017/runabout/internal/fleet"
+	"github.com/noir017/runabout/internal/mcp"
 )
 
 // Proc 是一个后台运行的 shell 进程。
@@ -114,16 +116,17 @@ func (m *ProcManager) Get(id string) (*Proc, bool) {
 }
 
 // Find 按模型给的 id 查进程：先精确匹配，再按唯一前缀匹配。找不到或前缀有歧义时，
-// 错误里列出当前所有进程，模型抄错了 id 也能直接从里面挑。
-func (m *ProcManager) Find(id string) (*Proc, error) {
+// 错误里列出调用方能看到的进程，模型抄错了 id 也能直接从里面挑。
+// 只在 who 有权访问的机器里找：无权的 id 与不存在的 id 得到同样的回答。
+func (m *ProcManager) Find(who mcp.Principal, id string) (*Proc, error) {
 	key := strings.ToLower(strings.TrimSpace(id))
-	if p, ok := m.Get(key); ok {
-		return p, nil
-	}
-	procs := m.List()
+	procs := m.ListFor(who)
 	var matched []*Proc
 	if key != "" {
 		for _, p := range procs {
+			if p.ID == key {
+				return p, nil
+			}
 			if strings.HasPrefix(p.ID, key) {
 				matched = append(matched, p)
 			}
@@ -169,6 +172,11 @@ func (m *ProcManager) List() []*Proc {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Started.After(out[j].Started) })
 	return out
+}
+
+// ListFor 是 List 里 who 有权访问的那部分。
+func (m *ProcManager) ListFor(who mcp.Principal) []*Proc {
+	return slices.DeleteFunc(m.List(), func(p *Proc) bool { return !who.AllowsTarget(p.Target) })
 }
 
 func (m *ProcManager) Remove(id string) {

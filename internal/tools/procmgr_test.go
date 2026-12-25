@@ -1,10 +1,14 @@
 package tools
 
 import (
+	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/noir017/runabout/internal/mcp"
 )
 
 // testProc 造一个不对应真实进程的后台记录，只用来测登记与查找。
@@ -82,7 +86,7 @@ func TestProcManagerShortIDAndFind(t *testing.T) {
 		procs = append(procs, p)
 	}
 	first := procs[0]
-	if got, err := m.Find(" " + strings.ToUpper(first.ID) + "\n"); err != nil || got != first {
+	if got, err := m.Find(mcp.Principal{}, " "+strings.ToUpper(first.ID)+"\n"); err != nil || got != first {
 		t.Fatalf("完整 id（带空白、大写）应精确命中: %v", err)
 	}
 
@@ -92,22 +96,22 @@ func TestProcManagerShortIDAndFind(t *testing.T) {
 	p1.Label = "构建"
 	m2.procs["ab12cd34"], p1.ID = p1, "ab12cd34"
 	m2.procs["ab12ffff"], p2.ID = p2, "ab12ffff"
-	if got, err := m2.Find("ab12c"); err != nil || got != p1 {
+	if got, err := m2.Find(mcp.Principal{}, "ab12c"); err != nil || got != p1 {
 		t.Fatalf("唯一前缀应命中: %v", err)
 	}
-	if _, err := m2.Find("ab12"); err == nil || !strings.Contains(err.Error(), "多个") ||
+	if _, err := m2.Find(mcp.Principal{}, "ab12"); err == nil || !strings.Contains(err.Error(), "多个") ||
 		!strings.Contains(err.Error(), "ab12cd34") || !strings.Contains(err.Error(), "ab12ffff") {
 		t.Fatalf("前缀有歧义时应列出候选: %v", err)
 	}
 	// 模型把 id 抄成了一长串：找不到，但要把现有进程列出来。
-	_, err := m2.Find("ab12cd34-9f8e7d6c5b4a39281706f5e4d3c2b1a0")
+	_, err := m2.Find(mcp.Principal{}, "ab12cd34-9f8e7d6c5b4a39281706f5e4d3c2b1a0")
 	if err == nil || !strings.Contains(err.Error(), "ab12cd34") || !strings.Contains(err.Error(), "构建") {
 		t.Fatalf("找不到时应列出当前所有进程: %v", err)
 	}
-	if _, err := m2.Find(""); err == nil {
+	if _, err := m2.Find(mcp.Principal{}, ""); err == nil {
 		t.Fatal("空 id 不能当前缀匹配")
 	}
-	if _, err := NewProcManager(4).Find("deadbeef"); err == nil || !strings.Contains(err.Error(), "没有任何后台进程") {
+	if _, err := NewProcManager(4).Find(mcp.Principal{}, "deadbeef"); err == nil || !strings.Contains(err.Error(), "没有任何后台进程") {
 		t.Fatalf("表空时应说明没有后台进程: %v", err)
 	}
 }
@@ -165,5 +169,67 @@ func TestProcWaitNewReturnsOnFreshOutput(t *testing.T) {
 	time.AfterFunc(50*time.Millisecond, func() { done.markDone(0, nil) })
 	if d := elapsed(func() { done.WaitNew(5 * time.Second) }); d > time.Second {
 		t.Errorf("进程结束应立即返回，用了 %s", d)
+	}
+}
+
+// 只许用 boxa 的凭据看不到、读不到、也杀不掉 boxb 上的后台任务，
+// 而且无权的 id 与不存在的 id 得到同样的话，不泄露它存在。
+func TestShellProcsScopedToAllowedTargets(t *testing.T) {
+	d, _ := newTestDeps(t)
+	d.Procs = NewProcManager(8)
+	onA, onA2, onB := testProc("a"), testProc("a2"), testProc("b")
+	onA.Target, onA2.Target, onB.Target = "boxa", "boxa", "boxb"
+	onA.Command, onB.Command = "make on-a", "secret-job on-b"
+	for id, p := range map[string]*Proc{"aa110000": onA, "aa220000": onA2, "aa330000": onB} {
+		p.ID, d.Procs.procs[id] = id, p
+	}
+	onB.out.Write([]byte("boxb 的输出"))
+
+	callAs := func(h mcp.Handler, p mcp.Principal, args string) (string, bool) {
+		t.Helper()
+		res, err := h.Call(&mcp.CallContext{Ctx: context.Background(), Principal: p}, json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Content[0].Text, res.IsError
+	}
+	limited := mcp.Principal{Subject: "x", AllowedTargets: []string{"boxa"}}
+	out, kill, list := &shellOutputTool{d: d}, &shellKillTool{d: d}, &shellListTool{d: d}
+
+	for _, h := range []mcp.Handler{out, kill} {
+		name := h.Definition().Name
+		denied, isErr := callAs(h, limited, `{"process_id":"aa330000"}`)
+		if !isErr {
+			t.Fatalf("%s 不该碰到 boxb 的任务: %s", name, denied)
+		}
+		missing, _ := callAs(h, limited, `{"process_id":"ffffffff"}`)
+		if strings.ReplaceAll(denied, "aa330000", "ID") != strings.ReplaceAll(missing, "ffffffff", "ID") {
+			t.Errorf("%s 对无权的 id 与不存在的 id 应说同样的话:\n%s\n%s", name, denied, missing)
+		}
+		ambiguous, isErr := callAs(h, limited, `{"process_id":"aa"}`)
+		if !isErr || !strings.Contains(ambiguous, "多个") {
+			t.Errorf("%s 前缀有歧义应报错: %s", name, ambiguous)
+		}
+		for _, text := range []string{denied, missing, ambiguous} {
+			if strings.Contains(text, "secret-job") || !strings.Contains(text, "make on-a") {
+				t.Errorf("%s 只该列出 boxa 的任务: %s", name, text)
+			}
+		}
+	}
+	if text, _ := callAs(list, limited, `{}`); strings.Contains(text, "secret-job") || !strings.Contains(text, "make on-a") {
+		t.Errorf("shell_list 只该列出 boxa 的任务: %s", text)
+	}
+	// 前缀在看得见的范围内唯一就算命中。
+	if text, isErr := callAs(out, limited, `{"process_id":"aa1"}`); isErr {
+		t.Errorf("同一白名单内应照常能读: %s", text)
+	}
+	// 一台都看不到时，与表空说同样的话。
+	other := mcp.Principal{Subject: "y", AllowedTargets: []string{"boxc"}}
+	if text, _ := callAs(out, other, `{"process_id":"aa330000"}`); !strings.Contains(text, "没有任何后台进程") {
+		t.Errorf("看不到任何任务时应说没有后台进程: %s", text)
+	}
+	// 不受限的凭据照旧。
+	if text, isErr := callAs(out, mcp.Principal{Subject: "z"}, `{"process_id":"aa330000"}`); isErr || !strings.Contains(text, "boxb 的输出") {
+		t.Errorf("不受限的凭据应能读: %s", text)
 	}
 }
