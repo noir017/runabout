@@ -10,10 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -61,9 +58,11 @@ type Record struct {
 	Shutdown    bool   `json:"shutdown,omitempty"`
 	Interrupted bool   `json:"interrupted,omitempty"`
 	StartedAt   string `json:"started_at,omitempty"` // 只有补的记录才有，ts 是补写的时间
-	IsError     bool   `json:"is_error,omitempty"`
-	Message     string `json:"message,omitempty"`
-	DurMS       int64  `json:"dur_ms,omitempty"`
+	// Lost 只有 audit_gap 有：started_at 以来有几条没写进来。
+	Lost    int    `json:"lost,omitempty"`
+	IsError bool   `json:"is_error,omitempty"`
+	Message string `json:"message,omitempty"`
+	DurMS   int64  `json:"dur_ms,omitempty"`
 }
 
 // Logger 是审计日志写入器，并发安全。
@@ -71,8 +70,8 @@ type Logger struct {
 	cfg config.Audit
 	log *slog.Logger
 
-	mu sync.Mutex
-	w  io.WriteCloser
+	mu   sync.Mutex
+	file *logFile // 审计没开、或已经关掉时为 nil
 
 	// running 登记进行中的调用；审计没开或目录用不了时为 nil。
 	running *inflight
@@ -84,14 +83,11 @@ func New(cfg config.Audit, log *slog.Logger) (*Logger, error) {
 	if !cfg.Enabled {
 		return l, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.File), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(cfg.File, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := openLogFile(cfg.File)
 	if err != nil {
 		return nil, err
 	}
-	l.w = f
+	l.file = f
 	running, left, err := openInflight(cfg.File + ".inflight")
 	if err != nil {
 		log.Warn("进行中的调用没法登记，服务异常退出时它们不会有审计记录", "err", err)
@@ -108,10 +104,25 @@ func (l *Logger) Close() error {
 	if l.running != nil {
 		l.running.close()
 	}
-	if l.w != nil {
-		return l.w.Close()
+	if l.file == nil {
+		return nil
 	}
-	return nil
+	f := l.file
+	l.file = nil
+	return f.close()
+}
+
+// State 是审计的状态：ok、failing（最近一次没写进去）或 off，供 /healthz 用。
+func (l *Logger) State() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case l.file == nil:
+		return "off"
+	case l.file.lost > 0:
+		return "failing"
+	}
+	return "ok"
 }
 
 func now() string { return time.Now().Format(time.RFC3339Nano) }
@@ -126,17 +137,16 @@ func (l *Logger) write(r Record) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.w == nil {
+	if l.file == nil {
 		return false
 	}
-	b, err := json.Marshal(r)
-	if err != nil {
-		l.log.Warn("审计记录序列化失败", "err", err)
+	lost := l.file.lost
+	if err := l.file.append(r); err != nil {
+		l.log.Warn("审计日志写入失败", "err", err, "lost", l.file.lost)
 		return false
 	}
-	if _, err := l.w.Write(append(b, '\n')); err != nil {
-		l.log.Warn("审计日志写入失败", "err", err)
-		return false
+	if lost > 0 {
+		l.log.Info("审计日志恢复写入", "lost", lost)
 	}
 	return true
 }

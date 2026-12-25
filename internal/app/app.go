@@ -175,6 +175,8 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 			"tools": mcpSrv.ToolNames(), "auth": cfg.Auth.Enabled,
 			"pending_confirms": deps.Confirm.Pending(),
 			"oauth":            store.Stats(),
+			// 审计写不进去不影响执行命令，status 仍是 ok；要告警就盯这一项。
+			"audit": aud.State(),
 		})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

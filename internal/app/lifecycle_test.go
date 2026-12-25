@@ -514,3 +514,39 @@ func TestProcessEndSurvivesServiceExit(t *testing.T) {
 		t.Fatalf("强杀后应补一条并写明可能还在执行: %v", ends)
 	}
 }
+
+// 审计写不进去时命令照常执行，但 /healthz 要能看出来；恢复后变回 ok。
+func TestHealthzReportsFailingAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.Symlink("/dev/full", path); err != nil {
+		t.Fatal(err)
+	}
+	s := newService(t, fmt.Sprintf("audit:\n  file: %q\n", path))
+	health := func() string {
+		resp, err := http.Get(s.base + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var h map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&h)
+		return fmt.Sprint(h["status"], " ", h["audit"])
+	}
+	run := func() {
+		out, err := s.post("", toolCallBody(1, "shell", map[string]any{"command": "echo hello"}))
+		if err != nil || !strings.Contains(out, "hello") {
+			t.Fatalf("命令应照常执行: %s, %v", out, err)
+		}
+	}
+	run()
+	if got := health(); got != "ok failing" {
+		t.Errorf("写不进去时应是 ok failing，得到 %s", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got := health(); got != "ok ok" {
+		t.Errorf("恢复后应是 ok ok，得到 %s", got)
+	}
+}

@@ -141,6 +141,11 @@ audit:
 `log_args: false` 不写命令原文（只留长度、策略记录里的命令 sha256、报错首行），隐私更好但排查会难很多。审计日志会记下每次工具调用、
 每次策略拦截、每次二次确认 —— 它是事后复盘唯一的依据，别关。
 定期把它转走（logrotate 或同步到别处），本地留着的那份 agent 有 shell 就能改。
+轮转用 logrotate 默认的改名方式就行，runabout 每次写之前都会核对路径上的文件，被改名或删掉会自己新建，不用重启。
+旧版本只在启动时打开一次文件，改名后的记录会写进旧文件，要给 logrotate 加 `copytruncate`。
+
+磁盘写满时命令照常执行、审计会丢：盯着 `/healthz` 里的 `audit`，正常是 `ok`，写不进去是 `failing`。
+恢复后日志里有一条 `audit_gap`，写明丢了几条。`audit.jsonl.inflight/` 放的是正在执行的调用，别清理。
 
 ## 资源与可用性
 
@@ -181,6 +186,6 @@ docker run --rm -v runabout_mcp-data:/d -v "$PWD":/out alpine \
 - [ ] 服务不是 root 跑的
 - [ ] 机群机器清单是最小集合，`approval_check` 只查状态、不触发申请
 - [ ] `no-new-privileges` 与 sudo 的取舍是想清楚的，不是默认来的
-- [ ] 审计开着，且日志有转走的去处
+- [ ] 审计开着（`/healthz` 里 `"audit":"ok"`），且日志有转走的去处
 - [ ] `smoke.sh` 全绿
 - [ ] `RB_LOG_LEVEL` 调回 `info`（排障时开的 debug 记得关）
