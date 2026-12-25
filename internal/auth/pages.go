@@ -20,12 +20,26 @@ type loginView struct {
 	Label string
 	// SessionUser 非空时是确认页：浏览器已登录为此人，不显示用户名密码。
 	SessionUser string
-	// Callback 是授权码会发到的主机，注册的名字可以随便填，只有它做不了假。
-	Callback string
+	// RedirectURI 是授权码会发到的地址，页面展示它的主机，CSP 放行它的协议。
+	RedirectURI string
 	// FirstTime 表示这个来源以前没授权过。
 	FirstTime bool
 	// Suggested 表示 Label 是从同来源的其它客户端沿用来的，页面要提醒核对。
 	Suggested bool
+}
+
+// Callback 是页面上展示的回调去向。注册的名字可以随便填，只有它做不了假。
+func (v loginView) Callback() string { return callbackHost(v.RedirectURI) }
+
+// csp 返回登录页的安全策略。浏览器拿 form-action 检查表单提交后的每一跳，回调用的协议不在
+// 里面，点了授权页面就停住不动。只按协议放行：https 本来就全放，精确到主机没有多少保护，
+// 还得应付 CSP 不支持 IPv6 字面量、回调之后再跳到别处这些情况。
+func (v loginView) csp() string {
+	csp := "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:"
+	if u, err := url.Parse(v.RedirectURI); err == nil && u.Scheme != "" && u.Scheme != "https" {
+		csp += " " + u.Scheme + ":"
+	}
+	return csp
 }
 
 type errorView struct {
@@ -76,8 +90,7 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
   <p class="sub"><strong>{{.ClientName}}</strong> 请求连接到这台机器的 runabout。
      授权后它将能执行 shell 命令、读写文件。</p>
   <p class="dest">授权后，凭证会发给<strong>{{.Callback}}</strong></p>
-  {{if .FirstTime}}<p class="warn"><strong>首次连接</strong>：这个地址以前没有授权过。上面的名字是对方自己填的，
-     请核对地址，确认是你自己刚发起的连接再输密码。</p>{{end}}
+  {{if .FirstTime}}<p class="warn"><strong>首次连接</strong>：这个地址以前没有授权过。上面的名字是对方自己填的，请核对地址，确认是你自己刚发起的连接再输密码。</p>{{end}}
   <input type="hidden" name="req_id" value="{{.ReqID}}">
   {{if .SessionUser}}
   <p class="sub">已登录为 <strong>{{.SessionUser}}</strong>。给这个连接器写个备注，以后好认出是哪个账号。</p>
@@ -130,7 +143,7 @@ func (s *Server) renderLoginWithStatus(w http.ResponseWriter, v loginView, statu
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:")
+	w.Header().Set("Content-Security-Policy", v.csp())
 	w.WriteHeader(status)
 	if err := loginTmpl.Execute(w, v); err != nil {
 		s.log.Error("渲染登录页失败", "err", err)

@@ -395,7 +395,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	label := s.store.SuggestLabel(client)
 	s.renderLogin(w, loginView{
 		ReqID: reqID, ClientName: client.Name, Scope: scope,
-		Callback: callbackHost(redirectURI), FirstTime: firstTime, Username: username,
+		RedirectURI: redirectURI, FirstTime: firstTime, Username: username,
 		Label: label, Suggested: label != "" && client.Label == "", SessionUser: sessionSubject,
 	})
 }
@@ -448,7 +448,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.renderLoginWithStatus(w, loginView{
 			ReqID: newID, ClientName: client.Name, Scope: pend.scope,
-			Callback: callbackHost(pend.redirectURI), FirstTime: pend.firstTime,
+			RedirectURI: pend.redirectURI, FirstTime: pend.firstTime,
 			Error: msg, Username: username, Label: label, SessionUser: pend.sessionSubject,
 		}, status)
 	}

@@ -486,3 +486,38 @@ func TestLoginThrottled(t *testing.T) {
 		})
 	}
 }
+
+// TestAuthorizePageAllowsCallbackScheme 验证授权页的 CSP 放行这次回调用的协议。浏览器会拿
+// form-action 检查表单提交后的跳转，不放行的话点了授权页面停住不动，登录失败重出的页面也一样。
+func TestAuthorizePageAllowsCallbackScheme(t *testing.T) {
+	h := newHarness(t)
+	for callback, want := range map[string]string{
+		"https://a.example/cb":        "form-action 'self' https:",
+		"http://127.0.0.1:43123/cb":   "form-action 'self' https: http:",
+		"http://[::1]:43123/cb":       "form-action 'self' https: http:",
+		"cursor://some.extension/cb":  "form-action 'self' https: cursor:",
+		"com.example.app:/oauth/back": "form-action 'self' https: com.example.app:",
+	} {
+		f := newFlow(h, callback).register("cli")
+		var csp string
+		f.browser.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			resp, err := http.DefaultTransport.RoundTrip(r)
+			if err == nil {
+				csp = resp.Header.Get("Content-Security-Policy")
+			}
+			return resp, err
+		})
+		_, page, _ := f.open()
+		if !strings.HasSuffix(csp, "; "+want) {
+			t.Errorf("%s：授权页的 CSP 应以 %q 结尾，实际 %q", callback, want, csp)
+		}
+		csp = ""
+		if status, _, _ := f.submit(page, url.Values{"username": {"tester"}, "password": {"wrong"}}); status != http.StatusUnauthorized || !strings.HasSuffix(csp, "; "+want) {
+			t.Errorf("%s：重出的登录页（%d）CSP 应以 %q 结尾，实际 %q", callback, status, want, csp)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
