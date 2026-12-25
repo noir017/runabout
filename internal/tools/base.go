@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,11 +90,16 @@ func All(d *Deps) []mcp.Handler {
 
 // decodeArgs 解析工具参数。为了让模型能自我纠错，错误信息里带上原始参数片段。
 // 整数字段收到数字字符串（如 limit:"200"）时按数字接受，模型常这么传。
+// 不认识的参数名报错并列出可用的：静默忽略的话，写错的 workdir、超时就悄悄不生效了。
 func decodeArgs(raw json.RawMessage, v any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
-	err := json.Unmarshal(raw, v)
+	raw, err := checkArgNames(raw, v)
+	if err != nil {
+		return err
+	}
+	err = json.Unmarshal(raw, v)
 	var te *json.UnmarshalTypeError
 	if errors.As(err, &te) {
 		if fixed, ok := intStringsToNumbers(raw, v); ok {
@@ -103,6 +110,57 @@ func decodeArgs(raw json.RawMessage, v any) error {
 		return fmt.Errorf("参数格式不正确: %w（收到 %s）", err, truncate(string(raw), 300))
 	}
 	return nil
+}
+
+// checkArgNames 检查顶层对象里有没有 v 不认识的键。cwd 是 workdir 的常见叫法，有 workdir 的工具
+// 收到它就改写过去；两个都给时说不准要哪个，仍当写错。
+func checkArgNames(raw json.RawMessage, v any) (json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw, nil // 不是对象，留给后面的解析报错
+	}
+	known := jsonFieldNames(reflect.TypeOf(v))
+	has := func(list []string, name string) bool { // encoding/json 匹配键名不分大小写
+		return slices.ContainsFunc(list, func(k string) bool { return strings.EqualFold(k, name) })
+	}
+	given := slices.Sorted(maps.Keys(obj))
+	if val, ok := obj["cwd"]; ok && !has(known, "cwd") && has(known, "workdir") && !has(given, "workdir") {
+		delete(obj, "cwd")
+		obj["workdir"] = val
+		fixed, err := json.Marshal(obj)
+		if err != nil {
+			return raw, nil
+		}
+		raw, given = fixed, slices.Sorted(maps.Keys(obj))
+	}
+	unknown := slices.DeleteFunc(given, func(k string) bool { return has(known, k) })
+	if len(unknown) == 0 {
+		return raw, nil
+	}
+	return nil, fmt.Errorf("不认识的参数：%s；没有执行。可用的参数：%s",
+		truncate(strings.Join(unknown, "、"), 200), strings.Join(known, "、"))
+}
+
+// jsonFieldNames 按声明顺序列出结构体（含内嵌结构体）的 JSON 键名。
+func jsonFieldNames(t reflect.Type) []string {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	var names []string
+	for _, f := range reflect.VisibleFields(t) {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" || !f.IsExported() || (f.Anonymous && name == "") {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // intStringsToNumbers 把顶层对象里对应整数字段、内容是整数的字符串值改写成数字。

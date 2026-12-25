@@ -208,6 +208,12 @@ OpenAI 兼容的 `/chat/completions` 接口：启用后 `read` 除了 image 块�
 失败信息刻意写得可操作：上下文找不到时打印期望匹配的前 5 行，并明确让模型"先 read 确认再重试"。
 对已存在的文件用 `Add File` 会提示改用 `Update File` 或 `write`。这些都有测试守着。
 
+### 参数名写错要报错
+
+`decodeArgs` 遇到不认识的参数名就报错并列出可用的，不执行。早先是静默忽略：传了 `cwd`、`timeout`
+（正确的是 `workdir`、`timeout_ms`），命令照样在默认目录跑，谁也看不出来。`cwd` 太常见，有 `workdir`
+的工具把它当同义词收下。
+
 ### 为什么另加 str_replace 式的 edit
 
 V4A 是 OpenAI 模型的母语，别家模型不熟：Claude Code、Gemini CLI 都用"原文 → 新文本"替换。
