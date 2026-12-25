@@ -514,3 +514,32 @@ exit 255
 		t.Errorf("退避期被取消不应发起第 2 次调用，实际 %d 次", got)
 	}
 }
+
+// 写之前核对：内容已经不是读到时的样子，就报冲突，不动文件。
+func TestReplaceDetectsConflict(t *testing.T) {
+	f, _ := newTestFleet(t, config.FleetHost{Name: "web1"})
+	for name, fsys := range map[string]FS{"local": LocalFS{}, "remote": &RemoteFS{Runner: f, Target: "web1"}} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "it's 一份.txt")
+			if err := os.WriteFile(path, []byte("别人改过的"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := fsys.Replace(context.Background(), path, []byte("读到的"), []byte("要写的")); !errors.Is(err, ErrConflict) {
+				t.Errorf("应报冲突，得到 %v", err)
+			}
+			if data, _ := os.ReadFile(path); string(data) != "别人改过的" {
+				t.Errorf("冲突时不该动文件: %q", data)
+			}
+			if err := fsys.Replace(context.Background(), path, []byte("别人改过的"), []byte("要写的")); err != nil {
+				t.Fatal(err)
+			}
+			if data, _ := os.ReadFile(path); string(data) != "要写的" {
+				t.Errorf("内容不对: %q", data)
+			}
+			if es, _ := os.ReadDir(dir); len(es) != 1 {
+				t.Errorf("留下了临时文件: %v", es)
+			}
+		})
+	}
+}

@@ -1,7 +1,12 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,12 +16,17 @@ import (
 	"time"
 )
 
+// ErrConflict 表示写之前核对时发现，文件内容已经不是读到时的样子。
+var ErrConflict = errors.New("文件在读取之后被别的程序改过，为免盖掉那次改动，没有写入")
+
 // FileInfo 是 Stat 的最小信息集，本机与远端保持一致。
 type FileInfo struct {
-	Size    int64
-	Mode    os.FileMode
-	ModTime time.Time
-	IsDir   bool
+	// RealPath 是解开软链后的路径，同一个文件的不同写法得到同一个值。
+	RealPath string
+	Size     int64
+	Mode     os.FileMode
+	ModTime  time.Time
+	IsDir    bool
 }
 
 // FS 是文件工具的操作面。远端实现经 Runner 执行 stat/cat 等命令。
@@ -29,6 +39,9 @@ type FS interface {
 	// WriteFile 覆盖写入。远端必须原地覆盖（cat > 文件），保住 inode；
 	// mode 只在新建文件时对本地实现有意义。
 	WriteFile(ctx context.Context, path string, data []byte, mode os.FileMode) error
+	// Replace 把已有文件的内容换成 data。old 是先前读到的内容，写之前再核对一次，
+	// 对不上就返回 ErrConflict，不动文件。
+	Replace(ctx context.Context, path string, old, data []byte) error
 	Remove(ctx context.Context, path string) error
 	MkdirAll(ctx context.Context, path string) error
 }
@@ -41,7 +54,11 @@ func (LocalFS) Stat(_ context.Context, path string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
-	return FileInfo{Size: st.Size(), Mode: st.Mode().Perm(), ModTime: st.ModTime(), IsDir: st.IsDir()}, nil
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return FileInfo{RealPath: real, Size: st.Size(), Mode: st.Mode().Perm(), ModTime: st.ModTime(), IsDir: st.IsDir()}, nil
 }
 
 func (LocalFS) ReadFile(_ context.Context, path string) ([]byte, error) {
@@ -73,14 +90,32 @@ func (LocalFS) WriteFile(_ context.Context, path string, data []byte, mode os.Fi
 			mode = st.Mode().Perm()
 		}
 	}
-	return atomicWrite(path, data, mode)
+	return atomicWrite(path, data, mode, nil)
+}
+
+func (LocalFS) Replace(_ context.Context, path string, old, data []byte) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, data, st.Mode().Perm(), func() error {
+		now, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(now, old) {
+			return ErrConflict
+		}
+		return nil
+	})
 }
 
 func (LocalFS) Remove(_ context.Context, path string) error { return os.Remove(path) }
 
 func (LocalFS) MkdirAll(_ context.Context, path string) error { return os.MkdirAll(path, 0o755) }
 
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
+// atomicWrite 先写同目录临时文件再改名。check 非 nil 时在改名前一刻执行，报错就放弃。
+func atomicWrite(path string, data []byte, mode os.FileMode, check func() error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
@@ -101,6 +136,11 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	}
 	if err := os.Chmod(tmpName, mode); err != nil {
 		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tmpName, path)
 }
@@ -134,14 +174,15 @@ func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, ma
 
 func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 	// %f 是原始 mode（十六进制），不带本地化文本，busybox 与 GNU stat 都支持。
-	res, err := r.run(ctx, "stat -c '%s|%f|%Y' -- "+QuotePath(path), "", 64<<10)
+	res, err := r.run(ctx, "stat -L -c '%s|%f|%Y' -- "+QuotePath(path)+" && readlink -f -- "+QuotePath(path), "", 64<<10)
 	if err != nil {
 		return FileInfo{}, err
 	}
 	if res.ExitCode != 0 {
 		return FileInfo{}, commandError(res)
 	}
-	parts := strings.SplitN(strings.TrimSpace(res.Stdout), "|", 3)
+	line, real, _ := strings.Cut(res.Stdout, "\n")
+	parts := strings.SplitN(strings.TrimSpace(line), "|", 3)
 	if len(parts) != 3 {
 		return FileInfo{}, fmt.Errorf("无法解析 stat 输出: %q", strings.TrimSpace(res.Stdout))
 	}
@@ -155,10 +196,11 @@ func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 	}
 	mtime, _ := strconv.ParseInt(parts[2], 10, 64)
 	return FileInfo{
-		Size:    size,
-		Mode:    os.FileMode(raw & 0o777),
-		ModTime: time.Unix(mtime, 0),
-		IsDir:   raw&0o170000 == 0o040000,
+		RealPath: strings.TrimSuffix(real, "\n"),
+		Size:     size,
+		Mode:     os.FileMode(raw & 0o777),
+		ModTime:  time.Unix(mtime, 0),
+		IsDir:    raw&0o170000 == 0o040000,
 	}, nil
 }
 
@@ -204,6 +246,37 @@ func (r *RemoteFS) WriteFile(ctx context.Context, path string, data []byte, _ os
 		return commandError(res)
 	}
 	return nil
+}
+
+// replaceScript 核对 $1 的内容摘要（$2 是 sha256，$3 是 md5，用机器上有的那个），
+// 一致才把标准输入写进去。
+const replaceScript = `if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum < "$1") want=$2
+elif command -v md5sum >/dev/null 2>&1; then got=$(md5sum < "$1") want=$3
+else echo '这台机器没有 sha256sum 或 md5sum，无法核对文件有没有被别人改过，没有写入' >&2; exit 93
+fi
+[ "${got%% *}" = "$want" ] || exit 91
+cat > "$1"`
+
+func (r *RemoteFS) Replace(ctx context.Context, path string, old, data []byte) error {
+	sha, md := sha256.Sum256(old), md5.Sum(old)
+	res, err := r.run(ctx, shScript(replaceScript, QuotePath(path), hex.EncodeToString(sha[:]), hex.EncodeToString(md[:])),
+		string(data), 64<<10)
+	if err != nil {
+		return err
+	}
+	switch res.ExitCode {
+	case 0:
+		return nil
+	case 91:
+		return ErrConflict
+	}
+	return commandError(res)
+}
+
+// shScript 拼出用 POSIX sh 执行 script 的命令，不受登录 shell 是哪种的影响。
+// args 依次是脚本里的 $1、$2……，须已按需加好引号，由登录 shell 展开。
+func shScript(script string, args ...string) string {
+	return "sh -c " + Quote(script) + " sh " + strings.Join(args, " ")
 }
 
 func (r *RemoteFS) Remove(ctx context.Context, path string) error {

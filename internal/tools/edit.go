@@ -93,7 +93,13 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return mcp.ToolError("%s%s 有 %s，超过 edit 能处理的上限 %s",
 			label(target), abs, humanBytes(st.Size), humanBytes(limit)), nil
 	}
-	data, err := fsys.ReadFile(cc.Ctx, abs)
+	// 从这里到写完都在同一把锁里：同时改这个文件的其它调用排在后面，读到的是改过的内容。
+	unlock, err := t.d.files.lock(cc.Ctx, target.name, st.RealPath)
+	if err != nil {
+		return mcp.ToolError("%s等待 %s 的其它改动时调用已结束，没有改动", label(target), abs), nil
+	}
+	defer unlock()
+	data, err := fsys.ReadFile(cc.Ctx, st.RealPath)
 	if err != nil {
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil
@@ -108,9 +114,12 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if err != nil {
 		return mcp.ToolError("%s%s：%s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
 	}
-	if err := fsys.WriteFile(cc.Ctx, abs, []byte(res.content), st.Mode); err != nil {
+	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(res.content)); err != nil {
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil
+		}
+		if errors.Is(err, fleet.ErrConflict) {
+			return mcp.ToolError("%s%s：%v。\n\n%s", label(target), abs, err, rereadHint), nil
 		}
 		msg := fmt.Sprintf("%s写入 %s 失败：%v", label(target), abs, err)
 		if target.remote {
@@ -163,6 +172,9 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 	}
 	return mcp.Text(fmt.Sprintf("%s已新建 %s（%d 行）", label(target), abs, lines)).WithStructured(meta)
 }
+
+// rereadHint 告诉调用方写入冲突之后怎么办。
+const rereadHint = "请重新 read 一遍，按现在的内容再改。"
 
 // editResult 是一次文本替换的结果。
 type editResult struct {

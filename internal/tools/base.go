@@ -42,6 +42,9 @@ type Deps struct {
 	SpillDir string
 	Log      *slog.Logger
 
+	// files 让同一个文件的改动排队。
+	files fileLocks
+
 	localOnce  sync.Once
 	localFleet *fleet.Fleet
 }
