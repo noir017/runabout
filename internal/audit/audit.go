@@ -31,9 +31,11 @@ type Record struct {
 	// ClientLabel 是 OAuth 客户端的备注（授权时填），同名客户端靠它区分账号。
 	ClientLabel string `json:"client_label,omitempty"`
 	AuthMode    string `json:"auth,omitempty"`
-	Session     string `json:"session,omitempty"`
-	Tool        string `json:"tool,omitempty"`
-	Target      string `json:"target,omitempty"`
+	// IP 是鉴权事件的来源地址，取法见 server.trust_proxy。
+	IP      string `json:"ip,omitempty"`
+	Session string `json:"session,omitempty"`
+	Tool    string `json:"tool,omitempty"`
+	Target  string `json:"target,omitempty"`
 	// Upstream 是上游工具所在的上游名。
 	Upstream string          `json:"upstream,omitempty"`
 	Args     json.RawMessage `json:"args,omitempty"`
@@ -269,9 +271,9 @@ func (l *Logger) ProcessEnd(p Process, exitCode *int, dur time.Duration, shutdow
 	l.finish(r)
 }
 
-// Auth 记录鉴权相关事件（登录成功/失败、发令牌、动态注册）。
-func (l *Logger) Auth(event, user, clientID, msg string) {
-	l.Write(Record{Event: event, User: user, ClientID: clientID, Message: msg})
+// Auth 记录鉴权相关事件（登录成功/失败、发令牌、动态注册）。ip 是请求的来源地址，不是由请求触发的留空。
+func (l *Logger) Auth(event, user, clientID, ip, msg string) {
+	l.Write(Record{Event: event, User: user, ClientID: clientID, IP: ip, Message: msg})
 }
 
 // LastToolCalls 扫一遍审计日志，返回每个 OAuth 客户端最近一次工具调用的时间。

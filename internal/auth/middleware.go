@@ -90,7 +90,7 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 		// 见 config.Auth.AccessTokenSliding。先在锁外粗筛，绝大多数请求不进写锁。
 		if ttl := s.cfg.Auth.AccessTokenTTL; s.cfg.Auth.AccessTokenSliding && time.Until(tok.ExpiresAt) < ttl/2 {
 			if s.store.RenewAccessToken(tok.Hash, ttl) {
-				s.audit.Auth("token_renewed", tok.Subject, tok.ClientID, "")
+				s.audit.Auth("token_renewed", tok.Subject, tok.ClientID, s.clientIP(r), "")
 			}
 		}
 		// 受众核对：只记录不拒绝。自签自用场景下签发方就是本服务，

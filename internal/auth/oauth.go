@@ -312,7 +312,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if r := []rune(redirects); len(r) > 300 {
 		redirects = string(r[:300]) + "…"
 	}
-	s.audit.Auth("oauth_register", "", c.ID, "动态注册: "+c.Name+" → "+redirects)
+	s.audit.Auth("oauth_register", "", c.ID, s.clientIP(r), "动态注册: "+c.Name+" → "+redirects)
 	s.log.Info("动态客户端注册", "client_id", c.ID, "name", c.Name, "redirect", redirects)
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -473,7 +473,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.verifyUser(username, r.PostFormValue("password")) {
-			s.audit.Auth("login_failed", username, pend.clientID, "用户名或密码错误")
+			s.audit.Auth("login_failed", username, pend.clientID, ip, "用户名或密码错误")
 			s.log.Warn("登录失败", "user", username, "client", pend.clientID, "ip", ip)
 			retry(username, "用户名或密码不正确", http.StatusUnauthorized)
 			return
@@ -494,7 +494,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.store.SetClientLabel(client.ID, label)
 		how = strings.TrimPrefix(how+"；备注="+label, "；")
 	}
-	s.audit.Auth("login_ok", username, pend.clientID, how)
+	s.audit.Auth("login_ok", username, pend.clientID, ip, how)
 	s.completeAuthorize(w, r, client, pend.redirectURI, pend.state, pend.codeChallenge,
 		pend.scope, pend.resource, username)
 }
@@ -646,7 +646,7 @@ func (s *Server) grantAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 	}
 
 	s.issueTokenPair(w, client.ID, ac.subject, ac.scope, ac.resource, "")
-	s.audit.Auth("token_issued", ac.subject, client.ID, "授权码兑换")
+	s.audit.Auth("token_issued", ac.subject, client.ID, s.clientIP(r), "授权码兑换")
 	if len(s.cfg.Auth.ClientPolicies) > 0 && s.allowedTargetsForClient(client, client.ID) == nil {
 		s.log.Warn(`客户端没有命中任何 auth.client_policies，可访问全部机器；要兜底就加一条 client_name: "*"`,
 			"client", client.ID, "name", client.Name)
@@ -667,14 +667,14 @@ func (s *Server) grantRefreshToken(w http.ResponseWriter, r *http.Request) {
 	ref, err := s.store.ConsumeRefreshToken(raw, client.ID)
 	if err != nil {
 		if errors.Is(err, errRefreshReplayed) {
-			s.audit.Auth("refresh_replayed", "", client.ID, "已轮换的刷新令牌又被使用，整串吊销")
+			s.audit.Auth("refresh_replayed", "", client.ID, s.clientIP(r), "已轮换的刷新令牌又被使用，整串吊销")
 			s.log.Warn("已轮换的刷新令牌又被使用，按泄露处理", "client", client.ID)
 		}
 		oauthError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 		return
 	}
 	s.issueTokenPair(w, client.ID, ref.Subject, ref.Scope, ref.Resource, ref.Family)
-	s.audit.Auth("token_refreshed", ref.Subject, client.ID, "")
+	s.audit.Auth("token_refreshed", ref.Subject, client.ID, s.clientIP(r), "")
 }
 
 func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, subject, scope, resource, family string) {
@@ -705,7 +705,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	// RFC 7009：无论令牌是否存在都返回 200，避免成为探测接口。
 	if s.store.RevokeByRaw(token) {
-		s.audit.Auth("token_revoked", "", r.PostFormValue("client_id"), "")
+		s.audit.Auth("token_revoked", "", r.PostFormValue("client_id"), s.clientIP(r), "")
 	}
 	w.WriteHeader(http.StatusOK)
 }

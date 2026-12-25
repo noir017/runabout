@@ -521,3 +521,26 @@ func TestAuthorizePageAllowsCallbackScheme(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// 登录成功和失败的审计都带来源 IP，和限速用的是同一个。
+func TestLoginAuditRecordsIP(t *testing.T) {
+	h := newHarness(t)
+	f := newFlow(h, "https://a.example/cb").register("a")
+	f.browser.Transport = fromIP("203.0.113.7")
+	for _, password := range []string{"wrong", testPassword} {
+		_, page, _ := f.open()
+		f.submit(page, url.Values{"username": {"tester"}, "password": {password}})
+	}
+	raw, _ := os.ReadFile(h.auditPath)
+	seen := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var r struct{ Event, IP string }
+		_ = json.Unmarshal([]byte(line), &r)
+		seen[r.Event] = r.IP
+	}
+	for _, event := range []string{"login_failed", "login_ok"} {
+		if seen[event] != "203.0.113.7" {
+			t.Errorf("%s 应记来源 IP，得到 %q", event, seen[event])
+		}
+	}
+}

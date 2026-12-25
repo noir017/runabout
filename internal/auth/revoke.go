@@ -65,7 +65,7 @@ func (s *Store) ApplyRevocations() ([]string, error) {
 func (s *Server) applyRevocations() {
 	ids, err := s.store.ApplyRevocations()
 	for _, id := range ids {
-		s.audit.Auth("client_revoked", "", id, "runabout clients revoke")
+		s.audit.Auth("client_revoked", "", id, "", "runabout clients revoke")
 		s.log.Info("客户端已吊销", "client", id)
 	}
 	if err != nil {
