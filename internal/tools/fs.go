@@ -110,6 +110,9 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if st.IsDir {
 		return mcp.ToolError("%s%s 是目录，请用 list_dir", label(target), abs), nil
 	}
+	if st.Special != "" {
+		return mcp.ToolError("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special), nil
+	}
 	fs := t.d.Cfg.Tools.FS
 	head, headErr := fsys.ReadHead(cc.Ctx, abs, 512)
 	mime, isImg := sniffImageMime(head)

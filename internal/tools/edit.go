@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -78,8 +79,7 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if statErr == nil && st.IsDir {
 		return mcp.ToolError("%s%s 是目录", label(target), abs), nil
 	}
-	if a.OldString == "" {
-		// 远端 stat 分不清"不存在"和"没权限"，一律按不存在处理，真实错误留给写入时报。
+	if a.OldString == "" && (statErr == nil || errors.Is(statErr, os.ErrNotExist)) {
 		return t.create(cc, target, fsys, abs, statErr == nil, a.NewString), nil
 	}
 	if statErr != nil {
@@ -88,6 +88,9 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 			msg += "\n" + hint
 		}
 		return mcp.ToolError("%s", msg), nil
+	}
+	if err := editable(st); err != nil {
+		return mcp.ToolError("%s%s %s", label(target), abs, err.Error()), nil
 	}
 	if limit := int64(t.d.Cfg.Tools.FS.MaxReadBytes); st.Size > limit {
 		return mcp.ToolError("%s%s 有 %s，超过 edit 能处理的上限 %s",
@@ -158,6 +161,17 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 		meta["target"] = target.name
 	}
 	return mcp.Text(fmt.Sprintf("%s已新建 %s（%d 行）", label(target), abs, lines)).WithStructured(meta)
+}
+
+// editable 报告一个已有的路径能不能按文本改；错误接在路径后面读。
+func editable(st fleet.FileInfo) error {
+	switch {
+	case st.Special != "":
+		return fmt.Errorf("是%s，不是普通文件，不能按文本改", st.Special)
+	case st.RealPath == "":
+		return errors.New("是软链，而这台机器没有 readlink，查不出它指向哪；请直接给出真实路径")
+	}
+	return nil
 }
 
 // writeFailure 说明一次写入为什么没成、文件现在是什么样、接下来怎么办。

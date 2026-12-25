@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -455,4 +456,192 @@ func TestApplyPatchMoveKeepsMode(t *testing.T) {
 			}
 		}
 	})
+}
+
+// 远端没有 stat、readlink 时：read 可用，已有文件不会被当成不存在而盖掉。
+func TestRemoteWithoutStat(t *testing.T) {
+	tools := []string{"ls", "cat", "head", "wc", "rm", "mkdir", "cp", "mv", "ln", "sha256sum"}
+	for _, withReadlink := range []bool{true, false} {
+		if withReadlink {
+			tools = append(tools, "readlink")
+		} else {
+			tools = tools[:len(tools)-1]
+		}
+		t.Run(fmt.Sprintf("readlink=%v", withReadlink), func(t *testing.T) {
+			d, _ := newFleetDepsWithSSH(t, config.Fleet{}, nil, slimSSH(t, tools...))
+			dir := t.TempDir()
+			f := filepath.Join(dir, "x.txt")
+			writeTestFile(t, f, "重要内容\n")
+
+			out, isErr := call(t, &readTool{d: d}, map[string]any{"target": "web1", "path": f})
+			if isErr || !strings.Contains(out, "重要内容") {
+				t.Errorf("read 应可用: %s", out)
+			}
+			out, isErr = applyPatch(t, d, "web1", "*** Add File: "+f, "+新的")
+			if !isErr || !strings.Contains(out, "已存在") {
+				t.Errorf("Add File 应报已存在: %s", out)
+			}
+			out, isErr = call(t, &editTool{d: d}, map[string]any{"target": "web1", "path": f, "old_string": "", "new_string": "新的\n"})
+			if !isErr || !strings.Contains(out, "已存在") {
+				t.Errorf("edit 新建应报已存在: %s", out)
+			}
+			if got := readFile(t, f); got != "重要内容\n" {
+				t.Fatalf("已有文件被盖掉了: %q", got)
+			}
+			if out, isErr = changeFile(t, d, "edit", "web1", f, "重要内容", "改过"); isErr || readFile(t, f) != "改过\n" {
+				t.Errorf("edit 应可用: %s", out)
+			}
+			// 没有 readlink 就解不开软链：明确报错，不把软链换成普通文件。
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink(f, link); err != nil {
+				t.Fatal(err)
+			}
+			out, isErr = changeFile(t, d, "edit", "web1", link, "改过", "再改")
+			if st, _ := os.Lstat(link); st.Mode()&os.ModeSymlink == 0 {
+				t.Error("软链被换成了普通文件")
+			}
+			if withReadlink && (isErr || readFile(t, f) != "再改\n") || !withReadlink && (!isErr || !strings.Contains(out, "readlink")) {
+				t.Errorf("经软链修改的结果不对: %s", out)
+			}
+		})
+	}
+}
+
+// 看不到（上级目录没权限）不等于不存在：照实说没权限。
+func TestNoPermissionIsNotMissing(t *testing.T) {
+	skipIfRoot(t)
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		sub := filepath.Join(dir, "locked")
+		f := filepath.Join(sub, "deep", "x.txt")
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, f, "x\n")
+		if err := os.Chmod(sub, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(sub, 0o755) })
+		for name, res := range map[string]func() (string, bool){
+			"dry_run 新建": func() (string, bool) {
+				return call(t, &applyPatchTool{d: d}, map[string]any{"target": target, "dry_run": true,
+					"patch": "*** Begin Patch\n*** Add File: " + f + "\n+新\n*** End Patch"})
+			},
+			"edit 新建": func() (string, bool) {
+				return call(t, &editTool{d: d}, map[string]any{"target": target, "path": f, "old_string": "", "new_string": "新"})
+			},
+		} {
+			out, isErr := res()
+			if !isErr || !(strings.Contains(out, "权限") || strings.Contains(out, "permission denied")) {
+				t.Errorf("%s: 应说明没有权限: %s", name, out)
+			}
+		}
+	})
+}
+
+// 删除和改名动的是软链这个名字本身，它指向的文件不动。
+func TestApplyPatchDeleteAndMoveActOnSymlinkItself(t *testing.T) {
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		p := func(n string) string { return filepath.Join(dir, n) }
+		writeTestFile(t, p("real"), "one\ntwo\n")
+		if err := os.Mkdir(p("realdir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for link, to := range map[string]string{"l1": "real", "l2": "real", "l3": "real", "ldir": "realdir", "dangling": "nowhere"} {
+			if err := os.Symlink(to, p(link)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, link := range []string{"l1", "ldir", "dangling"} {
+			out, isErr := applyPatch(t, d, target, "*** Delete File: "+p(link))
+			if isErr || !strings.Contains(out, "软链") {
+				t.Errorf("删软链 %s 应成功并说明只删了链接: %s", link, out)
+			}
+			if exists(p(link)) {
+				t.Errorf("软链 %s 还在", link)
+			}
+		}
+		if !exists(p("real")) || !exists(p("realdir")) {
+			t.Fatal("软链指向的真文件被删掉了")
+		}
+
+		out, isErr := applyPatch(t, d, target, "*** Update File: "+p("l2"), "*** Move to: "+p("moved"), "@@", "-one", "+ONE")
+		if isErr || !strings.Contains(out, "软链") {
+			t.Errorf("改名应成功并说明原路径是软链: %s", out)
+		}
+		if got := readFile(t, p("moved")); got != "ONE\ntwo\n" || exists(p("l2")) {
+			t.Errorf("改名结果不对: %q", got)
+		}
+		if got := readFile(t, p("real")); got != "one\ntwo\n" {
+			t.Errorf("软链指向的真文件不该动: %q", got)
+		}
+
+		// 删掉软链再在原处新建：得到普通文件，真文件仍不动。
+		if out, isErr := applyPatch(t, d, target, "*** Delete File: "+p("l3"), "*** Add File: "+p("l3"), "+新的"); isErr {
+			t.Errorf("应当成功: %s", out)
+		}
+		if st, err := os.Lstat(p("l3")); err != nil || !st.Mode().IsRegular() || readFile(t, p("l3")) != "新的\n" {
+			t.Error("原处应是新建的普通文件")
+		}
+		if got := readFile(t, p("real")); got != "one\ntwo\n" {
+			t.Errorf("软链指向的真文件不该动: %q", got)
+		}
+	})
+}
+
+// 悬空的软链也占着名字：新建不能把它换掉，也不能顺着它写到别处。
+func TestCreateRefusesDanglingSymlink(t *testing.T) {
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(filepath.Join(dir, "nowhere"), link); err != nil {
+			t.Fatal(err)
+		}
+		out1, err1 := applyPatch(t, d, target, "*** Add File: "+link, "+x")
+		out2, err2 := call(t, &editTool{d: d}, map[string]any{"target": target, "path": link, "old_string": "", "new_string": "x"})
+		if !err1 || !strings.Contains(out1, "已存在") || !err2 || !strings.Contains(out2, "已存在") {
+			t.Errorf("应报已存在: %s\n%s", out1, out2)
+		}
+		if to, _ := os.Readlink(link); to != filepath.Join(dir, "nowhere") || exists(filepath.Join(dir, "nowhere")) {
+			t.Error("软链或它指向的位置被动过")
+		}
+	})
+}
+
+// 软链的名字和它指向的位置，任何一个在黑名单里都不能删。
+func TestDeleteSymlinkStillChecksDenyList(t *testing.T) {
+	d, dir := newTestDeps(t)
+	ssh := filepath.Join(dir, ".ssh")
+	if err := os.Mkdir(ssh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(ssh, "id_rsa"), "secret\n")
+	writeTestFile(t, filepath.Join(dir, "plain"), "x\n")
+	toDenied, inDenied := filepath.Join(dir, "innocent"), filepath.Join(ssh, "id_link")
+	if err := errors.Join(os.Symlink(filepath.Join(ssh, "id_rsa"), toDenied), os.Symlink(filepath.Join(dir, "plain"), inDenied)); err != nil {
+		t.Fatal(err)
+	}
+	// 从别的目录名绕进去：原样的写法里看不出 .ssh。
+	if err := os.Symlink(ssh, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{toDenied, inDenied, filepath.Join(dir, "alias", "id_link")} {
+		out, isErr := call(t, &applyPatchTool{d: d}, map[string]any{"patch": "*** Begin Patch\n*** Delete File: " + p + "\n*** End Patch"})
+		if !isErr || !strings.Contains(out, "策略拒绝") || !exists(p) {
+			t.Errorf("%s 应被黑名单拦下: %s", p, out)
+		}
+	}
+}
+
+// 删除之前也要核对：读完之后别人改过的文件不删。
+func TestRemoteDeleteDetectsForeignChange(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "x.txt")
+	writeTestFile(t, f, "one\n")
+	d, _ := newFleetDepsWithSSH(t, config.Fleet{}, nil, hookSSH(t, "0", 3, "echo 别人加的 >> '"+f+"'"))
+	out, isErr := applyPatch(t, d, "web1", "*** Delete File: "+f)
+	if !isErr || !strings.Contains(out, "被别的程序改过") {
+		t.Errorf("应报冲突: %s", out)
+	}
+	if !exists(f) || readFile(t, f) != "one\n别人加的\n" {
+		t.Error("别人改过的文件被删掉了")
+	}
 }

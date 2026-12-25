@@ -64,6 +64,31 @@ func (LocalFS) Move(_ context.Context, src, dst string, old, data []byte) error 
 	return nil
 }
 
+func (LocalFS) Remove(_ context.Context, path string, old []byte) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return ErrConflict
+	}
+	if err := unchanged(path, old); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+func (LocalFS) RemoveLink(_ context.Context, path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink == 0 {
+		return ErrConflict
+	}
+	return os.Remove(path)
+}
+
 // stage 在 dir 里写好一份完整的临时文件，返回路径；失败时不留东西。
 func stage(dir string, data []byte, mode os.FileMode) (name string, err error) {
 	tmp, err := os.OpenFile(filepath.Join(dir, tempName()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)

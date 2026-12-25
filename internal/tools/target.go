@@ -329,6 +329,28 @@ func resolveWritePath(d *Deps, t targetInfo, guard *policy.PathGuard, p string) 
 	return guard.CheckWrite(p)
 }
 
+// resolveEntryPath 返回 p 这个名字本身的路径：上级目录解开软链，最后一级保留原样。
+// 删除和改名动的是名字，p 是软链时不能落到它指向的文件上。abs 是 resolveWritePath 的结果，
+// 那里已经按解开后的路径查过黑名单，这里再查一遍名字本身的。
+func resolveEntryPath(t targetInfo, guard *policy.PathGuard, p, abs string) (string, error) {
+	if t.remote {
+		return abs, nil // 远端路径本来就没解开过
+	}
+	p = strings.TrimRight(p, "/")
+	dir, base := ".", p
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		dir, base = p[:i+1], p[i+1:]
+	}
+	if base == "" || base == "." || base == ".." || p == "~" {
+		return abs, nil
+	}
+	dir, err := guard.Resolve(dir)
+	if err != nil {
+		return "", err
+	}
+	return guard.CheckWriteLiteral(path.Join(dir, base))
+}
+
 func resolveRemotePath(d *Deps, t targetInfo, guard *policy.PathGuard, p string, write bool) (string, error) {
 	joined := remoteJoin(d.remoteWorkdir(t), p)
 	var resolved string

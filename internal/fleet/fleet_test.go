@@ -173,7 +173,7 @@ func TestRemoteFS(t *testing.T) {
 	if err := fsys.Create(context.Background(), newPath, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := fsys.Remove(context.Background(), newPath); err != nil {
+	if err := fsys.Remove(context.Background(), newPath, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(newPath); !os.IsNotExist(err) {

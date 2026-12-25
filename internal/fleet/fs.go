@@ -9,21 +9,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
+	"syscall"
 )
 
 var (
 	// ErrConflict 表示写之前核对时发现，文件内容已经不是读到时的样子。
-	ErrConflict = errors.New("文件在读取之后被别的程序改过，为免盖掉那次改动，没有写入")
+	ErrConflict = errors.New("文件在读取之后被别的程序改过，为免丢掉那次改动，没有动它")
 	// ErrExist 表示要新建的路径上已经有东西。
 	ErrExist = errors.New("已存在同名文件，没有盖掉它")
 )
 
-// UncertainError 表示写的途中断了，不知道最后有没有写成。
-type UncertainError struct{ Err error }
+// UncertainError 表示途中断了，不知道最后有没有做成。
+type UncertainError struct {
+	Err  error
+	Done string // 做成了是什么样
+}
 
 func (e *UncertainError) Error() string {
-	return fmt.Sprintf("写的途中断了（%v）。文件要么还是原样，要么已经整份写成，不会只写一半", e.Err)
+	return fmt.Sprintf("途中断了（%v）。文件要么还是原样，要么%s", e.Err, e.Done)
 }
 
 func (e *UncertainError) Unwrap() error { return e.Err }
@@ -35,16 +38,21 @@ func (e *RefusedError) Error() string { return e.Reason }
 
 // FileInfo 是 Stat 的最小信息集，本机与远端保持一致。
 type FileInfo struct {
-	// RealPath 是解开软链后的路径，同一个文件的不同写法得到同一个值。
+	// RealPath 是解开软链后的路径，同一个文件的不同写法得到同一个值；
+	// 远端没有 readlink、解不开软链时为空。
 	RealPath string
-	Size     int64
-	Mode     os.FileMode
-	ModTime  time.Time
+	Size     int64 // 软链按指向的文件算
 	IsDir    bool
+	// Special 在既不是普通文件也不是目录时说明它是什么，例如"命名管道"。
+	Special string
+	// Symlink 表示路径最后一级本身是软链。
+	Symlink bool
 }
 
 // FS 是文件工具的操作面。远端实现经 Runner 执行 stat/cat 等命令。
 type FS interface {
+	// Stat 只在明确不存在时返回 os.ErrNotExist；没有权限看、连不上都是别的错误。
+	// 悬空的软链算存在，见 Special。
 	Stat(ctx context.Context, path string) (FileInfo, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	// ReadHead 只读文件开头 n 字节，用来嗅探图片 magic，避免为判断类型
@@ -61,7 +69,10 @@ type FS interface {
 	// Move 把 src 改名为 dst，同时把内容换成 data，权限跟着 src。dst 已有东西时返回 ErrExist。
 	Move(ctx context.Context, src, dst string, old, data []byte) error
 
-	Remove(ctx context.Context, path string) error
+	// Remove 删除普通文件，动手前核对内容仍是 old。
+	Remove(ctx context.Context, path string, old []byte) error
+	// RemoveLink 删除软链本身，不碰它指向的文件；path 不是软链时返回 ErrConflict。
+	RemoveLink(ctx context.Context, path string) error
 	MkdirAll(ctx context.Context, path string) error
 }
 
@@ -69,15 +80,49 @@ type FS interface {
 type LocalFS struct{}
 
 func (LocalFS) Stat(_ context.Context, path string) (FileInfo, error) {
+	lst, err := os.Lstat(path)
+	if errors.Is(err, syscall.ENOTDIR) { // 上级其实是个文件，也是不存在
+		return FileInfo{}, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+	}
+	if err != nil {
+		return FileInfo{}, err
+	}
+	info := FileInfo{Symlink: lst.Mode()&os.ModeSymlink != 0}
 	st, err := os.Stat(path)
+	if info.Symlink && errors.Is(err, os.ErrNotExist) {
+		info.Special = specialNames["dangling"]
+		return info, nil
+	}
 	if err != nil {
 		return FileInfo{}, err
 	}
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	if info.RealPath, err = filepath.EvalSymlinks(path); err != nil {
 		return FileInfo{}, err
 	}
-	return FileInfo{RealPath: real, Size: st.Size(), Mode: st.Mode().Perm(), ModTime: st.ModTime(), IsDir: st.IsDir()}, nil
+	info.Size = st.Size()
+	switch m := st.Mode(); {
+	case m.IsRegular():
+	case m.IsDir():
+		info.IsDir = true
+	case m&os.ModeNamedPipe != 0:
+		info.Special = specialNames["fifo"]
+	case m&os.ModeSocket != 0:
+		info.Special = specialNames["socket"]
+	case m&os.ModeDevice != 0:
+		info.Special = specialNames["device"]
+	default:
+		info.Special = specialNames["other"]
+	}
+	return info, nil
+}
+
+// specialNames 是 FileInfo.Special 的取值，键是 statScript 输出的种类。
+var specialNames = map[string]string{
+	"dangling": "指向不存在位置的软链",
+	"fifo":     "命名管道",
+	"socket":   "socket",
+	"device":   "设备文件",
+	"other":    "特殊文件",
 }
 
 func (LocalFS) ReadFile(_ context.Context, path string) ([]byte, error) {
@@ -100,8 +145,6 @@ func (LocalFS) ReadHead(_ context.Context, path string, n int) ([]byte, error) {
 	}
 	return buf[:read], nil
 }
-
-func (LocalFS) Remove(_ context.Context, path string) error { return os.Remove(path) }
 
 func (LocalFS) MkdirAll(_ context.Context, path string) error { return os.MkdirAll(path, 0o755) }
 
@@ -132,36 +175,62 @@ func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, ma
 	})
 }
 
+// statScript 输出 $1 的种类、是不是软链、大小，第二行是解开软链后的路径。
+// 只用 [ 和 ls：OpenWrt 的 busybox 默认不带 stat。退出码 90 表示明确不存在。
+const statScript = `p=$1
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+	up=$p
+	while [ ! -e "$up" ]; do
+		case $up in
+		*/*) up=${up%/*}; [ -n "$up" ] || up=/ ;;
+		*) up=. ;;
+		esac
+	done
+	if [ -d "$up" ] && [ ! -x "$up" ]; then echo "没有进入目录 $up 的权限" >&2; exit 93; fi
+	exit 90
+fi
+link=-; [ ! -L "$p" ] || link=link
+size=0
+if [ -f "$p" ]; then
+	kind=file
+	size=$(ls -ldnL -- "$p" | { read -r mode links uid gid size rest; echo "$size"; })
+elif [ -d "$p" ]; then kind=dir
+elif [ -p "$p" ]; then kind=fifo
+elif [ -S "$p" ]; then kind=socket
+elif [ -b "$p" ] || [ -c "$p" ]; then kind=device
+elif [ ! -e "$p" ]; then kind=dangling
+else kind=other
+fi
+real=$(readlink -f -- "$p" 2>/dev/null)
+if [ -z "$real" ] && [ "$link" = - ]; then real=$(cd -P -- "${p%/*}/" && pwd -P)/${p##*/}; fi
+printf '%s %s %s\n%s\n' "$kind" "$link" "$size" "$real"`
+
 func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
-	// %f 是原始 mode（十六进制），不带本地化文本，busybox 与 GNU stat 都支持。
-	res, err := r.run(ctx, "stat -L -c '%s|%f|%Y' -- "+QuotePath(path)+" && readlink -f -- "+QuotePath(path), "", 64<<10)
+	res, err := r.runBinary(ctx, shScript(statScript, QuotePath(path)), "", 64<<10)
 	if err != nil {
 		return FileInfo{}, err
 	}
-	if res.ExitCode != 0 {
+	switch res.ExitCode {
+	case 0:
+	case 90:
+		return FileInfo{}, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+	default:
 		return FileInfo{}, commandError(res)
 	}
 	line, real, _ := strings.Cut(res.Stdout, "\n")
-	parts := strings.SplitN(strings.TrimSpace(line), "|", 3)
-	if len(parts) != 3 {
-		return FileInfo{}, fmt.Errorf("无法解析 stat 输出: %q", strings.TrimSpace(res.Stdout))
+	f := strings.Fields(line)
+	if len(f) != 3 {
+		return FileInfo{}, fmt.Errorf("看不懂远端返回的文件状态: %q", line)
 	}
-	size, err := strconv.ParseInt(parts[0], 10, 64)
+	size, err := strconv.ParseInt(f[2], 10, 64)
 	if err != nil {
-		return FileInfo{}, fmt.Errorf("无法解析文件大小 %q", parts[0])
+		return FileInfo{}, fmt.Errorf("看不懂远端返回的文件大小: %q", line)
 	}
-	raw, err := strconv.ParseUint(parts[1], 16, 32)
-	if err != nil {
-		return FileInfo{}, fmt.Errorf("无法解析文件权限 %q", parts[1])
+	info := FileInfo{Size: size, IsDir: f[0] == "dir", Special: specialNames[f[0]], Symlink: f[1] == "link"}
+	if real = strings.TrimSuffix(real, "\n"); real != "" && f[0] != "dangling" {
+		info.RealPath = filepath.Clean(real)
 	}
-	mtime, _ := strconv.ParseInt(parts[2], 10, 64)
-	return FileInfo{
-		RealPath: strings.TrimSuffix(real, "\n"),
-		Size:     size,
-		Mode:     os.FileMode(raw & 0o777),
-		ModTime:  time.Unix(mtime, 0),
-		IsDir:    raw&0o170000 == 0o040000,
-	}, nil
+	return info, nil
 }
 
 func (r *RemoteFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
@@ -208,15 +277,13 @@ func (r *RemoteFS) Move(ctx context.Context, src, dst string, old, data []byte) 
 	return r.put(ctx, dst, src, old, data)
 }
 
-func (r *RemoteFS) Remove(ctx context.Context, path string) error {
-	res, err := r.run(ctx, "rm -f -- "+QuotePath(path), "", 64<<10)
-	if err != nil {
-		return err
-	}
-	if res.ExitCode != 0 {
-		return commandError(res)
-	}
-	return nil
+func (r *RemoteFS) Remove(ctx context.Context, path string, old []byte) error {
+	sha, md5 := sums(old)
+	return r.change(ctx, shScript(removeScript, QuotePath(path), sha, md5), nil, "已经删掉")
+}
+
+func (r *RemoteFS) RemoveLink(ctx context.Context, path string) error {
+	return r.change(ctx, shScript(removeLinkScript, QuotePath(path)), nil, "已经删掉")
 }
 
 func (r *RemoteFS) MkdirAll(ctx context.Context, path string) error {

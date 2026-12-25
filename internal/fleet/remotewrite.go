@@ -11,18 +11,39 @@ import (
 	"strings"
 )
 
+// scriptLib 是几个脚本共用的函数。same 核对 $1 的内容摘要：$sha 是 sha256，$md5 是 md5，
+// 用机器上有的那个。
+const scriptLib = `die() { code=$1; shift; [ $# -eq 0 ] || printf '%s\n' "$*" >&2; exit "$code"; }
+same() {
+	if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum < "$1") want=$sha
+	elif command -v md5sum >/dev/null 2>&1; then sum=$(md5sum < "$1") want=$md5
+	else die 93 '没有 sha256sum 或 md5sum，无法核对文件有没有被别人改过'
+	fi
+	[ "${sum%% *}" = "$want" ] || die 91
+}
+`
+
+// removeScript 核对内容（$2 $3 是 sha256 和 md5）后删除普通文件 $1；removeLinkScript 只删软链本身。
+const (
+	removeScript = scriptLib + `sha=$2 md5=$3
+{ [ -f "$1" ] && [ ! -L "$1" ]; } || die 91
+same "$1"
+rm -f -- "$1" || die 93`
+	removeLinkScript = scriptLib + `[ -L "$1" ] || die 91
+rm -f -- "$1" || die 93`
+)
+
 // putScript 把标准输入整份写成 $1。先收进同目录的临时文件，核对字节数，再核对原文件没被
 // 别人动过，最后用一次改名换上去：断线、磁盘满都只会坏在临时文件上，原文件一个字节不变。
 // 做不到整份替换的情况一律报错，不退回原地覆盖。
 //
 //	$1 目标            $2 临时文件（与目标同目录）   $3 应收到的字节数
-//	$4 原文件：空＝新建，等于 $1＝改它，其它＝从那里改名过来
+//	$4 原文件：空＝新建，等于 $1＝改它，其它＝从那里改名过来（是软链时只移走链接本身）
 //	$5 $6 原内容的 sha256 和 md5，用机器上有的那个
 //	$7 /proc 的位置（测试时替换）
 //
 // 只用 POSIX sh 和 busybox 都有的命令。退出码见 putExit*；此外的退出码都表示没走到头。
-const putScript = `dst=$1 tmp=$2 size=$3 src=$4 sha=$5 md5=$6 proc=$7
-die() { code=$1; shift; [ $# -eq 0 ] || printf '%s\n' "$*" >&2; exit "$code"; }
+const putScript = scriptLib + `dst=$1 tmp=$2 size=$3 src=$4 sha=$5 md5=$6 proc=$7
 attrs() { ls -ldnL -- "$1" | { read -r mode links uid gid rest; echo "$mode $links $uid $gid"; }; }
 trap 'rm -f -- "$tmp"' EXIT
 trap 'exit 95' HUP INT TERM PIPE
@@ -37,7 +58,7 @@ if [ -n "$src" ]; then
 	set -- $(attrs "$src")
 	keep="$1 $3 $4"
 	[ -n "$2" ] || die 93 "看不到 $src 的权限和属主"
-	[ "$2" = 1 ] || die 94 "$src 有 $2 个硬链接，整份替换会让其它名字下仍是旧内容"
+	[ "$2" = 1 ] || [ -L "$src" ] || die 94 "$src 有 $2 个硬链接，整份替换会让其它名字下仍是旧内容"
 	cp -p -- "$src" "$tmp" || die 93 "临时文件没写成"
 fi
 cat > "$tmp" || die 93 "临时文件没写成"
@@ -57,13 +78,7 @@ if [ "$src" = "$dst" ] && [ -r "$proc/self/mountinfo" ] && command -v awk >/dev/
 		$3 == dev && $4 == want { print $5; exit }')
 	[ -z "$at" ] || die 94 "$dst 被单独挂载到了 $at（多半是容器），改名替换后那边看到的仍是旧内容"
 fi
-if [ -n "$src" ]; then
-	if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum < "$src") want=$sha
-	elif command -v md5sum >/dev/null 2>&1; then sum=$(md5sum < "$src") want=$md5
-	else die 93 '没有 sha256sum 或 md5sum，无法核对文件有没有被别人改过'
-	fi
-	[ "${sum%% *}" = "$want" ] || die 91
-fi
+[ -z "$src" ] || same "$src"
 
 if [ "$src" = "$dst" ]; then
 	mv -f -- "$tmp" "$dst" || die 93 "改名失败"
@@ -82,7 +97,7 @@ if [ -n "$src" ]; then
 	rm -f -- "$src" || { rm -f -- "$dst"; die 93 "旧文件 $src 删不掉，改名已撤回"; }
 fi`
 
-// putScript 的退出码。
+// 几个脚本共用的退出码。
 const (
 	putExitConflict = 91 // 原文件不在了，或内容不是读到时的样子
 	putExitExists   = 92 // 要新建的路径上已经有东西
@@ -100,11 +115,17 @@ func (r *RemoteFS) put(ctx context.Context, dst, src string, old, data []byte) e
 	if src != "" {
 		srcArg = QuotePath(src)
 	}
-	sha, md := sha256.Sum256(old), md5.Sum(old)
-	res, err := r.run(ctx, shScript(putScript, QuotePath(dst), QuotePath(tmp), strconv.Itoa(len(data)), srcArg,
-		hex.EncodeToString(sha[:]), hex.EncodeToString(md[:]), Quote(procDir)), string(data), 64<<10)
+	sha, md5 := sums(old)
+	return r.change(ctx, shScript(putScript, QuotePath(dst), QuotePath(tmp), strconv.Itoa(len(data)), srcArg, sha, md5, Quote(procDir)),
+		data, "已经整份写成，不会只写一半")
+}
+
+// change 执行一个会改动文件的脚本，把退出码翻译成错误。done 说明做成了是什么样，
+// 途中断掉时用来如实描述文件的状态。
+func (r *RemoteFS) change(ctx context.Context, command string, stdin []byte, done string) error {
+	res, err := r.run(ctx, command, string(stdin), 64<<10)
 	if err != nil {
-		return &UncertainError{Err: err}
+		return &UncertainError{Err: err, Done: done}
 	}
 	switch res.ExitCode {
 	case 0:
@@ -118,7 +139,13 @@ func (r *RemoteFS) put(ctx context.Context, dst, src string, old, data []byte) e
 	case putExitFailed, 126, 127: // 126/127 是连 sh 都没跑起来
 		return commandError(res)
 	}
-	return &UncertainError{Err: commandError(res)}
+	return &UncertainError{Err: commandError(res), Done: done}
+}
+
+// sums 返回内容的 sha256 和 md5，供脚本核对。
+func sums(data []byte) (sha, md string) {
+	a, b := sha256.Sum256(data), md5.Sum(data)
+	return hex.EncodeToString(a[:]), hex.EncodeToString(b[:])
 }
 
 // tempName 是临时文件名。随机部分让别人猜不到，也不会和同时在写的另一份撞上。
