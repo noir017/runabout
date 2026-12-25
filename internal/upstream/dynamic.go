@@ -71,17 +71,19 @@ type StdioLaunch struct {
 }
 
 // LaunchGate 在新建 stdio 子进程之前调用；返回非 nil 就不启动，错误原样交回给调用方。
-// 已经建好并缓存的连接不会再过一遍；.mcp.json 改动后重建时会重新检查。
+// 已经建好并缓存的连接不会再过一遍；这个服务的配置改动后重建时会重新检查。
 type LaunchGate func(StdioLaunch) error
 
 type dynamicEntry struct {
 	client   client
-	hash     string
+	hash     string // 这个服务展开后的配置的摘要
 	lastUsed time.Time
+	// active 是正在用这条连接的调用数。换新或空闲回收时还有人在用，就放进 retired，用完再关。
+	active int
 }
 
 // ProjectPool 按项目目录 .mcp.json 动态创建并缓存 MCP 客户端，
-// 文件内容变化时自动重建，空闲超过 idle_ttl 后自动回收。
+// 服务的配置变化时自动重建，空闲超过 idle_ttl 后自动回收。
 type ProjectPool struct {
 	cfg   config.ProjectMCP
 	roots []string // 已解析 symlink 后的白名单根目录
@@ -92,6 +94,8 @@ type ProjectPool struct {
 
 	mu      sync.Mutex
 	entries map[string]*dynamicEntry // key: mcpJSONPath + "\x00" + serverName
+	// retired 是已经换下来、但还有调用在用的连接。
+	retired map[*dynamicEntry]struct{}
 
 	startOnce sync.Once
 	ctx       context.Context
@@ -130,6 +134,7 @@ func NewProjectPool(cfg config.ProjectMCP, stripEnv []string, log *slog.Logger) 
 		stripEnv: append([]string(nil), stripEnv...),
 		log:      log,
 		entries:  map[string]*dynamicEntry{},
+		retired:  map[*dynamicEntry]struct{}{},
 		ctx:      ctx,
 		cancel:   cancel,
 	}
@@ -173,11 +178,30 @@ func (p *ProjectPool) Close() {
 	p.cancel()
 	p.wg.Wait()
 	p.mu.Lock()
-	entries := p.entries
-	p.entries = map[string]*dynamicEntry{}
+	var all []client
+	for _, e := range p.entries {
+		all = append(all, e.client)
+	}
+	for e := range p.retired {
+		all = append(all, e.client)
+	}
+	p.entries, p.retired = map[string]*dynamicEntry{}, map[*dynamicEntry]struct{}{}
 	p.mu.Unlock()
-	for _, e := range entries {
-		e.client.Close()
+	for _, c := range all {
+		c.Close()
+	}
+}
+
+// release 归还 acquire 借出的连接；已经换下来的，最后一个用完的负责关。
+func (p *ProjectPool) release(e *dynamicEntry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e.active--
+	e.lastUsed = time.Now()
+	if _, waiting := p.retired[e]; waiting && e.active == 0 {
+		delete(p.retired, e)
+		// 关 stdio 上游最多要等几秒，不拖住这次调用的返回。
+		p.wg.Go(e.client.Close)
 	}
 }
 
@@ -185,7 +209,7 @@ func (p *ProjectPool) evictIdle(now time.Time) {
 	var stale []client
 	p.mu.Lock()
 	for k, e := range p.entries {
-		if now.Sub(e.lastUsed) >= p.cfg.IdleTTL {
+		if e.active == 0 && now.Sub(e.lastUsed) >= p.cfg.IdleTTL {
 			stale = append(stale, e.client)
 			delete(p.entries, k)
 		}
@@ -198,7 +222,7 @@ func (p *ProjectPool) evictIdle(now time.Time) {
 
 // Servers 列出 workdir 对应 .mcp.json 中的所有 MCP 服务摘要（已脱敏）。
 func (p *ProjectPool) Servers(workdir string) (string, []ProjectServerInfo, error) {
-	mcpPath, cfgFile, _, err := p.loadMCPFile(workdir)
+	mcpPath, cfgFile, err := p.loadMCPFile(workdir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -218,10 +242,12 @@ func (p *ProjectPool) Servers(workdir string) (string, []ProjectServerInfo, erro
 // ListTools 拉取指定项目 MCP 服务的工具列表与使用说明。gate 为 nil 时不做启动前检查。
 // 说明在握手时拿到，tools/list 之前一定已握手，所以和列表一起取。
 func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gate LaunchGate) (ProjectTools, error) {
-	cli, err := p.getClient(workdir, server, gate)
+	e, err := p.acquire(workdir, server, gate)
 	if err != nil {
 		return ProjectTools{}, err
 	}
+	defer p.release(e)
+	cli := e.client
 	cctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
 	list, err := cli.ListTools(cctx)
@@ -239,10 +265,12 @@ func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gat
 
 // CallTool 调用指定项目 MCP 服务的工具并原样返回 CallToolResult。gate 为 nil 时不做启动前检查。
 func (p *ProjectPool) CallTool(ctx context.Context, workdir, server, tool string, args json.RawMessage, gate LaunchGate) (*mcp.CallToolResult, error) {
-	cli, err := p.getClient(workdir, server, gate)
+	e, err := p.acquire(workdir, server, gate)
 	if err != nil {
 		return nil, err
 	}
+	defer p.release(e)
+	cli := e.client
 	cctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
 	raw, err := cli.CallTool(cctx, tool, args)
@@ -292,12 +320,13 @@ func (p *ProjectPool) describeServer(name string, srv projectMCPServer) ProjectS
 	return info
 }
 
-func (p *ProjectPool) getClient(workdir, server string, gate LaunchGate) (client, error) {
+// acquire 取出（必要时新建）一个服务的连接，用完要 release。
+func (p *ProjectPool) acquire(workdir, server string, gate LaunchGate) (*dynamicEntry, error) {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		return nil, fmt.Errorf("server 不能为空")
 	}
-	mcpPath, cfgFile, fileHash, err := p.loadMCPFile(workdir)
+	mcpPath, cfgFile, err := p.loadMCPFile(workdir)
 	if err != nil {
 		return nil, err
 	}
@@ -310,111 +339,110 @@ func (p *ProjectPool) getClient(workdir, server string, gate LaunchGate) (client
 		sort.Strings(avail)
 		return nil, fmt.Errorf("%s 中不存在 server %q（可用：%s）", mcpPath, server, strings.Join(avail, ", "))
 	}
-
-	key := mcpPath + "\x00" + server
-	now := time.Now()
-	p.mu.Lock()
-	if e, exists := p.entries[key]; exists && e.hash == fileHash {
-		e.lastUsed = now
-		cli := e.client
-		p.mu.Unlock()
-		return cli, nil
-	}
-	p.mu.Unlock()
-
-	cli, err := p.buildClient(mcpPath, server, srv, gate)
+	upCfg, err := p.resolveServer(mcpPath, server, srv)
 	if err != nil {
 		return nil, err
 	}
 
-	var old client
-	p.mu.Lock()
-	if prev, exists := p.entries[key]; exists {
-		if prev.hash == fileHash {
-			// 并发竞争时已有协程建好了同一版本的客户端，复用它并关掉刚建的。
-			prev.lastUsed = now
-			existing := prev.client
-			p.mu.Unlock()
-			cli.Close()
-			return existing, nil
+	key, hash := mcpPath+"\x00"+server, configDigest(upCfg)
+	if e := p.borrow(key, hash); e != nil {
+		return e, nil
+	}
+	if len(upCfg.Command) > 0 && gate != nil {
+		launch := StdioLaunch{MCPPath: mcpPath, Server: server, Argv: append([]string(nil), upCfg.Command...),
+			Workdir: upCfg.Workdir, EnvDigest: envDigest(upCfg.Env)}
+		if err := gate(launch); err != nil {
+			return nil, err
 		}
-		old = prev.client
 	}
-	p.entries[key] = &dynamicEntry{client: cli, hash: fileHash, lastUsed: now}
+	cli := newClient(upCfg, p.log)
+
+	p.mu.Lock()
+	prev := p.entries[key]
+	if prev != nil && prev.hash == hash {
+		// 并发竞争时已有协程建好了同一版本的客户端，复用它并关掉刚建的。
+		prev.active++
+		p.mu.Unlock()
+		cli.Close()
+		return prev, nil
+	}
+	e := &dynamicEntry{client: cli, hash: hash, lastUsed: time.Now(), active: 1}
+	p.entries[key] = e
+	inUse := prev != nil && prev.active > 0
+	if inUse {
+		p.retired[prev] = struct{}{}
+	}
 	p.mu.Unlock()
-	if old != nil {
-		old.Close()
+	if prev != nil && !inUse {
+		prev.client.Close()
 	}
-	return cli, nil
+	return e, nil
 }
 
-func (p *ProjectPool) buildClient(mcpPath, server string, srv projectMCPServer, gate LaunchGate) (client, error) {
-	transport := detectTransport(srv)
-	switch transport {
+// borrow 借出缓存里配置没变的连接，没有返回 nil。
+func (p *ProjectPool) borrow(key, hash string) *dynamicEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[key]
+	if e == nil || e.hash != hash {
+		return nil
+	}
+	e.active++
+	return e
+}
+
+// configDigest 算一个服务展开后的配置的摘要：只有它自己变了才需要重建连接。
+func configDigest(cfg config.Upstream) string {
+	b, _ := json.Marshal(cfg)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// resolveServer 展开并校验一个服务的配置。
+func (p *ProjectPool) resolveServer(mcpPath, server string, srv projectMCPServer) (config.Upstream, error) {
+	out := config.Upstream{Name: "project:" + server, Timeout: p.cfg.Timeout}
+	switch transport := detectTransport(srv); transport {
 	case "http":
-		rawURL := strings.TrimSpace(p.expand(srv.URL))
-		if err := validateProjectHTTPURL(rawURL); err != nil {
-			return nil, fmt.Errorf("server %q: %w", server, err)
+		out.URL = strings.TrimSpace(p.expand(srv.URL))
+		if err := validateProjectHTTPURL(out.URL); err != nil {
+			return out, fmt.Errorf("server %q: %w", server, err)
 		}
-		headers := make(map[string]string, len(srv.Headers))
+		out.Headers = make(map[string]string, len(srv.Headers))
 		for k, v := range srv.Headers {
-			k = strings.TrimSpace(k)
-			if k == "" {
-				continue
+			if k = strings.TrimSpace(k); k != "" {
+				out.Headers[k] = p.expand(v)
 			}
-			headers[k] = p.expand(v)
 		}
-		upCfg := config.Upstream{
-			Name:    "project:" + server,
-			URL:     rawURL,
-			Headers: headers,
-			Timeout: p.cfg.Timeout,
-		}
-		return NewClient(upCfg), nil
+		return out, nil
 
 	case "stdio":
 		if !p.cfg.AllowStdio {
-			return nil, fmt.Errorf("server %q 使用 stdio 传输，但 project_mcp.allow_stdio 未开启", server)
+			return out, fmt.Errorf("server %q 使用 stdio 传输，但 project_mcp.allow_stdio 未开启", server)
 		}
 		cmdName := strings.TrimSpace(p.expand(srv.Command))
 		if cmdName == "" {
-			return nil, fmt.Errorf("server %q 的 command 不能为空", server)
+			return out, fmt.Errorf("server %q 的 command 不能为空", server)
 		}
-		argv := make([]string, 0, 1+len(srv.Args))
-		argv = append(argv, cmdName)
+		out.Command = append(make([]string, 0, 1+len(srv.Args)), cmdName)
 		for _, a := range srv.Args {
-			argv = append(argv, p.expand(a))
+			out.Command = append(out.Command, p.expand(a))
 		}
-		env := make(map[string]string, len(srv.Env))
+		out.Env = make(map[string]string, len(srv.Env))
 		for k, v := range srv.Env {
-			env[k] = p.expand(v)
+			out.Env[k] = p.expand(v)
 		}
-		cwd := filepath.Dir(mcpPath)
+		out.Workdir = filepath.Dir(mcpPath)
 		if strings.TrimSpace(srv.Cwd) != "" {
 			resolvedCwd, err := p.resolveAllowedDir(p.expand(srv.Cwd))
 			if err != nil {
-				return nil, fmt.Errorf("server %q 的 cwd 不允许: %w", server, err)
+				return out, fmt.Errorf("server %q 的 cwd 不允许: %w", server, err)
 			}
-			cwd = resolvedCwd
+			out.Workdir = resolvedCwd
 		}
-		if gate != nil {
-			launch := StdioLaunch{MCPPath: mcpPath, Server: server, Argv: append([]string(nil), argv...), Workdir: cwd,
-				EnvDigest: envDigest(env)}
-			if err := gate(launch); err != nil {
-				return nil, err
-			}
-		}
-		upCfg := config.Upstream{
-			Name:    "project:" + server,
-			Command: argv,
-			Env:     env,
-			Workdir: cwd,
-			Timeout: p.cfg.Timeout,
-		}
-		return newStdioClient(upCfg, p.log), nil
+		return out, nil
 
 	default:
-		return nil, fmt.Errorf("server %q 使用了不支持的传输类型 %q", server, srv.Type)
+		return out, fmt.Errorf("server %q 使用了不支持的传输类型 %q", server, srv.Type)
 	}
 }
 
@@ -429,40 +457,39 @@ func envDigest(env map[string]string) string {
 }
 
 // loadMCPFile 校验 workdir 在白名单根目录下，查找并解析 .mcp.json。
-func (p *ProjectPool) loadMCPFile(workdir string) (string, projectMCPFile, string, error) {
+func (p *ProjectPool) loadMCPFile(workdir string) (string, projectMCPFile, error) {
 	realDir, err := p.resolveAllowedDir(workdir)
 	if err != nil {
-		return "", projectMCPFile{}, "", err
+		return "", projectMCPFile{}, err
 	}
 	mcpPath, err := p.findMCPJSON(realDir)
 	if err != nil {
-		return "", projectMCPFile{}, "", err
+		return "", projectMCPFile{}, err
 	}
 	realMCP, err := filepath.EvalSymlinks(mcpPath)
 	if err != nil {
-		return "", projectMCPFile{}, "", fmt.Errorf("无法解析 %s: %w", mcpPath, err)
+		return "", projectMCPFile{}, fmt.Errorf("无法解析 %s: %w", mcpPath, err)
 	}
 	if !p.isUnderAllowedRoot(realMCP) {
-		return "", projectMCPFile{}, "", fmt.Errorf("%s 指向白名单目录之外，已拒绝", mcpPath)
+		return "", projectMCPFile{}, fmt.Errorf("%s 指向白名单目录之外，已拒绝", mcpPath)
 	}
 	f, err := os.Open(realMCP)
 	if err != nil {
-		return "", projectMCPFile{}, "", fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
+		return "", projectMCPFile{}, fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxMCPJSONBytes+1))
 	if err != nil {
-		return "", projectMCPFile{}, "", fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
+		return "", projectMCPFile{}, fmt.Errorf("读取 %s 失败: %w", mcpPath, err)
 	}
 	if len(data) > maxMCPJSONBytes {
-		return "", projectMCPFile{}, "", fmt.Errorf("%s 超过 %d 字节上限", mcpPath, maxMCPJSONBytes)
+		return "", projectMCPFile{}, fmt.Errorf("%s 超过 %d 字节上限", mcpPath, maxMCPJSONBytes)
 	}
 	var parsed projectMCPFile
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return "", projectMCPFile{}, "", fmt.Errorf("解析 %s 失败: %w", mcpPath, err)
+		return "", projectMCPFile{}, fmt.Errorf("解析 %s 失败: %w", mcpPath, err)
 	}
-	sum := sha256.Sum256(data)
-	return realMCP, parsed, hex.EncodeToString(sum[:]), nil
+	return realMCP, parsed, nil
 }
 
 func (p *ProjectPool) resolveAllowedDir(raw string) (string, error) {

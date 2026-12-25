@@ -172,7 +172,7 @@ project_mcp:
 
 - 从 `workdir` 往上找 `.mcp.json`，到 git 根目录或白名单根目录为止；符号链接解析后仍须落在白名单内。只读 runabout 所在机器上的文件，凭据不能使用本机（`expose_local: false` 或不在 target 白名单）时整个工具拒绝调用。
 - 支持 Streamable HTTP（含 `headers`）和 stdio（`command`/`args`/`env`/`cwd`）。值里的 `${VAR}`、`${VAR:-默认值}` 从 runabout 进程环境展开，`tools.shell.env_strip_prefixes` 前缀的变量不展开。
-- 连接按 `.mcp.json` 内容缓存，文件一改下次调用就重建，改令牌不用重启。
+- 连接按服务缓存，`.mcp.json` 里它的配置一改，下次调用就重建，改令牌不用重启；正在跑的调用不受影响。
 - stdio 服务启动前，命令行按 shell 的同一套规则检查：deny 级直接拒绝，confirm 级返回一次性 `confirm_token`，原样重发并带上令牌才启动。`env` 不参与检查，也不进审计，但改了它令牌就作废。
 - 令牌只在 runabout 内存里，`servers` 只显示服务名、传输方式和脱敏后的地址。
 

@@ -449,7 +449,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 |---|---|---|
 | 配在哪 | runabout 的配置文件 | 项目目录里的 `.mcp.json` |
 | 谁看得到 | 所有客户端，工具以 `<prefix>_<工具名>` 直接出现在 tools/list | 只多一个 `project_mcp` 工具，传对 `workdir` 才找得到服务 |
-| 改了怎么生效 | 重启 runabout | 下次调用时按文件内容哈希自动重建连接 |
+| 改了怎么生效 | 重启 runabout | 下次调用时，配置变了的那个服务自动重建连接 |
 | 适合 | 每个会话都要用的服务 | 只该在某个项目里出现、各项目各带一套服务和令牌 |
 
 ### upstreams：白名单透传
@@ -482,8 +482,9 @@ project_mcp 让项目自带 `.mcp.json`，客户端按工作目录去发现和�
 - **`${VAR}` 在服务端展开**：url、headers、command、args、env、cwd 支持 `${VAR}` / `${VAR:-默认值}`，从 runabout 进程的环境取值，仓库里的 `.mcp.json` 因此可以不写地址和令牌。
   `tools.shell.env_strip_prefixes` 里的前缀不展开：这些变量本来就不给子 shell，不能借 `.mcp.json` 绕出来。
 - **stdio 先过 shell 规则**：`allow_stdio` 默认关。打开后，启动命令按 shell 的同一套规则判定，deny 直接拒，confirm 走确认令牌。
-  不这样的话，往白名单目录里写一份 `.mcp.json` 就能让 runabout 起任意进程，绕开 shell 的拦截。已缓存的连接不再检查，文件改了重建时会重新检查。
-- **连接缓存**：按 `.mcp.json` 路径加服务名缓存，文件内容变了就重建，空闲超过 `idle_ttl` 回收。
+  不这样的话，往白名单目录里写一份 `.mcp.json` 就能让 runabout 起任意进程，绕开 shell 的拦截。已缓存的连接不再检查，这个服务的配置改了、重建时会重新检查。
+- **连接缓存**：按 `.mcp.json` 路径加服务名缓存，这个服务展开后的配置变了就重建，空闲超过 `idle_ttl` 回收。
+  换新或回收时还有调用在用旧连接的，等它们跑完再关。
 - **说明跟着 `list` 给**：`list` 不带 `query` 时先输出服务握手时给的说明（同样 8 KB 上限），再列工具；带 `query` 时不附，免得每次过滤都重复几 KB。
   说明要握手后才有，所以不放在只读 `.mcp.json`、不连服务的 `servers` 里。
 - **只在本机**：`.mcp.json` 读的是 runabout 所在机器，stdio 服务也在本机起，等于在本机执行；凭据不能用本机（`expose_local: false`，或 `allowed_targets` 里没有本机）时一律拒绝。

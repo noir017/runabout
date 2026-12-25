@@ -198,6 +198,9 @@ func runStdioHelper() {
 			respondErr(id, -32601, "method not found")
 		}
 	}
+	if os.Getenv("RB_STDIO_ABRUPT") != "" {
+		os.Exit(0) // stdin 一关就走，不管还有没有请求在处理
+	}
 	// 读到 EOF 后等在飞请求处理完再退出，模拟规范实现的优雅关停。
 	wg.Wait()
 	if f := os.Getenv("RB_STDIO_EXITFILE"); f != "" {

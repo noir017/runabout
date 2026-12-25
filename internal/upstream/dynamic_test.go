@@ -263,3 +263,96 @@ func TestProjectPoolStdioLaunchGate(t *testing.T) {
 		t.Fatalf("拒绝后不应留下缓存连接：err=%v calls=%d", err, len(got))
 	}
 }
+
+// stdioProject 建一个项目目录，里面的服务都由测试二进制扮演；write 按"服务名 → 附加环境变量"重写 .mcp.json。
+func stdioProject(t *testing.T, ttl time.Duration) (pool *ProjectPool, dir string, write func(map[string]map[string]string)) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = t.TempDir()
+	write = func(servers map[string]map[string]string) {
+		t.Helper()
+		out := map[string]any{}
+		for name, env := range servers {
+			full := map[string]string{"RB_STDIO_HELPER": "1", "RB_STDIO_MODE": "echo", "RB_STDIO_ABRUPT": "1",
+				"RB_STDIO_SLOW_MS": "600", "RB_STDIO_STARTS": filepath.Join(dir, name+".starts")}
+			for k, v := range env {
+				full[k] = v
+			}
+			out[name] = map[string]any{"command": exe, "env": full}
+		}
+		raw, _ := json.Marshal(map[string]any{"mcpServers": out})
+		if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool = NewProjectPool(config.ProjectMCP{Enabled: true, AllowedRoots: []string{dir}, AllowStdio: true,
+		IdleTTL: ttl, Timeout: 5 * time.Second}, nil, nil)
+	t.Cleanup(pool.Close)
+	return pool, dir, write
+}
+
+// 正在跑的调用不受别处影响：改同一文件里别的服务、改它自己的配置、空闲回收，都等它跑完。
+func TestProjectPoolKeepsRunningCalls(t *testing.T) {
+	bg := context.Background()
+	starts := func(dir string) int {
+		raw, _ := os.ReadFile(filepath.Join(dir, "a.starts"))
+		return strings.Count(string(raw), "start")
+	}
+	begin := func(t *testing.T, pool *ProjectPool, dir string) <-chan error {
+		t.Helper()
+		if _, err := pool.CallTool(bg, dir, "a", "echo", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := pool.CallTool(bg, dir, "a", "slow", nil, nil); done <- err }()
+		time.Sleep(150 * time.Millisecond)
+		return done
+	}
+
+	t.Run("改别的服务", func(t *testing.T) {
+		pool, dir, write := stdioProject(t, time.Minute)
+		write(map[string]map[string]string{"a": nil, "b": nil})
+		running := begin(t, pool, dir)
+		write(map[string]map[string]string{"a": nil, "b": {"X": "1"}})
+		if _, err := pool.CallTool(bg, dir, "a", "echo", nil, nil); err != nil {
+			t.Errorf("a 应照常可用: %v", err)
+		}
+		if err := <-running; err != nil {
+			t.Errorf("a 正在跑的调用不该被打断: %v", err)
+		}
+		if n := starts(dir); n != 1 {
+			t.Errorf("a 的配置没变，不该重启，启动了 %d 次", n)
+		}
+	})
+	t.Run("改自己", func(t *testing.T) {
+		pool, dir, write := stdioProject(t, time.Minute)
+		write(map[string]map[string]string{"a": nil})
+		running := begin(t, pool, dir)
+		write(map[string]map[string]string{"a": {"X": "1"}})
+		if _, err := pool.CallTool(bg, dir, "a", "echo", nil, nil); err != nil {
+			t.Errorf("新调用应能用: %v", err)
+		}
+		if n := starts(dir); n != 2 {
+			t.Errorf("新调用应用新配置起的进程，启动了 %d 次", n)
+		}
+		if err := <-running; err != nil {
+			t.Errorf("正在跑的调用不该被打断: %v", err)
+		}
+	})
+	t.Run("空闲回收", func(t *testing.T) {
+		pool, dir, write := stdioProject(t, 50*time.Millisecond)
+		write(map[string]map[string]string{"a": nil})
+		running := begin(t, pool, dir)
+		pool.evictIdle(time.Now())
+		if err := <-running; err != nil {
+			t.Errorf("正在用的连接不算空闲: %v", err)
+		}
+		pool.evictIdle(time.Now().Add(time.Second))
+		if len(pool.entries) != 0 {
+			t.Error("用完之后应能回收")
+		}
+	})
+}

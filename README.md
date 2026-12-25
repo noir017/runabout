@@ -167,7 +167,7 @@ project_mcp:
 
 - `.mcp.json` is looked up from `workdir` upwards, stopping at the git root or the allowed root; symlinks must still resolve inside an allowed root. Only files on runabout's own machine are read, so the tool refuses callers that may not use the local target (`expose_local: false` or a target allowlist without it).
 - Streamable HTTP (with `headers`) and stdio (`command`/`args`/`env`/`cwd`) are supported. `${VAR}` and `${VAR:-default}` are expanded from runabout's environment, except variables matching `tools.shell.env_strip_prefixes`.
-- Connections are cached per `.mcp.json` content; editing the file rebuilds them on the next call, so rotating a token needs no restart.
+- Connections are cached per server; changing its entry in `.mcp.json` rebuilds it on the next call, so rotating a token needs no restart. Calls already running are not interrupted.
 - Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited, but changing it invalidates the token.
 - Tokens stay in runabout's memory; `servers` shows only names, transports, and redacted URLs.
 
