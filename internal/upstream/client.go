@@ -309,6 +309,8 @@ type rpcReply struct {
 	header http.Header
 	status int
 	size   int64 // 响应体字节数，用于 tools/list 的累计上限
+	// errBody 是状态码不是 2xx、404 时的响应体。
+	errBody string
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
@@ -331,6 +333,14 @@ func (c *Client) callRetry(ctx context.Context, method string, params any, limit
 		return rpcReply{}, err
 	}
 	rep, err := c.request(ctx, method, params, sid, proto, false, limit)
+	// 重启过的上游认不出旧会话，不少实现回的是 400 而不是规范要求的 404。带着会话收到 400
+	// 就换一个会话；响应体说了是会话的问题，那请求没有被执行，重新握手后重发一次是安全的。
+	if rep.status == http.StatusBadRequest && sid != "" {
+		c.invalidateSession(sid)
+		if mayRetry && blamesSession(rep.errBody) {
+			return c.callRetry(ctx, method, params, limit, false)
+		}
+	}
 	if err != nil {
 		return rpcReply{}, err
 	}
@@ -345,6 +355,12 @@ func (c *Client) callRetry(ctx context.Context, method string, params any, limit
 		return c.callRetry(ctx, method, params, limit, false)
 	}
 	return rep, nil
+}
+
+// blamesSession 报告 400 的响应体是不是在说会话失效或没初始化。
+func blamesSession(body string) bool {
+	body = strings.ToLower(body)
+	return strings.Contains(body, "session") || strings.Contains(body, "not initialized")
 }
 
 // invalidateSession 只在当前会话仍是 stale 时才清空。
@@ -437,7 +453,7 @@ func (c *Client) request(ctx context.Context, method string, params any, sid, pr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := readLimited(resp.Body, 64<<10)
-		return rpcReply{header: resp.Header, status: resp.StatusCode, size: int64(len(body))},
+		return rpcReply{header: resp.Header, status: resp.StatusCode, size: int64(len(body)), errBody: string(body)},
 			httpStatusError(resp.StatusCode, body)
 	}
 

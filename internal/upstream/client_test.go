@@ -36,6 +36,12 @@ type fakeUpstream struct {
 	noSession bool
 	// rejectCalls 时 tools/call 一律回 404，用于验证重连重试有上限。
 	rejectCalls bool
+	// staleStatus / staleBody 是会话失效时的回应，默认 404 空响应体。
+	staleStatus int
+	staleBody   string
+	// badArgs 时下一次 tools/call 回一个与会话无关的 400。
+	badArgs  bool
+	callHits int
 
 	session      string
 	sessionSeq   int
@@ -129,7 +135,7 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	case "tools/list":
 		if !f.sessionOK(r) {
-			w.WriteHeader(http.StatusNotFound)
+			f.stale(w)
 			return
 		}
 		f.mu.Lock()
@@ -180,7 +186,14 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		f.mu.Lock()
 		reject := f.rejectCalls
+		badArgs := f.badArgs
+		f.badArgs = false
+		f.callHits++
 		f.mu.Unlock()
+		if badArgs {
+			http.Error(w, "invalid arguments: msg is required", http.StatusBadRequest)
+			return
+		}
 		if reject {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -196,7 +209,7 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		badResult := f.badResult
 		f.mu.Unlock()
 		if !valid {
-			w.WriteHeader(http.StatusNotFound)
+			f.stale(w)
 			return
 		}
 		if badResult {
@@ -219,6 +232,14 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		f.respondError(w, req.ID, -32601, "method not found")
 	}
+}
+
+func (f *fakeUpstream) stale(w http.ResponseWriter) {
+	if f.staleStatus == 0 {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	http.Error(w, f.staleBody, f.staleStatus)
 }
 
 func (f *fakeUpstream) sessionOK(r *http.Request) bool {
@@ -586,6 +607,64 @@ func TestCallToolRetryIsBounded(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("tools/call 最多尝试 2 次，实际 %d 次", calls)
+	}
+}
+
+// 上游重启后忘了旧会话：不管回 404 还是 400，下一次调用都要自己恢复，而且只执行一次。
+func TestCallToolRecoversAfterUpstreamRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"404", "", http.StatusNotFound},
+		{"400 无效会话", `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}`, http.StatusBadRequest},
+		{"400 未初始化", `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: Server not initialized"},"id":null}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFake()
+			fake.staleStatus, fake.staleBody = tc.status, tc.body
+			srv := httptest.NewServer(fake)
+			defer srv.Close()
+			c := NewClient(testConfig(srv.URL))
+			if _, err := c.CallTool(context.Background(), "echo", nil); err != nil {
+				t.Fatal(err)
+			}
+			fake.mu.Lock()
+			fake.expireOnCall = true
+			fake.mu.Unlock()
+			if _, err := c.CallTool(context.Background(), "echo", nil); err != nil {
+				t.Fatalf("重启后的下一次调用应成功: %v", err)
+			}
+			if inits, calls := fake.stats(); inits != 2 || len(calls) != 2 {
+				t.Errorf("应重新握手一次、每次调用只执行一遍，得到握手 %d、执行 %d", inits, len(calls))
+			}
+		})
+	}
+}
+
+// 与会话无关的 400 不重发，只换会话，不影响下一次调用。
+func TestCallToolDoesNotResendOtherBadRequest(t *testing.T) {
+	fake := newFake()
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	c := NewClient(testConfig(srv.URL))
+	if _, err := c.CallTool(context.Background(), "echo", nil); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.badArgs, fake.callHits = true, 0
+	fake.mu.Unlock()
+	if _, err := c.CallTool(context.Background(), "echo", nil); err == nil || !strings.Contains(err.Error(), "msg is required") {
+		t.Errorf("应原样报出上游的 400: %v", err)
+	}
+	if fake.callHits != 1 {
+		t.Errorf("参数错误的 400 不该重发，上游收到 %d 次", fake.callHits)
+	}
+	if _, err := c.CallTool(context.Background(), "echo", nil); err != nil {
+		t.Errorf("下一次调用应正常: %v", err)
+	}
+	if inits, _ := fake.stats(); inits != 2 {
+		t.Errorf("400 之后应换一个会话，握手了 %d 次", inits)
 	}
 }
 
