@@ -25,6 +25,10 @@ import (
 const (
 	// defaultShutdownWait 是关停时等待子进程处理完在飞请求的时间。
 	defaultShutdownWait = 5 * time.Second
+	// defaultExitGrace 是主进程退出后，等它的输出管道读完的时间；到点还没完，是它拉起的子进程占着管道。
+	defaultExitGrace = 3 * time.Second
+	// maxSilentLists 是 tools/list 连续超时多少次、期间一点声音都没有，就判定上游卡死。
+	maxSilentLists = 2
 	// maxStderrLineBytes 限制单条 stderr 日志的长度，避免上游刷屏。
 	maxStderrLineBytes = 4 << 10
 )
@@ -46,12 +50,15 @@ type stdioClient struct {
 	retryAt   time.Time
 	failCount int
 	closed    bool
+	// silentLists 是 tools/list 连续超时、且期间没收到任何消息的次数。
+	silentLists int
 
 	// life 在 Close 时结束，用来打断正在进行的启动。
 	life context.Context
 	stop context.CancelFunc
 
 	shutdownWait time.Duration
+	exitGrace    time.Duration // 见 defaultExitGrace
 }
 
 func newStdioClient(cfg config.Upstream, log *slog.Logger) *stdioClient {
@@ -70,6 +77,7 @@ func newStdioClient(cfg config.Upstream, log *slog.Logger) *stdioClient {
 		log:          log,
 		allowed:      allowed,
 		shutdownWait: defaultShutdownWait,
+		exitGrace:    defaultExitGrace,
 	}
 }
 
@@ -80,8 +88,32 @@ func (c *stdioClient) ListTools(ctx context.Context) (ToolList, error) {
 			if err != nil {
 				return nil, 0, err
 			}
-			return p.request(ctx, "tools/list", params, limit)
+			begin := time.Now()
+			raw, size, err := p.request(ctx, "tools/list", params, limit)
+			c.checkAlive(p, begin, err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded))
+			return raw, size, err
 		})
+}
+
+// checkAlive 根据一次 tools/list 的结果判断进程是不是卡死了：连续 maxSilentLists 次超时、
+// 期间一条消息都没收到，就杀掉整组进程，之后按退避重启。只看 tools/list 不看 tools/call：
+// 慢工具超时很正常，不能误杀。
+func (c *stdioClient) checkAlive(p *stdioProc, begin time.Time, timedOut bool) {
+	c.mu.Lock()
+	if timedOut && p.lastHeard.Load() < begin.UnixNano() {
+		c.silentLists++
+	} else {
+		c.silentLists = 0
+	}
+	wedged := c.silentLists >= maxSilentLists
+	if wedged {
+		c.silentLists = 0
+	}
+	c.mu.Unlock()
+	if wedged {
+		p.fail(fmt.Errorf("连续 %d 次 tools/list 没有任何回应，判定卡死", maxSilentLists))
+		p.kill()
+	}
 }
 
 func (c *stdioClient) CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
@@ -219,15 +251,24 @@ func (c *stdioClient) start(ctx context.Context) (*stdioProc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("创建上游 stdin 失败: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// 不用 StdoutPipe：那样 cmd.Wait 要排在读完管道之后，主进程退出了也发现不了。
+	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("创建上游 stdout 失败: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderr, stderrW, err := os.Pipe()
 	if err != nil {
+		stdout.Close()
+		stdoutW.Close()
 		return nil, fmt.Errorf("创建上游 stderr 失败: %w", err)
 	}
-	if err := cmd.Start(); err != nil {
+	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
+	err = cmd.Start()
+	stdoutW.Close()
+	stderrW.Close()
+	if err != nil {
+		stdout.Close()
+		stderr.Close()
 		return nil, fmt.Errorf("启动上游进程 %s 失败: %w", c.cfg.Name, err)
 	}
 
@@ -240,12 +281,11 @@ func (c *stdioClient) start(ctx context.Context) (*stdioProc, error) {
 		exited:       make(chan struct{}),
 		writeTimeout: c.cfg.Timeout,
 	}
-	// 先登记两个读端，再启动 goroutine；waitLoop 会等它们读到 EOF 再 Wait，
-	// 避免 cmd.Wait 提前关闭管道读端、丢掉子进程退出前写出的最后一段输出。
+	// 先登记两个读端，再启动 goroutine；waitLoop 会等它们读完，不丢子进程退出前写出的最后一段输出。
 	p.readers.Add(2)
 	go p.readLoop(stdout)
 	go p.logStderr(stderr)
-	go p.waitLoop()
+	go p.waitLoop(c.exitGrace, stdout, stderr)
 
 	if err := p.initialize(ctx); err != nil {
 		p.kill()
@@ -304,6 +344,9 @@ type stdioProc struct {
 	// 子进程不读 stdin 时也不能让写入无限阻塞。
 	writeTimeout time.Duration
 
+	// lastHeard 是最近一次收到上游消息（包括通知）的时间，UnixNano。
+	lastHeard atomic.Int64
+
 	failOnce sync.Once
 	// exited 在进程被回收后关闭。
 	exited chan struct{}
@@ -352,15 +395,31 @@ func (p *stdioProc) fail(err error) {
 	})
 }
 
-func (p *stdioProc) waitLoop() {
-	// 管道里的数据读完之后才能 Wait：Wait 会关闭读端。
-	p.readers.Wait()
-	err := p.cmd.Wait()
+// waitLoop 回收进程并读完剩下的输出。主进程退出后最多再等 grace：它拉起的子进程可能还占着管道，
+// 等不到 EOF；到点就杀掉同组的，再关掉读端。
+func (p *stdioProc) waitLoop(grace time.Duration, outputs ...io.Closer) {
 	reason := "exit 0"
-	if err != nil {
+	if err := p.cmd.Wait(); err != nil {
 		reason = err.Error()
 	}
-	p.fail(fmt.Errorf("上游进程已退出（%s）", reason))
+	exited := fmt.Errorf("上游进程已退出（%s）", reason)
+	drained := make(chan struct{})
+	go func() {
+		p.readers.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(grace):
+		p.log.Warn("上游主进程已退出，它的子进程还占着输出管道，一并结束", "upstream", p.name)
+		p.fail(exited)
+		p.kill()
+	}
+	for _, o := range outputs {
+		_ = o.Close()
+	}
+	<-drained
+	p.fail(exited)
 	close(p.exited)
 }
 
@@ -374,7 +433,7 @@ func (p *stdioProc) readLoop(r io.Reader) {
 	}
 	// 无论是 EOF 还是读错误，只要进程还没标记退出，就让在飞请求立即失败，
 	// 并杀掉进程；否则请求会被继续发给一个再也读不到响应的进程。
-	if err := scanner.Err(); err != nil {
+	if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
 		p.log.Warn("读取上游输出失败", "upstream", p.name, "err", err)
 		p.fail(fmt.Errorf("读取上游输出失败: %w", err))
 	} else {
@@ -389,6 +448,7 @@ func (p *stdioProc) handleLine(line []byte) {
 		p.log.Debug("忽略无法解析的上游输出", "upstream", p.name, "err", err)
 		return
 	}
+	p.lastHeard.Store(time.Now().UnixNano())
 	// 上游发来的通知或服务端请求，本客户端不处理。
 	if len(resp.ID) == 0 || resp.Method != "" {
 		return

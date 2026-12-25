@@ -9,9 +9,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -38,13 +40,14 @@ func discardLogger() *slog.Logger {
 func runStdioHelper() {
 	mode := os.Getenv("RB_STDIO_MODE")
 	marker := os.Getenv("RB_STDIO_MARKER")
-	crashOnCall := false
-	if mode == "crash" && marker != "" {
+	first := false // 是不是第一个进程；重启后的进程一切正常
+	if marker != "" {
 		if _, err := os.Stat(marker); err != nil {
 			_ = os.WriteFile(marker, []byte("1"), 0o600)
-			crashOnCall = true
+			first = true
 		}
 	}
+	crashOnCall := first && mode == "crash"
 	if starts := os.Getenv("RB_STDIO_STARTS"); starts != "" {
 		f, err := os.OpenFile(starts, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err == nil {
@@ -139,6 +142,23 @@ func runStdioHelper() {
 			_ = json.Unmarshal(req.Params, &p)
 			if crashOnCall {
 				os.Exit(3)
+			}
+			if first && strings.HasPrefix(mode, "leak") {
+				// 主进程崩了，它拉起的子进程还占着管道；leak-setsid 的那个连进程组都换了。
+				child := exec.Command("sleep", "8")
+				child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+				child.SysProcAttr = &syscall.SysProcAttr{Setsid: mode == "leak-setsid"}
+				_ = child.Start()
+				os.Exit(3)
+			}
+			if first && mode == "hang" {
+				select {} // 进程还在，再也不回应
+			}
+			if mode == "serial" {
+				// 一次只做一件事的上游：干活时连 tools/list 都不回。
+				time.Sleep(600 * time.Millisecond)
+				respond(id, map[string]any{"content": []any{map[string]any{"type": "text", "text": "done"}}})
+				continue
 			}
 			if mode == "exit-after-call" && p.Name == "echo" {
 				// 先写出响应再立刻退出，验证客户端不会丢掉管道里的最后一行。
@@ -644,5 +664,56 @@ func TestStdioStuckProcessKilledAfterWriterLeft(t *testing.T) {
 	case <-p.exited:
 	case <-time.After(3 * time.Second):
 		t.Fatal("超过写入时限后应杀掉进程")
+	}
+}
+
+// 上游卡死后要自己恢复：进程还在但不回应，或主进程崩了、子进程还占着输出管道。
+func TestManagerRestartsWedgedStdioUpstream(t *testing.T) {
+	for _, mode := range []string{"hang", "leak", "leak-setsid"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			starts := filepath.Join(dir, "starts")
+			cfg := stdioConfig(t, mode, map[string]string{"RB_STDIO_MARKER": filepath.Join(dir, "first"), "RB_STDIO_STARTS": starts})
+			cfg.Timeout = 300 * time.Millisecond
+			m := New([]config.Upstream{cfg}, discardLogger())
+			defer m.Close()
+			c := m.order[0].client.(*stdioClient)
+			c.shutdownWait, c.exitGrace = 100*time.Millisecond, 200*time.Millisecond
+			m.Start()
+			if _, err := m.Call(context.Background(), "helper", "echo", nil); err == nil {
+				t.Fatal("卡死时的调用应报错")
+			}
+			begin := time.Now()
+			for {
+				if _, err := m.Call(context.Background(), "helper", "echo", nil); err == nil {
+					break
+				} else if time.Since(begin) > 4*time.Second {
+					t.Fatalf("上游一直没恢复: %v", err)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if raw, _ := os.ReadFile(starts); strings.Count(string(raw), "start") != 2 {
+				t.Errorf("应恰好重启一次: %q", raw)
+			}
+		})
+	}
+}
+
+// 正在忙着执行慢调用、顾不上回 tools/list 的上游不算卡死。
+func TestManagerKeepsBusyStdioUpstream(t *testing.T) {
+	starts := filepath.Join(t.TempDir(), "starts")
+	cfg := stdioConfig(t, "serial", map[string]string{"RB_STDIO_STARTS": starts})
+	cfg.Timeout, cfg.RefreshInterval = 800*time.Millisecond, 20*time.Millisecond
+	m := New([]config.Upstream{cfg}, discardLogger())
+	defer m.Close()
+	m.Start()
+	for range 3 {
+		if _, err := m.Call(context.Background(), "helper", "echo", nil); err != nil {
+			t.Errorf("慢调用应正常完成: %v", err)
+		}
+	}
+	if raw, _ := os.ReadFile(starts); strings.Count(string(raw), "start") != 1 {
+		t.Errorf("忙着的上游不该被重启: %q", raw)
 	}
 }
