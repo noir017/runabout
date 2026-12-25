@@ -77,7 +77,9 @@ type FS interface {
 }
 
 // LocalFS 直接操作本机文件。
-type LocalFS struct{}
+type LocalFS struct {
+	NewFileMode os.FileMode // 新建文件的权限，0 表示 0644
+}
 
 func (LocalFS) Stat(_ context.Context, path string) (FileInfo, error) {
 	lst, err := os.Lstat(path)

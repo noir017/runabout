@@ -416,22 +416,31 @@ func TestRemoteWriteOnSlimSystem(t *testing.T) {
 }
 
 // 有硬链接的文件换不了：换掉之后别的名字下还是旧内容。
-func TestRemoteWriteRefusesHardLink(t *testing.T) {
-	d, dir := newFleetDeps(t, config.Fleet{})
-	f, other := filepath.Join(dir, "f"), filepath.Join(dir, "other")
-	writeTestFile(t, f, "one\n")
-	if err := os.Link(f, other); err != nil {
-		t.Skipf("建不了硬链接: %v", err)
-	}
-	for _, tool := range []string{"edit", "apply_patch"} {
-		out, isErr := changeFile(t, d, tool, "web1", f, "one", "two")
-		if !isErr || !strings.Contains(out, "硬链接") || !strings.Contains(out, "没有改动") {
-			t.Errorf("%s: 应说明有硬链接: %s", tool, out)
+func TestWriteRefusesHardLink(t *testing.T) {
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		f, other := filepath.Join(dir, "f"), filepath.Join(dir, "other")
+		writeTestFile(t, f, "one\n")
+		if err := os.Link(f, other); err != nil {
+			t.Skipf("建不了硬链接: %v", err)
 		}
-		if readFile(t, f) != "one\n" || readFile(t, other) != "one\n" {
-			t.Errorf("%s: 文件不该动", tool)
+		for _, tool := range []string{"edit", "apply_patch"} {
+			out, isErr := changeFile(t, d, tool, target, f, "one", "two")
+			if !isErr || !strings.Contains(out, "硬链接") || !strings.Contains(out, "没有改动") {
+				t.Errorf("%s: 应说明有硬链接: %s", tool, out)
+			}
+			if readFile(t, f) != "one\n" || readFile(t, other) != "one\n" {
+				t.Errorf("%s: 文件不该动", tool)
+			}
 		}
-	}
+		// 改名会让两个名字从此各是各的，同样拒绝；删掉其中一个名字没有问题。
+		out, isErr := applyPatch(t, d, target, "*** Update File: "+f, "*** Move to: "+f+"2", "@@", "-one", "+two")
+		if !isErr || !strings.Contains(out, "硬链接") || exists(f+"2") {
+			t.Errorf("改名也应拒绝: %s", out)
+		}
+		if out, isErr := applyPatch(t, d, target, "*** Delete File: "+f); isErr || readFile(t, other) != "one\n" {
+			t.Errorf("删一个名字应成功: %s", out)
+		}
+	})
 }
 
 // 远端改名之后权限跟着原文件走：脚本仍能执行，0600 的文件不会变成所有人可读。

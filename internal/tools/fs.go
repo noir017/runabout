@@ -3,13 +3,16 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
@@ -334,25 +337,24 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		}
 	}
 
-	existed := false
-	var oldSize int64
-	if st, err := os.Stat(abs); err == nil {
-		existed = true
-		oldSize = st.Size()
-		mode = st.Mode().Perm()
+	unlock, err := t.d.files.lock(cc.Ctx, t.d.fleetOrLocal().LocalName(), abs)
+	if err != nil {
+		return mcp.ToolError("等待 %s 的其它改动时调用已结束，没有改动", abs), nil
 	}
-
-	if a.Append {
-		f, err := os.OpenFile(abs, os.O_APPEND|os.O_CREATE|os.O_WRONLY, mode)
-		if err != nil {
-			return mcp.ToolError("打开 %s 失败: %v", abs, err), nil
-		}
-		defer f.Close()
-		if _, err := f.WriteString(a.Content); err != nil {
-			return mcp.ToolError("追加写入失败: %v", err), nil
-		}
-	} else if err := atomicWrite(abs, []byte(a.Content), mode); err != nil {
-		return mcp.ToolError("写入 %s 失败: %v", abs, err), nil
+	defer unlock()
+	fsys := fleet.LocalFS{NewFileMode: mode}
+	old, err := fsys.ReadFile(cc.Ctx, abs)
+	existed, oldSize := err == nil, int64(len(old))
+	switch content := []byte(a.Content); {
+	case existed && a.Append:
+		err = fsys.Replace(cc.Ctx, abs, old, append(slices.Clone(old), content...))
+	case existed:
+		err = fsys.Replace(cc.Ctx, abs, old, content)
+	case errors.Is(err, os.ErrNotExist):
+		err = fsys.Create(cc.Ctx, abs, content)
+	}
+	if err != nil {
+		return mcp.ToolError("写入 %s 失败：%s", abs, writeFailure(err)), nil
 	}
 
 	action := "创建"
@@ -374,30 +376,4 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		"path": abs, "bytes": len(a.Content), "lines": lines,
 		"existed": existed, "old_size": oldSize, "append": a.Append,
 	}), nil
-}
-
-// atomicWrite 先写同目录临时文件再 rename，避免写坏原文件。
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

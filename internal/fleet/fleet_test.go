@@ -1,11 +1,15 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -623,7 +627,7 @@ func fakeProc(t *testing.T, self, other string) {
 // 单独挂进容器的文件认的是 inode，改名替换后容器里还是旧内容：拒绝，并说出挂在哪。
 func TestReplaceRefusesFileMountedAlone(t *testing.T) {
 	f, _ := newTestFleet(t, config.FleetHost{Name: "web1"})
-	for name, fsys := range map[string]FS{"remote": &RemoteFS{Runner: f, Target: "web1"}} {
+	for name, fsys := range map[string]FS{"local": LocalFS{}, "remote": &RemoteFS{Runner: f, Target: "web1"}} {
 		t.Run(name, func(t *testing.T) {
 			dir, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
@@ -659,5 +663,96 @@ func TestReplaceRefusesFileMountedAlone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 本机改文件之后属主、属组和权限都不变；保不住就拒绝，不悄悄换成自己的。
+func TestLocalReplaceKeepsOwner(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x")
+	groups, _ := os.Getgroups()
+	gid := -1
+	for _, g := range groups {
+		if g != os.Getegid() {
+			gid = g
+		}
+	}
+	if gid < 0 {
+		t.Skip("当前用户没有第二个组")
+	}
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Chown(path, -1, gid), os.Chmod(path, 0o750|os.ModeSetgid)); err != nil {
+		t.Skipf("改不了属组: %v", err)
+	}
+	if err := (LocalFS{}).Replace(context.Background(), path, []byte("old"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := (LocalFS{}).Move(context.Background(), path, path+"2", []byte("new"), []byte("newer")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path + "2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int(st.Sys().(*syscall.Stat_t).Gid); got != gid {
+		t.Errorf("属组从 %d 变成了 %d", gid, got)
+	}
+	if st.Mode() != 0o750|os.ModeSetgid {
+		t.Errorf("权限变成了 %v", st.Mode())
+	}
+
+	if os.Geteuid() == 0 {
+		return
+	}
+	root, err := os.Stat("/etc/passwd")
+	if err != nil {
+		t.Skip(err)
+	}
+	var refused *RefusedError
+	if _, err := stageLike(dir, []byte("x"), root); !errors.As(err, &refused) {
+		t.Errorf("保不住属主时应拒绝，得到 %v", err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 1 {
+		t.Errorf("拒绝时留下了临时文件: %v", es)
+	}
+}
+
+// 本机写到一半写不下去（用限制文件大小代替磁盘满）：原文件不变，不留临时文件。
+// 限制会波及整个进程，所以在子进程里跑。
+func TestLocalWriteWhenDiskFull(t *testing.T) {
+	if os.Getenv("TEST_DISK_FULL") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLocalWriteWhenDiskFull$", "-test.v")
+		cmd.Env = append(os.Environ(), "TEST_DISK_FULL=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	ctx, dir := context.Background(), t.TempDir()
+	path := filepath.Join(dir, "x")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	signal.Ignore(syscall.SIGXFSZ)
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 4096, Max: 4096}); err != nil {
+		t.Skip(err)
+	}
+	big := bytes.Repeat([]byte("x"), 15000)
+	for name, err := range map[string]error{
+		"Replace": LocalFS{}.Replace(ctx, path, []byte("old"), big),
+		"Create":  LocalFS{}.Create(ctx, path+"2", big),
+		"Move":    LocalFS{}.Move(ctx, path, path+"3", []byte("old"), big),
+	} {
+		if err == nil {
+			t.Errorf("%s 应报错", name)
+		}
+	}
+	if data, _ := os.ReadFile(path); string(data) != "old" {
+		t.Errorf("原文件变了，剩 %d 字节", len(data))
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 1 {
+		t.Errorf("留下了别的文件: %v", es)
 	}
 }
