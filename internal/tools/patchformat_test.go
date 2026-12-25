@@ -25,7 +25,7 @@ func TestApplyHunksReportsAllFailures(t *testing.T) {
 		{lines: []hunkLine{{' ', "line 15"}, {'-', "line 16"}, {'+', "line 16 改"}}},
 		{lines: []hunkLine{{' ', "line 20"}, {'-', "wrong 21"}, {' ', "line 22"}}},
 	}
-	got, _, err := applyHunks(original, hunks)
+	got, _, _, err := applyHunks(original, hunks)
 	if err == nil {
 		t.Fatal("有块对不上时应当报错")
 	}
@@ -52,7 +52,7 @@ func TestApplyHunksReportsAllFailures(t *testing.T) {
 
 // TestApplyHunksSingleFailureKeepsFormat 确认只有一个块失败时沿用原来的报错格式。
 func TestApplyHunksSingleFailureKeepsFormat(t *testing.T) {
-	_, _, err := applyHunks(numberedLines(5), []hunk{
+	_, _, _, err := applyHunks(numberedLines(5), []hunk{
 		{lines: []hunkLine{{' ', "line 02"}, {'-', "nope"}}},
 	})
 	if err == nil || !strings.HasPrefix(err.Error(), "第 1 个 @@ 块的上下文在文件里找不到。") {
@@ -66,7 +66,7 @@ func TestApplyHunksCapsDetails(t *testing.T) {
 	for i := 0; i < maxHunkFailureDetails+3; i++ {
 		hunks = append(hunks, hunk{lines: []hunkLine{{'-', fmt.Sprintf("missing %d", i)}}})
 	}
-	_, _, err := applyHunks(numberedLines(5), hunks)
+	_, _, _, err := applyHunks(numberedLines(5), hunks)
 	if err == nil {
 		t.Fatal("应当报错")
 	}

@@ -56,7 +56,7 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 规则：
 - 每行前缀：空格=上下文（保持不变）、"-"=删除、"+"=新增。上下文行必须与文件里现有内容一字不差（含缩进）。
 - 新建较大文件可用 "*** Create File: 路径"（免每行 "+" 前缀，原样写入）；仅允许目标文件不存在时写入，避免误覆盖。
-- @@ 后面可以跟一段就近的代码（如函数签名）帮助定位，也可以留空。
+- @@ 后面可以跟一段就近的代码（如函数签名）帮助定位，也可以留空；留空而上下文能对上好几处时会报错并列出行号，不会猜。
 - 一个 Update File 段落里可以有多个 @@ 块；一个补丁里可以同时改多个文件。
 - 需要重命名：在 Update File 下一行写 *** Move to: 新路径；新路径已有文件时报错。
 - 路径是软链时，删除和重命名只动链接本身，不动它指向的文件。
@@ -109,6 +109,7 @@ type plannedOp struct {
 	added   int
 	removed int
 	notes   []string
+	spans   []lineSpan // 每个差异块改在新内容的哪几行
 }
 
 // fileChange 是一次落盘动作：写一个文件、删一个文件，或者改名（写新的、删旧的）。
@@ -363,18 +364,14 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 		if isBinary([]byte(f.content)) {
 			return fmt.Errorf("%s 是二进制文件，无法用文本补丁修改", abs)
 		}
-		updated, notes, err := applyHunks(f.content, p.op.hunks)
+		updated, spans, notes, err := applyHunks(f.content, p.op.hunks)
 		if err != nil {
 			return err
-		}
-		// 保持原文件"末尾有没有换行"这一特征。
-		if strings.HasSuffix(f.content, "\n") && updated != "" && !strings.HasSuffix(updated, "\n") {
-			updated += "\n"
 		}
 		if updated == f.content && p.dst == nil {
 			notes = append(notes, "套用后内容与原文件完全相同（补丁可能已经生效过一次）")
 		}
-		p.notes = notes
+		p.notes, p.spans = notes, spans
 		p.added, p.removed = countChanges(p.op.hunks)
 		if p.dst == nil {
 			f.content = updated
@@ -484,6 +481,7 @@ func summarize(plans []plannedOp) string {
 		case kindUpdate:
 			fmt.Fprintf(&sb, "\n· 修改 %s（+%d/-%d，%d 个差异块）",
 				p.src.shown, p.added, p.removed, len(p.op.hunks))
+			sb.WriteString("\n  改在" + spanList(p.spans))
 			if p.dst != nil {
 				fmt.Fprintf(&sb, "\n  重命名为 %s", p.dst.shown)
 			}
@@ -494,6 +492,20 @@ func summarize(plans []plannedOp) string {
 	}
 	fmt.Fprintf(&sb, "\n\n合计 +%d/-%d 行。", totalAdd, totalDel)
 	return sb.String()
+}
+
+// spanList 列出各块改动的行号，过多时只列前 20 块。
+func spanList(spans []lineSpan) string {
+	const maxShown = 20
+	parts := make([]string, 0, min(len(spans), maxShown))
+	for _, s := range spans[:min(len(spans), maxShown)] {
+		parts = append(parts, s.String())
+	}
+	out := strings.Join(parts, "、")
+	if len(spans) > maxShown {
+		out += fmt.Sprintf("……共 %d 块", len(spans))
+	}
+	return out
 }
 
 func structuredPlans(target string, plans []plannedOp, dryRun bool) map[string]any {
@@ -508,6 +520,13 @@ func structuredPlans(target string, plans []plannedOp, dryRun bool) map[string]a
 		}
 		if len(p.notes) > 0 {
 			item["notes"] = p.notes
+		}
+		if len(p.spans) > 0 {
+			ranges := make([][2]int, len(p.spans))
+			for i, s := range p.spans {
+				ranges[i] = [2]int{s.start, s.end}
+			}
+			item["changed_lines"] = ranges
 		}
 		items = append(items, item)
 	}
