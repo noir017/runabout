@@ -227,24 +227,20 @@ func builtinCmdRules() []cmdRule {
 		{
 			id:     "mass-kill",
 			reason: "批量杀进程",
-			hint:   "kill -1 / killall5 会把整台机器的进程打光；请指定具体 PID 或进程名",
+			hint:   "kill -9 -1 / killall5 会把整台机器的进程打光；请指定具体 PID 或进程名",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
 				name := c.Name()
 				if name == "killall5" {
 					return ActionDeny, "killall5"
 				}
 				if name == "kill" {
-					targets, _ := c.Targets()
-					for _, t := range targets {
-						if t == "-1" {
-							return ActionDeny, "kill -1（杀掉所有可杀进程）"
-						}
+					// 第一个参数是信号（-1 就是 HUP），之后再出现 -1 才是"所有进程"。
+					args := c.Args()
+					if len(args) > 1 && strings.HasPrefix(args[0], "-") && args[0] != "--" {
+						args = args[1:]
 					}
-					// -9 -1 会被当成选项，单独兜一层。
-					for _, a := range c.Args() {
-						if a == "-1" {
-							return ActionDeny, "kill -1（杀掉所有可杀进程）"
-						}
+					if in("-1", args...) {
+						return ActionDeny, "kill -1（杀掉所有可杀进程）"
 					}
 				}
 				if in(name, "pkill", "killall") {
@@ -318,38 +314,9 @@ func builtinCmdRules() []cmdRule {
 			id:     "read-credentials",
 			reason: "读取凭据类文件",
 			hint: "私钥、云凭据、gh token 一旦进入对话就等于泄露给了模型服务方；" +
-				"如果只是要用密钥（git push、ssh），直接执行命令即可，不需要 cat 出来",
-			match: func(c *Cmd, g *ShellGuard) (Action, string) {
-				// 先检查读重定向（< / <>），无论命令名是什么都不能通过重定向读取敏感文件。
-				for _, r := range c.Redirects {
-					if r.Op != "<" && r.Op != "<>" {
-						continue
-					}
-					if hit, ok := g.matchDenyPath(r.Target); ok {
-						return ActionDeny, "重定向读取 " + r.Target + "（命中 " + hit + "）"
-					}
-					if hit, ok := g.matchSecret(r.Target); ok {
-						return ActionConfirm, "重定向读取 " + r.Target + "（命中 " + hit + "）"
-					}
-				}
-				readers := in(c.Name(), "cat", "bat", "less", "more", "head", "tail", "nl",
-					"base64", "xxd", "od", "strings", "openssl", "gpg", "cp", "scp", "rsync",
-					"tar", "zip", "curl", "wget", "python3", "python",
-					"jq", "awk", "sed", "grep", "rg", "perl", "ruby", "node")
-				if !readers {
-					return ActionAllow, ""
-				}
-				targets, _ := c.Targets()
-				for _, t := range targets {
-					if hit, ok := g.matchDenyPath(t); ok {
-						return ActionDeny, "涉及 " + t + "（命中 " + hit + "）"
-					}
-					if hit, ok := g.matchSecret(t); ok {
-						return ActionConfirm, "涉及 " + t + "（命中 " + hit + "）"
-					}
-				}
-				return ActionAllow, ""
-			},
+				"如果只是要用密钥（git push、ssh），直接执行命令即可，不需要 cat 出来；" +
+				"目录或通配里夹着凭据的，把范围写小到具体文件，公钥（.pub）不受限",
+			match: matchReadCredentials,
 		},
 		{
 			id:     "crontab-wipe",
@@ -531,6 +498,17 @@ func builtinCmdRules() []cmdRule {
 			},
 		},
 		{
+			id:     "wrapper-unknown-option",
+			reason: "前缀命令带了不认识的选项，看不准真正要执行的是哪条命令",
+			hint:   "去掉这个选项，或改用常见写法（如 sudo --user=root）再试",
+			match: func(c *Cmd, g *ShellGuard) (Action, string) {
+				if c.unknownOpt == "" {
+					return ActionAllow, ""
+				}
+				return ActionConfirm, c.unknownOpt
+			},
+		},
+		{
 			id:     "eval-dynamic",
 			reason: "执行内容无法静态确定的动态命令",
 			hint:   "把要执行的命令直接写出来，拦截规则才能真正起作用",
@@ -559,8 +537,8 @@ func builtinCmdRules() []cmdRule {
 					if isBlockDevice(r.Target) {
 						return ActionDeny, "重定向到块设备 " + r.Target
 					}
-					if hit, ok := g.matchDenyPath(r.Target); ok {
-						return ActionDeny, "重定向写入 " + r.Target + "（命中 " + hit + "）"
+					if act, why := g.denied(c, pathWord{r.Target, r.Glob}, false); act != ActionAllow {
+						return act, "重定向写入 " + why
 					}
 					if isCriticalFile(r.Target, g.home) {
 						return ActionConfirm, "重定向覆盖 " + r.Target

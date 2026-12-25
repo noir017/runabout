@@ -7,13 +7,18 @@ package audit
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/mcp"
@@ -33,11 +38,15 @@ type Record struct {
 	Target      string          `json:"target,omitempty"`
 	Args        json.RawMessage `json:"args,omitempty"`
 	ArgsLen     int             `json:"args_len,omitempty"`
-	Decision    string          `json:"decision,omitempty"`
-	RuleID      string          `json:"rule_id,omitempty"`
-	Command     string          `json:"command,omitempty"`
-	Workdir     string          `json:"workdir,omitempty"`
-	ExitCode    *int            `json:"exit_code,omitempty"`
+	// ArgsSHA256 只在 args 超长被截断时有，是完整参数的摘要。
+	ArgsSHA256 string `json:"args_sha256,omitempty"`
+	Decision   string `json:"decision,omitempty"`
+	RuleID     string `json:"rule_id,omitempty"`
+	Command    string `json:"command,omitempty"`
+	// CommandSHA256 在 log_args 关闭时代替 Command。
+	CommandSHA256 string `json:"command_sha256,omitempty"`
+	Workdir       string `json:"workdir,omitempty"`
+	ExitCode      *int   `json:"exit_code,omitempty"`
 	// 以下几项只有执行类工具（shell、query）会填。
 	TimedOut     *bool  `json:"timed_out,omitempty"`
 	Truncated    *bool  `json:"truncated,omitempty"`
@@ -116,14 +125,44 @@ func (l *Logger) ToolCall(p mcp.Principal, session, tool string, args json.RawMe
 		r.ExitCode, r.TimedOut, r.Truncated = extra.ExitCode, extra.TimedOut, extra.Truncated
 		r.Backgrounded, r.ProcessID, r.ClientGone = extra.Backgrounded, extra.ProcessID, extra.ClientGone
 	}
-	if l.cfg.LogArgs && len(args) > 0 {
-		if l.cfg.MaxArgs > 0 && len(args) > l.cfg.MaxArgs {
-			r.Args = json.RawMessage(`"<参数过长，已省略>"`)
-		} else {
-			r.Args = args
-		}
+	switch {
+	case !l.cfg.LogArgs:
+		// 报错的后面几行会带参数片段和命令输出，只留首行。
+		r.Message, _, _ = strings.Cut(errMsg, "\n")
+	case l.cfg.MaxArgs > 0 && len(args) > l.cfg.MaxArgs:
+		r.Args, r.ArgsSHA256 = clipArgs(args, l.cfg.MaxArgs), digest(string(args))
+	case len(args) > 0:
+		r.Args = args
 	}
 	l.Write(r)
+}
+
+// 参数超过 max_args 时留多少：开头和结尾最能说明做了什么。max_args 调小时按 4:1 缩。
+const (
+	keepHead = 2000
+	keepTail = 500
+)
+
+// clipArgs 把超长的参数截成"开头 + 省略说明 + 结尾"，存成一个 JSON 字符串。
+func clipArgs(args json.RawMessage, max int) json.RawMessage {
+	s := string(args)
+	head, start := min(keepHead, max*4/5), len(s)-min(keepTail, max/5)
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	b, err := json.Marshal(fmt.Sprintf("%s…（省略 %d 字节）…%s", s[:head], start-head, s[start:]))
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func digest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 // Policy 记录一次策略判定（拒绝、要求确认、确认通过）。
@@ -133,13 +172,20 @@ func (l *Logger) Policy(p mcp.Principal, session, tool, decision, ruleID, comman
 
 // PolicyTarget 是带目标机器的策略判定，机群模式下用。
 func (l *Logger) PolicyTarget(p mcp.Principal, session, tool, target, decision, ruleID, command, workdir, msg string) {
-	l.Write(Record{
+	r := Record{
 		Event: "policy", User: p.Subject, ClientID: p.ClientID, ClientLabel: p.ClientLabel,
 		AuthMode: p.Method, Session: session, Tool: tool, Target: target, Decision: decision, RuleID: ruleID,
 		Command: command, Workdir: workdir, Message: msg,
-	})
+	}
+	shown := mcp.Truncate(command, 200)
+	if !l.cfg.LogArgs {
+		// msg 里可能带命令片段（query 的拒绝原因），一并不写。
+		r.Command, r.Message, r.CommandSHA256 = "", "", digest(command)
+		shown = "sha256:" + r.CommandSHA256
+	}
+	l.Write(r)
 	l.log.Warn("策略判定", "tool", tool, "target", target, "decision", decision, "rule", ruleID,
-		"user", p.Subject, "command", truncate(command, 200))
+		"user", p.Subject, "command", shown)
 }
 
 // targetFromArgs 从工具参数里取 target，单机模式没有这个字段时返回空。
@@ -157,13 +203,6 @@ func targetFromArgs(args json.RawMessage) string {
 // Auth 记录鉴权相关事件（登录成功/失败、发令牌、动态注册）。
 func (l *Logger) Auth(event, user, clientID, msg string) {
 	l.Write(Record{Event: event, User: user, ClientID: clientID, Message: msg})
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }
 
 // LastToolCalls 扫一遍审计日志，返回每个 OAuth 客户端最近一次工具调用的时间。

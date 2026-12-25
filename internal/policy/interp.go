@@ -332,3 +332,50 @@ func phpReadsStdin(args []string, unres []bool) bool {
 	}
 	return !code
 }
+
+// runsStdinScript 报告命令会不会把标准输入当 shell 脚本执行：不带脚本文件的 sh / bash、
+// 不带 -c 的 su、不带远端命令的 ssh，以及 source /dev/stdin。
+// 与 shellReadsStdin 不同：-c 的代码在参数里，标准输入只是数据，这里不算。
+func runsStdinScript(c *Cmd) bool {
+	argv, unres := c.Effective()
+	if len(argv) == 0 {
+		return false
+	}
+	args := argv[1:]
+	switch baseName(argv[0]) {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+	case "source", ".":
+		return len(args) > 0 && stdinLikePath(args[0])
+	case "su", "ssh":
+		return len(nestedScripts(c)) == 0
+	default:
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case unres[i+1]:
+			return false // bash "$SCRIPT"：带了脚本文件
+		case a == "-":
+			return true
+		case a == "--":
+			return i+1 >= len(args) || stdinLikePath(args[i+1])
+		case a == "--rcfile" || a == "--init-file":
+			i++
+		case strings.HasPrefix(a, "--"):
+		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
+			if strings.Contains(a, "c") {
+				return false
+			}
+			if strings.Contains(a, "s") {
+				return true
+			}
+			if strings.ContainsAny(a, "oO") {
+				i++ // -o 选项名 / -O shopt 名
+			}
+		default:
+			return stdinLikePath(a)
+		}
+	}
+	return true
+}

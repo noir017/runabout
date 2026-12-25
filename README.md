@@ -58,7 +58,7 @@ The default MCP surface is limited to **8 tools**. `servers` is added only when 
 This split is intentional:
 
 - `shell` handles actions that are inherently command-oriented. Output up to `tools.shell.max_output_bytes` (default 16,000 bytes, stdout and stderr combined) is returned as is. Beyond that, the full output automatically spills to a local temporary file under `/tmp/runabout-output/` (capped at `tools.shell.max_spill_bytes`, default 10 MiB; set `0` to disable) and only a head/tail preview of `tools.shell.preview_bytes` (default 8,000) comes back with the file path, so the model can inspect the rest with `read` or `search`. When nothing could be spilled, the head/tail excerpt stays at `max_output_bytes`. When a foreground command hits its timeout, `tools.shell.background_on_timeout` (enabled by default) hands it off to a background job instead of killing it (unless the background slot limit is full) and returns an 8-character hex `process_id` (unique prefixes are accepted). Handed-off jobs are no longer bounded by `max_timeout`, just like `run_in_background=true`. When the caller also has a service that runs a command in the background and wakes it when it ends, `tools.shell.long_job_hint` names it in one sentence: the `shell` description's advice on long commands, and the results of a background start or a hand-off, then point there, leaving `run_in_background` for output watched within the turn.
-- `shell_output` + `shell_kill` complete the lifecycle for long-running commands. When `only_new=true` is passed to `shell_output` with `wait_ms`, it returns early as soon as new output arrives (after a brief settle window) instead of waiting out the full duration.
+- `shell_output` + `shell_kill` complete the lifecycle for long-running commands. When `only_new=true` is passed to `shell_output` with `wait_ms`, it returns early as soon as new output arrives (after a brief settle window) instead of waiting out the full duration. Both only see jobs on hosts the credential may access (`allowed_targets`).
 - `read` + `edit` / `apply_patch` provide a safer file-editing workflow than an unrestricted file writer. `edit` is the format most non-OpenAI models are trained on; `apply_patch` covers multi-place, multi-file, rename, and delete changes atomically.
 - `search` + `glob` give the agent codebase navigation without adding separate directory/listing tools.
 
@@ -168,7 +168,7 @@ project_mcp:
 - `.mcp.json` is looked up from `workdir` upwards, stopping at the git root or the allowed root; symlinks must still resolve inside an allowed root. Only files on runabout's own machine are read, so the tool refuses callers that may not use the local target (`expose_local: false` or a target allowlist without it).
 - Streamable HTTP (with `headers`) and stdio (`command`/`args`/`env`/`cwd`) are supported. `${VAR}` and `${VAR:-default}` are expanded from runabout's environment, except variables matching `tools.shell.env_strip_prefixes`.
 - Connections are cached per `.mcp.json` content; editing the file rebuilds them on the next call, so rotating a token needs no restart.
-- Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited.
+- Before a stdio server starts, its command line goes through the same shell policy: deny-level rules refuse it, confirm-level rules return a one-time `confirm_token` that must be sent back with the identical request. `env` is neither inspected nor audited, but changing it invalidates the token.
 - Tokens stay in runabout's memory; `servers` shows only names, transports, and redacted URLs.
 
 ## Security model
@@ -182,8 +182,8 @@ Security comes from seven layers:
 3. **Process identity & OS/container permissions** — commands run as the Unix user running runabout; OS and container boundaries remain the final enforcement layer.
 4. **Shell policy** — denies dangerous command patterns or requires explicit confirmation before execution.
 5. **Path guards** — denies reads/writes to sensitive paths for file tools (remote paths are matched literally). `server.data_dir`, the config file with its backups (`<config>.*`, `<config>~`) and `.env*` next to it are always included.
-6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time, scoped token before a risky action.
-7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection.
+6. **Confirmation tokens** — allows an agent to pause and obtain approval via a one-time token before a risky action. The token is bound to that exact call: command, working directory, target, `env`, and `stdin`.
+7. **Audit logging** — records tool calls and policy decisions as JSONL for later inspection. Arguments longer than `audit.max_args` keep their head, tail, and a SHA-256 of the whole; with `audit.log_args: false` no command text is written, only its length, its SHA-256 in policy records, and the first line of errors.
 
 Upstream passthrough adds three boundaries to be aware of:
 

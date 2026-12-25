@@ -71,15 +71,21 @@ RM=rm; $RM -rf /              # 动态命令名
 1. **解析**（`shellparse.go`）：用 `mvdan.cc/sh/v3/syntax` 解析成 AST，遍历所有 `Stmt`，
    把每条简单命令还原成 `Argv []string` + `Unresolved []bool`。
    - 词还原时展开单双引号，`$HOME` 和 `~` 会被真实展开（直接影响"是不是在删家目录"的判定）；
-     其他变量与命令替换标记为 unresolved。
-   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs` 这类不改变语义的包装。
-   - 递归解析 `bash -c "…"` 和 `ssh host "…"` 里的内层脚本（深度上限 3），一层引号不能当护身符。
+     其他变量与命令替换标记为 unresolved。花括号先展开、反斜杠先还原，和 bash 真正执行的 argv 一致；
+     展开结果太多（`{1..100000}`）或写法看不准的，整个词按 unresolved 算。
+   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs`/`busybox` 这类不改变语义的前缀命令。
+     它们各自哪些选项带值，统一写在 `wrappers.go` 的 `wrapperSpecs` 表里，剥的时候连值一起跳过
+     （`sudo -u root rm` 里的 `root` 不是命令）；遇到表里没有的选项就说不准命令从哪开始，要求确认
+     （`wrapper-unknown-option` 规则）。加一个前缀命令只要在表里加一行。
+   - 递归解析 `bash -c "…"`、`su -c "…"`、`env -S "…"` 和 `ssh host "…"` 里的内层脚本（深度上限 3），
+     一层引号不能当护身符。`docker exec`（含 podman、compose）和 `chroot` 里的命令也照样检查，
+     但那里的路径不是宿主机的，deny 一律降成 confirm。
    - 管道单独建视图，供"下载后直接喂给解释器"这类跨命令规则使用。
 2. **风险分级**（`risk.go`）：`classifyPath` 把路径映射到 allow/confirm/deny。
    阶梯是：根目录、家目录、`/etc` `/usr` `/boot` 等关键目录 → deny；关键目录的子目录、
    任意一级绝对路径、`/home/别人`、裸 `*`、`.` → confirm；项目内的具体路径 → allow。
    路径先 `filepath.Clean`，所以 `$HOME/..` 会被识别成 `/home`。
-3. **规则**（`shellrules.go`）：24 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
+3. **规则**（`shellrules.go`）：25 条内置规则，分单命令 / 管道 / 原文三类。原文规则用来兜住
    AST 不好表达的模式（fork bomb），以及**语法解析失败时的降级**——解析不了又含破坏性关键词，
    宁可要人确认也不闭眼执行。
 4. **裁决**（`guard.go`）：取所有 finding 里最严格的动作，配置可按 id 关闭规则或把 deny 降级为 confirm。
@@ -89,9 +95,13 @@ RM=rm; $RM -rf /              # 动态命令名
 拦得太狠，助理就没用了：运维本来就要重启服务、清日志、改防火墙。所以只有"没有任何正当用途"的
 才 deny（`rm -rf /`、抹盘、fork bomb），其余给一次确认机会。
 
-确认令牌（`confirm.go`）绑定 `sha256(工具名 + 命令原文 + 工作目录)`：
-一次性、限时 5 分钟、命令改一个字符就失效。这样模型没法"拿着上次的令牌去执行另一条命令"——
-e2e 测试里专门验了这一条。
+确认令牌（`confirm.go`）绑定 `sha256(工具名 + 机器 + 命令原文 + 工作目录 + stdin + env)`：
+一次性、限时 5 分钟、任何一样改一个字符就失效。这样模型没法"拿着上次的令牌去执行另一条命令"——
+e2e 测试里专门验了这一条。只绑命令不够：`rm -rf "$DIR"/` 换个 env 删的就是另一个目录，
+所以确认提示里也会列出命令引用到的 env 值。
+
+`stdin` 会被当脚本执行时（`bash`、`sh -s`、`ssh host bash`），内容和命令一样过规则；
+带了脚本文件或 `-c` 时它只是数据，不检查。
 
 工具描述里还写明了一句给模型的行为要求：**收到 confirm_token 时应先向用户说明后果、得到同意再重发，
 不要自己替用户确认**。这是提示层面的约束，不是强制的，但配合审计日志够用。
@@ -102,6 +112,9 @@ e2e 测试里专门验了这一条。
   "证明不了安全"的情况归到 confirm（`eval-dynamic` 规则），而不是假装安全。
 - `$'...'`（ANSI-C 转义）在共享解析器里不解码，`shellrules` 只能按原始文本匹配，真实路径以
   bash 解码结果为准；这是 shell 规则的已知边界。query 直接拒绝这类词。
+- 凭据判定看不到运行时才有的路径：`cat "$f"`、`xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
+  远端的软链接，以及 `tar c ~`、`grep -r x ~` 这种从更上层目录扫下来的。
+- 只剥 `wrapperSpecs` 表里的前缀命令：`flock`、`watch`、`nsenter`、`systemd-run`、`docker run` 之类后面跟的命令看不到。
 - 拿到 shell 的人可以写个脚本文件再执行，脚本内容不过规则。这不是漏洞而是设计：
   shell 按需求就是完整权限，拦截层的目标是**挡住误操作和顺手的灾难**，
   不是防御一个存心搞破坏的对手。真要防后者，需要的是容器隔离和只读挂载，不是命令过滤。
@@ -111,7 +124,15 @@ e2e 测试里专门验了这一条。
 - **路径黑名单只作用于文件工具**，不作用于 shell。原因：shell 明确要完整权限，
   而文件工具是模型最常"顺手"调用的东西，凭据文件（私钥、云 token）一旦被 `read` 出来就进了对话历史，
   等于泄露给模型服务方。所以 `**/.ssh/id_*`、`**/.aws/credentials`、`**/.config/gh/hosts.yml`
-  这些默认禁读；shell 里 `cat` 它们则是 confirm 级——因为 `git push`（用密钥但不打印）必须放行。
+  这些默认禁读；shell 里读它们则是 confirm 级——因为 `git push`（用密钥但不打印）必须放行。
+- **shell 读凭据的判定**（`credentials.go`，`read-credentials` 规则）：名单是反过来的，只有知道不输出内容的
+  命令（`ls`、`stat`、`chmod`、`ssh`、`git` 等）不管，其余命令的参数碰到凭据路径就确认。
+  - 相对路径按工作目录和脚本里 `cd` 过的目录都比一遍；本机执行时再解一次软链接，和 `read` 一致。
+  - 通配（`cat ~/.ssh/*`）不展开，只看写法有没有可能碰到；递归读（`grep -r`、`tar c`、`cp -r`、`rsync -a` 等）
+    的目录参数若是专门放凭据的目录（`~/.ssh`、`~/.aws`）也确认。`/etc` 和家目录不算，否则
+    `grep -r xxx /etc` 也要确认。
+  - 只是拿去用的不管：`scp -i`、`--private-key`、`--kubeconfig`；公钥 `*.pub` 不管。
+  - `deny_paths` 走同一套判定：读、写、删都直接拒绝；只是可能碰到、或命令不认识的，要求确认。
 - **软链接逃逸**：本机 `Resolve` 会对路径中已存在的部分做 `EvalSymlinks`，保留不存在的尾部，
   所以 `/tmp/x -> /etc/shadow` 挡得住。匹配时同时用解析后路径和原始输入比一遍。
   远端路径按字面匹配，不解析符号链接（见"机群"一节的已知边界）。
@@ -230,7 +251,11 @@ cut、tr、dig、realpath、readlink、dirname、basename、logread。
 
 - 选项走允许列表：长选项按完整名字精确匹配（`--out=` 不会被当成 `--output`），短选项按字母判定；
   带值的选项会跳过下一个 token，所以 `journalctl --since '-1 hour'`、`date -d '-1 day'` 可用。
-  find 的谓词单独按允许列表判定。
+  find 的谓词单独按允许列表判定。哪些选项带值只在 `cmdSpec` 里写一份，校验选项、找
+  systemctl / docker 的动词、检查选项值里的凭据路径都从它走，否则 `systemctl --message show stop x`
+  会把 `show` 当成动词。
+- 判定用的是还原后的 argv：`find . \-delete`、`sort {-o,out} in` 里的转义和花括号先按 bash 的规则还原，
+  再查选项；`find . \( … \)`、`'*.{a,b}'` 照常可用。
 - 命令名前缀只允许不带选项的 sudo（`sudo ls`）；env、timeout、nice、command、xargs、nohup 等包装
   一律拒绝。命令名带 `/`、带变量赋值前缀（`PATH=... ls`、`LD_PRELOAD=... ls`）、带 `~user/...`
   这类 ExpandHome 不处理的写法，也一律拒绝。
@@ -256,6 +281,8 @@ HTTP 调用有超时，但编译、备份、压测动辄几分钟。所以 `shel
 返回进程 id，再用 `shell_output`（支持 `only_new` 增量读、`wait_ms` 先等再读）和 `shell_kill` 收尾。
 `only_new` 时 `wait_ms` 不必等满：有了新输出、约 1 秒内不再增加（输出不停时最多再攒 5 秒）就返回，
 agent 用很长的 `wait_ms` 轮询也能及时看到进展。
+后台任务按机器归属：凭据配了 `allowed_targets` 时，只能查、读、杀白名单内机器上的任务，
+别的任务的 id 与不存在的 id 得到同样的回答；同一白名单内的不同会话可以接着读。
 
 两个细节：
 
@@ -321,6 +348,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - `internal/policy/guard_test.go`：**40+ 条"必须放行"的日常命令**（`rm -rf ./node_modules`、
   `git reset --hard`、`docker compose up`、`chmod -R 755 ./public`、`dd of=/tmp/swapfile`……）
   和成组的"必须拦下"用例，外加专门的绕过尝试（`nohup sudo`、`sh -c` 嵌套、复合语句、`$HOME` 展开）。
+  `everyday_test.go` 另有上百条日常命令的判定对照，改规则前后必须一致。
   这两类用例同等重要：**误拦一条常用命令，助理就变得难用**。
 - `internal/policy/readonly_test.go`：成组的 query 放行/拒绝用例，覆盖白名单、写重定向、命令替换、
   子命令级拦截（systemctl/docker/ip/find/journalctl）和"不能借 query 读私钥"。
@@ -381,7 +409,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **workdir**：每台机器可以配 `fleet.hosts[].workdir`，作为 shell 和文件工具相对路径的基准；不配就是远端登录用户的家目录，shell 不会 cd 到本机的 `default_workdir`。
 - **`servers`**：总览并行探测，单台超时 `fleet.probe_timeout`，结果缓存 30 秒。`approval: true` 的机器只有 `approval_check` 退出 0 才探测，否则跳过探测并显示"未探测"；没配 `approval_check` 就不探测。runabout 不实现审批，审批仍然是容器里那条会阻塞的 ssh。
 - **文件工具**：通过 `FS`（Stat / ReadFile / WriteFile / Remove）操作目标机器，远端实现经 Runner 执行 `stat`/`cat`。图片字节拿回来后走同一个 `imageResult`，本机和远端没有分叉。
-- **确认令牌**：指纹是 `Fingerprint("shell", target, command, workdir)`，本机签发的令牌不能拿到别的机器上用；审计记录带 `target`。
+- **确认令牌**：指纹里含 `target`（见第 4 节），本机签发的令牌不能拿到别的机器上用；审计记录带 `target`。
 
 ### 已知边界
 

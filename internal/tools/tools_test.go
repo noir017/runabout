@@ -739,3 +739,141 @@ func TestShellOutputOnlyNewReturnsEarly(t *testing.T) {
 		t.Errorf("不带 only_new 应照旧等满 wait_ms，只等了 %s", took)
 	}
 }
+
+// 判定要带上工作目录：把 workdir 设成 .ssh 再读相对路径，和写全路径一样要确认；
+// query 不能靠同样的办法读出来。
+func TestShellCredentialsUseWorkdir(t *testing.T) {
+	d, dir := newTestDeps(t)
+	ssh := filepath.Join(dir, ".ssh")
+	if err := os.MkdirAll(ssh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ssh, "id_test"), []byte("KEY-MATERIAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ssh, "id_test"), filepath.Join(dir, "notes.txt")); err != nil {
+		t.Skipf("无法创建符号链接: %v", err)
+	}
+	for _, args := range []map[string]any{
+		{"command": "cat id_test", "workdir": ssh},
+		{"command": "cat id_test", "workdir": ".ssh"},
+		{"command": "cat notes.txt"},
+	} {
+		out, isErr := call(t, &shellTool{d: d}, args)
+		if !isErr || strings.Contains(out, "KEY-MATERIAL") || !strings.Contains(out, "confirm_token") {
+			t.Errorf("shell %v 应要求确认:\n%s", args, out)
+		}
+		out, isErr = call(t, &queryTool{d: d}, args)
+		if !isErr || strings.Contains(out, "KEY-MATERIAL") {
+			t.Errorf("query %v 应拒绝:\n%s", args, out)
+		}
+	}
+}
+
+// 确认令牌绑定 env 和 stdin：确认的是哪一次，执行的就只能是哪一次。
+func TestConfirmTokenBindsEnvAndStdin(t *testing.T) {
+	d, dir := newTestDeps(t)
+	sh := &shellTool{d: d}
+	mk := func(name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	tokenOf := func(args map[string]any) (string, string) {
+		t.Helper()
+		out, isErr := call(t, sh, args)
+		m := regexp.MustCompile(`confirm_token = (\S+)`).FindStringSubmatch(out)
+		if !isErr || m == nil {
+			t.Fatalf("%v 应要求确认:\n%s", args, out)
+		}
+		return m[1], out
+	}
+	with := func(args map[string]any, kv ...any) map[string]any {
+		cp := map[string]any{}
+		for k, v := range args {
+			cp[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			cp[kv[i].(string)] = kv[i+1]
+		}
+		return cp
+	}
+
+	// env：拿 DIR=e1 的令牌去删 e2。
+	e1, e2 := mk("e1"), mk("e2")
+	base := map[string]any{"command": `rm -rf "$DIR"/`, "env": map[string]string{"DIR": e1, "OTHER": "没用到"}}
+	tok, prompt := tokenOf(base)
+	if !strings.Contains(prompt, "DIR="+e1) || strings.Contains(prompt, "没用到") {
+		t.Errorf("确认提示应列出命令引用到的 env 值，且只列引用到的:\n%s", prompt)
+	}
+	out, isErr := call(t, sh, with(base, "env", map[string]string{"DIR": e2, "OTHER": "没用到"}, "confirm_token", tok))
+	if !isErr || !strings.Contains(out, "不匹配") || !exists(e1) || !exists(e2) {
+		t.Fatalf("换了 env 的令牌不应通过（e1=%v e2=%v）:\n%s", exists(e1), exists(e2), out)
+	}
+	tok, _ = tokenOf(base)
+	if out, isErr = call(t, sh, with(base, "confirm_token", tok)); isErr || exists(e1) || !exists(e2) {
+		t.Fatalf("env 相同应能执行，且只删 e1:\n%s", out)
+	}
+
+	// stdin：确认的是一份脚本，不能换成另一份执行。
+	s1, s2 := mk("s1"), mk("s2")
+	script := map[string]any{"command": "bash", "stdin": "cd " + s1 + " && rm -rf ../s1/ ./*"}
+	tok, _ = tokenOf(script)
+	if out, isErr = call(t, sh, with(script, "stdin", "rm -rf "+s2, "confirm_token", tok)); !isErr || !exists(s2) {
+		t.Fatalf("换了 stdin 的令牌不应通过:\n%s", out)
+	}
+	tok, _ = tokenOf(script)
+	if out, isErr = call(t, sh, with(script, "confirm_token", tok)); isErr || exists(s1) {
+		t.Fatalf("stdin 相同应能执行:\n%s", out)
+	}
+
+	// 不传 env 和传空 env 是一回事。
+	mk("sub/x")
+	plain := map[string]any{"command": "rm -rf *", "workdir": filepath.Join(dir, "sub")}
+	tok, _ = tokenOf(plain)
+	if out, isErr = call(t, sh, with(plain, "env", map[string]string{}, "confirm_token", tok)); isErr {
+		t.Fatalf("空 env 与不传 env 应等价:\n%s", out)
+	}
+}
+
+// log_args: false 时，经由真实分发路径的各种失败都不该把命令写进审计：
+// 命令非零退出、策略拦截、query 拒绝、参数格式错误。
+func TestAuditHidesCommandsWhenLogArgsOff(t *testing.T) {
+	d, dir := newTestDeps(t)
+	file := filepath.Join(dir, "audit.jsonl")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	aud, err := audit.New(config.Audit{Enabled: true, File: file, LogArgs: false}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aud.Close()
+	d.Audit = aud
+	s := mcp.NewServer(mcp.Implementation{Name: "t"}, nil, log)
+	s.SetAuditor(aud)
+	s.Register(&shellTool{d: d}, &queryTool{d: d})
+	for _, params := range []string{
+		`{"name":"shell","arguments":{"command":"echo MARKER-1 >&2; exit 3"}}`,
+		`{"name":"shell","arguments":{"command":"rm -rf /etc/MARKER-2"}}`,
+		`{"name":"shell","arguments":{"command":"rm -rf / MARKER-3"}}`,
+		`{"name":"shell","arguments":{"command":"echo MARKER-4","timeout_ms":{}}}`,
+		`{"name":"query","arguments":{"command":"MARKER-5 $X"}}`,
+		`{"name":"query","arguments":{"command":"cat \"$MARKER-6\""}}`,
+	} {
+		s.Dispatch(context.Background(), "sess", mcp.ProtocolLatest, &mcp.Message{
+			JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: json.RawMessage(params),
+		})
+	}
+	got := readFile(t, file)
+	if n := strings.Count(got, `"event":"tool_call"`); n != 6 {
+		t.Fatalf("应有 6 条调用记录，得到 %d:\n%s", n, got)
+	}
+	if strings.Contains(got, "MARKER") {
+		t.Errorf("审计里不该出现命令原文或输出:\n%s", got)
+	}
+	if !strings.Contains(got, `"rule_id":"rm-recursive"`) || !strings.Contains(got, `"exit_code":3`) {
+		t.Errorf("规则 id 和退出码仍应留下:\n%s", got)
+	}
+}

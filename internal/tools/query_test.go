@@ -163,3 +163,31 @@ func hasTool(hs []mcp.Handler, name string) bool {
 	}
 	return false
 }
+
+// 被转义、花括号藏起来的 -delete / -o 真的跑一遍，确认文件没动。
+func TestQueryDisguisedWritesDoNotRun(t *testing.T) {
+	d, dir := newTestDeps(t)
+	victim, in := filepath.Join(dir, "sub", "victim"), filepath.Join(dir, "in")
+	if err := os.MkdirAll(filepath.Dir(victim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{victim, in} {
+		if err := os.WriteFile(p, []byte("b\na\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cmd := range []string{
+		`find sub \-delete`, "find sub {-delete,-print}",
+		`sort \-o out in`, "sort {-o,out} in",
+	} {
+		if out, isErr := call(t, &queryTool{d: d}, map[string]any{"command": cmd}); !isErr {
+			t.Errorf("%q 应被拒绝:\n%s", cmd, out)
+		}
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Errorf("文件不该被删: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out")); !os.IsNotExist(err) {
+		t.Error("不该写出文件")
+	}
+}

@@ -34,9 +34,10 @@
   - 为什么：连接错误只靠 stderr 子串判断，`"Connection "` 会命中会话中途断开时的「Connection to X closed by remote host」，于是返回「连不上」并丢掉已收到的 stdout；频率低，但会误导调用方
   - 出处：internal/fleet/ssh.go:96-97/118，internal/tools/shell.go:286
 
-- [ ] 审计日志按大小轮转；两份 truncate 合成按 rune 截断的共用函数
-  - 为什么：audit.jsonl 只用 O_APPEND 打开，不轮转；按字节截断切坏中文，177 条含 U+FFFD 的错误记录里有 175 条乱码正好出在截断处
-  - 出处：internal/audit/audit.go:66/158，internal/mcp/server.go:333
+- [ ] 审计日志按大小轮转
+  - 为什么：audit.jsonl 只用 O_APPEND 打开，不轮转
+  - 出处：internal/audit/audit.go 的 New
+  - 同条里的「截断按 rune」已完成：共用 internal/mcp/util.go 的 Truncate
 
 - [ ] 审计关联会话：先查客户端有没有在 `_meta` 或请求头里带会话标识，再定方案
   - 为什么：同一客户端同时开多个会话时，审计分不清是哪个；clientInfo/UA 只能区分客户端，MCP session 又太碎（一天半 503 个）

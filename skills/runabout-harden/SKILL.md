@@ -122,8 +122,9 @@ policy:
 
 - **shell 工具不受 `write_deny_paths` / `read_deny_paths` 约束**，它只走 shell 规则。
   想挡住某类文件操作，文件工具和 shell 规则两边都要写。
-- 加自己的机密路径到 `read_deny_paths`（例如 `~/.config/rclone/rclone.conf`、
-  应用的 `.env`），它同时会让 shell 里的 `cat`/`base64` 之类需要二次确认。
+- 加自己的机密路径用 `deny_paths`（例如 `~/.config/rclone/rclone.conf`、应用的 `.env`）：
+  文件工具和 shell 里读、写、删它都会被拒绝。`read_deny_paths` / `write_deny_paths` 一写就
+  整体替换默认值，除非把默认值也抄全，否则别动。
 - 想缩小工具面直接下线工具：`tools.disabled: ["edit"]`（只留 `apply_patch` 改文件）。
 
 ## 审计
@@ -137,7 +138,7 @@ audit:
   max_args: 4000
 ```
 
-`log_args: false` 只记长度，隐私更好但排查会难很多。审计日志会记下每次工具调用、
+`log_args: false` 不写命令原文（只留长度、策略记录里的命令 sha256、报错首行），隐私更好但排查会难很多。审计日志会记下每次工具调用、
 每次策略拦截、每次二次确认 —— 它是事后复盘唯一的依据，别关。
 定期把它转走（logrotate 或同步到别处），本地留着的那份 agent 有 shell 就能改。
 

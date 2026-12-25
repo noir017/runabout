@@ -242,3 +242,119 @@ func TestReadOnlyRejects(t *testing.T) {
 		}
 	}
 }
+
+// TestReadOnlyRejectsDisguisedOptions 确认借转义、花括号、带值选项藏起来的写操作照样被拒绝。
+func TestReadOnlyRejectsDisguisedOptions(t *testing.T) {
+	for _, cmd := range []string{
+		// 反斜杠还原后是选项
+		`find /tmp/d \-delete`,
+		`find /tmp/d -\delete`,
+		`find /tmp/d -name x \-exec rm {} +`,
+		`sort \-o /tmp/out /tmp/in`,
+		`sort -\o /tmp/out /tmp/in`,
+		`rg \--pre 'rm x' foo`,
+		`hostname \newname`,
+		// 花括号展开后是选项
+		"find /tmp/d {-delete,-print}",
+		"sort {-o,/tmp/out} /tmp/in",
+		"sort -{o,u} /tmp/in",
+		"find /tmp/d -name {x,-delete}",
+		"ls /tmp/x{1..100000}", // 展开太多，看不准
+		// 选项吃掉一个像动词的值，真正的动词在后面
+		"systemctl --message show stop nginx",
+		"systemctl -P show stop nginx",
+		"systemctl --what show stop nginx",
+		"systemctl --legend show stop nginx",
+		"systemctl --check-inhibitors show stop nginx",
+		"docker --context ps rm app",
+		"docker -c ps rm app",
+		"docker compose --context ps down",
+		"docker compose -f ps down",
+		"docker compose -p ps down",
+		"docker compose --profile ps down",
+		// journalctl 的 -n / --lines 不会吃掉后面的选项
+		"journalctl -n --rotate",
+		"journalctl -n --vacuum-time=1s",
+		"journalctl --lines --rotate",
+		// OpenWrt 的 logread：-F 写文件，-r 把日志发到远端，-p 写 pid 文件
+		"logread -F /tmp/out",
+		"logread -f -F /tmp/out",
+		"logread -r 192.0.2.1 514",
+		"logread -p /tmp/pid",
+		"logread -S 100",
+		"logread -h name",
+		"logread -P prefix",
+	} {
+		if err := CheckReadOnly(cmd); err == nil {
+			t.Errorf("本应拒绝却放行: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`grep "a\|b" notes.txt`,
+		`grep 'a\|b' notes.txt`,
+		`grep a\|b notes.txt`,
+		"find . -name '*.{a,b}'",
+		`find . \( -name '*.go' -o -name '*.md' \) -print`,
+		`ls ./My\ Documents`,
+		"ls ./{conf,logs}",
+		"cat /var/log/app.{1..3}.log",
+		"systemctl -p ActiveState show nginx",
+		"systemctl -P ActiveState show nginx",
+		"systemctl -t service --state failed list-units",
+		"systemctl -H web1 status nginx",
+		"systemctl --lines 5 status nginx",
+		"docker -c prod ps",
+		"docker --log-level error logs -f app",
+		"docker ps -f name=web",
+		"docker compose -f a.yml -p app ps",
+		"docker compose --profile dev logs --tail 5 web",
+		"journalctl -n 50 -u nginx",
+		"journalctl -n50",
+		"journalctl -u nginx -n",
+		"journalctl --lines 20 -o short-iso",
+		"logread -l 20 -e sshd",
+		"logread -f",
+		"date -r /etc/hosts +%F",
+		"date -u -d '2026-01-01 00:00' +%s",
+	} {
+		if err := CheckReadOnly(cmd); err != nil {
+			t.Errorf("本应放行: %q\n  %v", cmd, err)
+		}
+	}
+}
+
+// TestReadOnlyCredentialVariants 确认 query 读不到凭据，不管路径写在哪个位置。
+func TestReadOnlyCredentialVariants(t *testing.T) {
+	g := newTestGuard(t)
+	for _, req := range []ShellRequest{
+		{Command: "date --file=/home/u/.ssh/id_rsa"},
+		{Command: "date -f/home/u/.ssh/id_rsa"},
+		{Command: "date -fid_rsa", Workdir: "/home/u/.ssh"},
+		{Command: "date --file=id_rsa", Workdir: "/home/u/.ssh"},
+		{Command: "grep --file=/home/u/.ssh/id_rsa notes.txt"},
+		{Command: "grep -fid_rsa notes.txt", Workdir: "/home/u/.ssh"},
+		{Command: "sort --files0-from=/etc/shadow"},
+		{Command: "cat ~/.ssh/*"},
+		{Command: "cat id_rsa", Workdir: "/home/u/.ssh"},
+		{Command: "grep -r . ~/.ssh"},
+		{Command: "rg KEY", Workdir: "~/.ssh"},
+		{Command: "ls ~/.ssh/id_rsa"},
+	} {
+		if err := g.CheckReadOnlyRequest(req); err == nil {
+			t.Errorf("本应拒绝却放行: %+v", req)
+		}
+	}
+	for _, req := range []ShellRequest{
+		{Command: "ls -la ~/.ssh"},
+		{Command: "ls ~/.ssh/*"},
+		{Command: "cat ~/.ssh/id_ed25519.pub"},
+		{Command: "ls -la", Workdir: "~/.ssh"},
+		{Command: "grep -rn listen /etc"},
+		{Command: "date -r notes.txt", Workdir: "/srv/app"},
+		{Command: "grep -rn --exclude=.netrc --exclude-dir .git foo .", Workdir: "/srv/app"},
+	} {
+		if err := g.CheckReadOnlyRequest(req); err != nil {
+			t.Errorf("本应放行: %+v\n  %v", req, err)
+		}
+	}
+}

@@ -291,7 +291,7 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 	if err != nil {
 		errMsg = err.Error()
 	} else if res != nil && res.IsError && len(res.Content) > 0 {
-		errMsg = truncate(res.Content[0].Text, 300)
+		errMsg = Truncate(res.Content[0].Text, 300)
 	}
 	isErr := err != nil || (res != nil && res.IsError)
 	var extra *CallAudit
@@ -335,11 +335,4 @@ func asRPCError(err error, out **RPCError) bool {
 		return true
 	}
 	return false
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

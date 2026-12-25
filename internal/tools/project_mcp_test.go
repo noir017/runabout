@@ -189,4 +189,24 @@ func TestProjectMCPStdioLaunchFollowsShellPolicy(t *testing.T) {
 	if strings.Contains(out, "confirm_token =") || strings.Contains(out, "二次确认失败") {
 		t.Fatalf("带有效令牌应放行启动，得到：%s", out)
 	}
+
+	// 拿到令牌之后改了 .mcp.json 的 env：启动的已经不是确认过的那个，令牌作废；env 的值不出现在提示里。
+	setEnv := func(v string) {
+		body, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"srv": map[string]any{
+			"command": "cat", "args": []string{filepath.Join(home, ".ssh", "id_rbtest_nonexistent")},
+			"env": map[string]string{"LD_PRELOAD": v}}}})
+		if err := os.WriteFile(filepath.Join(confirmProj, ".mcp.json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setEnv("value-one")
+	out = call(map[string]any{"action": "list", "workdir": confirmProj, "server": "srv"})
+	if m = regexp.MustCompile(`confirm_token = (\S+)`).FindStringSubmatch(out); m == nil || strings.Contains(out, "value-one") {
+		t.Fatalf("应要求二次确认且不带出 env 的值，得到：%s", out)
+	}
+	setEnv("value-two")
+	out = call(map[string]any{"action": "list", "workdir": confirmProj, "server": "srv", "confirm_token": m[1]})
+	if !strings.Contains(out, "二次确认失败") {
+		t.Fatalf("env 变了令牌应作废，得到：%s", out)
+	}
 }

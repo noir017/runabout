@@ -11,8 +11,8 @@ import (
 // ConfirmStore 保管危险操作的一次性确认令牌。
 //
 // ChatGPT 侧不支持 MCP elicitation，没法弹确认框，所以做法是：命中 confirm
-// 级规则时返回一个绑定到"这条具体命令"的令牌，agent 带着令牌重发同一条命令
-// 才会真正执行。令牌一次性、限时、且与命令指纹强绑定，换命令不复用。
+// 级规则时返回一个绑定到"这次具体执行"的令牌，agent 带着令牌原样重发才会真正执行。
+// 令牌一次性、限时、且与指纹强绑定：命令、工作目录、机器、env、stdin 换一样都不能复用。
 type ConfirmStore struct {
 	ttl time.Duration
 
@@ -64,7 +64,7 @@ func (s *ConfirmStore) Redeem(token, fingerprint, subject string) error {
 	}
 	if p.fingerprint != fingerprint {
 		return fmt.Errorf("confirm_token 与当前命令不匹配：令牌只对签发它的那条命令有效，" +
-			"命令内容或工作目录有任何改动都需要重新确认")
+			"命令、工作目录、目标机器、env 或 stdin 有任何改动都需要重新确认")
 	}
 	if p.subject != "" && subject != "" && p.subject != subject {
 		return fmt.Errorf("confirm_token 属于其他用户")
