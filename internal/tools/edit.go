@@ -115,17 +115,7 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return mcp.ToolError("%s%s：%s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
 	}
 	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(res.content)); err != nil {
-		if isConnectError(err) {
-			return mcp.ToolError("%s", targetError(target.name, err)), nil
-		}
-		if errors.Is(err, fleet.ErrConflict) {
-			return mcp.ToolError("%s%s：%v。\n\n%s", label(target), abs, err, rereadHint), nil
-		}
-		msg := fmt.Sprintf("%s写入 %s 失败：%v", label(target), abs, err)
-		if target.remote {
-			msg += "\n远端是原地覆盖，可能已部分写入；请用 read 确认当前内容"
-		}
-		return mcp.ToolError("%s", msg), nil
+		return mcp.ToolError("%s写入 %s 失败：%s", label(target), abs, writeFailure(err)), nil
 	}
 
 	var sb strings.Builder
@@ -159,11 +149,8 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 		}
 		return mcp.ToolError("%s创建目录 %s 失败：%v", label(target), filepath.Dir(abs), err)
 	}
-	if err := fsys.WriteFile(cc.Ctx, abs, []byte(content), 0o644); err != nil {
-		if isConnectError(err) {
-			return mcp.ToolError("%s", targetError(target.name, err))
-		}
-		return mcp.ToolError("%s写入 %s 失败：%v", label(target), abs, err)
+	if err := fsys.Create(cc.Ctx, abs, []byte(content)); err != nil {
+		return mcp.ToolError("%s新建 %s 失败：%s", label(target), abs, writeFailure(err))
 	}
 	lines := lineCount(content)
 	meta := map[string]any{"path": abs, "created": true, "lines": lines}
@@ -173,8 +160,26 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 	return mcp.Text(fmt.Sprintf("%s已新建 %s（%d 行）", label(target), abs, lines)).WithStructured(meta)
 }
 
-// rereadHint 告诉调用方写入冲突之后怎么办。
-const rereadHint = "请重新 read 一遍，按现在的内容再改。"
+// writeFailure 说明一次写入为什么没成、文件现在是什么样、接下来怎么办。
+func writeFailure(err error) string {
+	var unsure *fleet.UncertainError
+	var refused *fleet.RefusedError
+	switch {
+	case errors.As(err, &refused):
+		return err.Error() + "\n文件没有改动。确定要改的话，可以用 shell 原地写（cat > 文件），但写到一半失败会损坏它，先留好备份。"
+	case errors.As(err, &unsure):
+		msg := err.Error() + "。\n请先用 read 确认是哪一种，再决定要不要重做。"
+		if isConnectError(err) {
+			msg += connectHint()
+		}
+		return msg
+	case isConnectError(err):
+		return err.Error() + "\n文件没有改动。" + connectHint()
+	case errors.Is(err, fleet.ErrConflict):
+		return err.Error() + "。\n请重新 read 一遍，按现在的内容再改。"
+	}
+	return err.Error() + "\n文件没有改动。"
+}
 
 // editResult 是一次文本替换的结果。
 type editResult struct {

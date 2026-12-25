@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -156,4 +157,302 @@ func TestRemoteWriteDetectsForeignChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// brokenSSH 是写回那一次（第 3 次）会出事的假 ssh，fault 是代替正常执行的 sh 片段，
+// 里面用 "$last" 指远端命令。
+func brokenSSH(t *testing.T, fault string) string {
+	t.Helper()
+	return hookSSH(t, "0", 3, "for last; do :; done\n"+fault+"\nexit $?")
+}
+
+// changeFile 用 edit 或 apply_patch 把 f 里的 old 换成 new（都是整行）。
+func changeFile(t *testing.T, d *Deps, tool, target, f, old, new string) (string, bool) {
+	t.Helper()
+	if tool == "edit" {
+		return call(t, &editTool{d: d}, map[string]any{"target": target, "path": f, "old_string": old, "new_string": new})
+	}
+	return applyPatch(t, d, target, "*** Update File: "+f, "@@", "-"+old, "+"+new)
+}
+
+// onlyFiles 检查目录里只有这些名字，没有留下临时文件。
+func onlyFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range es {
+		got = append(got, e.Name())
+	}
+	if strings.Join(got, " ") != strings.Join(names, " ") {
+		t.Errorf("目录里应只有 %v，实际 %v", names, got)
+	}
+}
+
+// 写回途中出事：原文件一个字节不变，不留临时文件，返回的话和事实相符。
+func TestRemoteWriteInterrupted(t *testing.T) {
+	closed := `echo 'Connection to web1 closed by remote host.' >&2; exit 255`
+	cases := []struct {
+		name, fault string
+		wrote       bool // 新内容其实已经写成
+		say         []string
+	}{
+		{"传到一半断线", `head -c 100 | sh -c "$last" 2>/dev/null; ` + closed, false,
+			[]string{"closed by remote host", "要么还是原样，要么已经整份", "read"}},
+		{"写成之后才断线", `sh -c "$last"; ` + closed, true,
+			[]string{"closed by remote host", "要么还是原样，要么已经整份", "read"}},
+		{"只传了一半但连接正常结束", `head -c 100 | sh -c "$last"`, false, []string{"100", "没有改动"}},
+		{"磁盘写满", `ulimit -f 8; sh -c "$last"`, false, []string{"没有改动"}},
+	}
+	original := "first\n" + strings.Repeat("0123456789abcdef\n", 900)
+	for _, c := range cases {
+		for _, tool := range []string{"edit", "apply_patch"} {
+			t.Run(c.name+"/"+tool, func(t *testing.T) {
+				dir := t.TempDir()
+				f := filepath.Join(dir, "x.txt")
+				writeTestFile(t, f, original)
+				d, _ := newFleetDepsWithSSH(t, config.Fleet{}, nil, brokenSSH(t, c.fault))
+				out, isErr := changeFile(t, d, tool, "web1", f, "first", "changed")
+				want := original
+				if c.wrote {
+					want = strings.Replace(original, "first", "changed", 1)
+				}
+				if got := readFile(t, f); got != want {
+					t.Errorf("文件坏了：剩 %d 字节，应为 %d", len(got), len(want))
+				}
+				if !isErr {
+					t.Errorf("应报错: %s", out)
+				}
+				for _, s := range c.say {
+					if !strings.Contains(out, s) {
+						t.Errorf("报错里缺少 %q: %s", s, out)
+					}
+				}
+				onlyFiles(t, dir, "x.txt")
+			})
+		}
+	}
+}
+
+// 新建时传到一半断线，不留下半个新文件。
+func TestRemoteCreateInterrupted(t *testing.T) {
+	for _, tool := range []string{"edit", "apply_patch"} {
+		t.Run(tool, func(t *testing.T) {
+			dir := t.TempDir()
+			f := filepath.Join(dir, "new.txt")
+			// 第 1 次看状态，第 2 次建目录，第 3 次写。
+			d, _ := newFleetDepsWithSSH(t, config.Fleet{}, nil, brokenSSH(t, `head -c 100 | sh -c "$last"`))
+			body := strings.Repeat("0123456789\n", 100)
+			var out string
+			var isErr bool
+			if tool == "edit" {
+				out, isErr = call(t, &editTool{d: d}, map[string]any{"target": "web1", "path": f, "old_string": "", "new_string": body})
+			} else {
+				out, isErr = applyPatch(t, d, "web1", "*** Create File: "+f, strings.TrimSuffix(body, "\n"))
+			}
+			if !isErr {
+				t.Errorf("应报错: %s", out)
+			}
+			onlyFiles(t, dir)
+		})
+	}
+}
+
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受权限位约束")
+	}
+}
+
+// 没法用"临时文件加改名"整份替换的情况：说清楚为什么，文件不动。
+func TestWriteRefusesWhenItCannotReplaceWhole(t *testing.T) {
+	skipIfRoot(t)
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		for _, tool := range []string{"edit", "apply_patch"} {
+			sub := filepath.Join(dir, tool)
+			f := filepath.Join(sub, "x.txt")
+			if err := os.Mkdir(sub, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, f, "one\n")
+			if err := os.Chmod(sub, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(sub, 0o755) })
+			out, isErr := changeFile(t, d, tool, target, f, "one", "two")
+			if !isErr || !strings.Contains(out, "没有改动") || !strings.Contains(out, "目录") {
+				t.Errorf("%s: 目录不可写应明确报错: %s", tool, out)
+			}
+			if got := readFile(t, f); got != "one\n" {
+				t.Errorf("%s: 文件不该动: %q", tool, got)
+			}
+		}
+	})
+}
+
+// 远端文件自己没有写权限：和原地写时一样被拒，不能因为改用改名就绕过去。
+func TestRemoteWriteRespectsFilePermission(t *testing.T) {
+	skipIfRoot(t)
+	d, dir := newFleetDeps(t, config.Fleet{})
+	f := filepath.Join(dir, "ro.txt")
+	writeTestFile(t, f, "one\n")
+	if err := os.Chmod(f, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := changeFile(t, d, "edit", "web1", f, "one", "two")
+	if !isErr || !strings.Contains(out, "权限") || readFile(t, f) != "one\n" {
+		t.Errorf("只读文件应拒绝写入: %s", out)
+	}
+}
+
+// 各种形状的文件：只改该改的地方，换行写法、末尾有没有换行、权限都不变。
+func TestWriteKeepsShapeAndMode(t *testing.T) {
+	cases := []struct{ name, original, old, new, want string }{
+		{"只有一行", "only\n", "only", "new", "new\n"},
+		{"只有一行且没有结尾换行", "only", "only", "new", "new"},
+		{"没有结尾换行", "a\nb\nc", "b", "B", "a\nB\nc"},
+		{"改最后一行且没有结尾换行", "a\nb", "b", "B", "a\nB"},
+		{"CRLF", "a\r\nb\r\nc\r\n", "b", "B", "a\r\nB\r\nc\r\n"},
+		{"CRLF 没有结尾换行", "a\r\nb", "b", "B", "a\r\nB"},
+		{"改完变空", "x\n", "x\n", "", ""},
+	}
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		for i, c := range cases {
+			f := filepath.Join(dir, fmt.Sprintf("f %d's.txt", i))
+			link := filepath.Join(dir, fmt.Sprintf("link%d", i))
+			if err := os.Symlink(filepath.Base(f), link); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"edit", "apply_patch"} {
+				if tool == "apply_patch" && (strings.Contains(c.old, "\n") || strings.Contains(c.original, "\r")) {
+					continue
+				}
+				writeTestFile(t, f, c.original)
+				if err := os.Chmod(f, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if out, isErr := changeFile(t, d, tool, target, link, c.old, c.new); isErr {
+					t.Errorf("%s/%s: %s", c.name, tool, out)
+					continue
+				}
+				if got := readFile(t, f); got != c.want {
+					t.Errorf("%s/%s: 得到 %q，期望 %q", c.name, tool, got, c.want)
+				}
+				if st, _ := os.Stat(f); st.Mode().Perm() != 0o750 {
+					t.Errorf("%s/%s: 权限变成了 %o", c.name, tool, st.Mode().Perm())
+				}
+				if st, _ := os.Lstat(link); st.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("%s/%s: 软链被换成了普通文件", c.name, tool)
+				}
+			}
+		}
+	})
+}
+
+// slimSSH 是远端只有这几个命令的假 ssh，模拟精简系统。
+func slimSSH(t *testing.T, tools ...string) string {
+	t.Helper()
+	bin, dir := t.TempDir(), t.TempDir()
+	for _, name := range append([]string{"sh"}, tools...) {
+		real, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("本机没有 %s", name)
+		}
+		if err := os.Symlink(real, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "slim-ssh")
+	script := "#!/bin/sh\nfor last; do :; done\nPATH='" + bin + "'\nexport PATH\nexec sh -c \"$last\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// 精简系统：缺了绕不过去的命令就明确报错、文件不动；能替代的照常写成。
+func TestRemoteWriteOnSlimSystem(t *testing.T) {
+	base := []string{"stat", "readlink", "ls", "cat", "wc", "rm", "mkdir"}
+	cases := []struct {
+		name  string
+		tools []string
+		say   string // 为空表示应当写成
+	}{
+		{"齐全", append([]string{"cp", "mv", "ln", "sha256sum", "awk"}, base...), ""},
+		{"没有 sha256sum、awk", append([]string{"cp", "mv", "ln", "md5sum"}, base...), ""},
+		{"没有 ln", append([]string{"cp", "mv", "sha256sum"}, base...), ""},
+		{"没有 mv", append([]string{"cp", "ln", "sha256sum"}, base...), "mv"},
+		{"没有 cp", append([]string{"mv", "ln", "sha256sum"}, base...), "cp"},
+		{"没有算摘要的命令", append([]string{"cp", "mv", "ln"}, base...), "sha256sum"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d, _ := newFleetDepsWithSSH(t, config.Fleet{}, nil, slimSSH(t, c.tools...))
+			dir := t.TempDir()
+			f := filepath.Join(dir, "x.txt")
+			writeTestFile(t, f, "one\n")
+			out, isErr := changeFile(t, d, "edit", "web1", f, "one", "two")
+			if c.say == "" {
+				if isErr || readFile(t, f) != "two\n" {
+					t.Errorf("应当写成: %s", out)
+				}
+			} else if !isErr || !strings.Contains(out, c.say) || readFile(t, f) != "one\n" {
+				t.Errorf("应说明缺 %s 且不动文件: %s", c.say, out)
+			}
+			onlyFiles(t, dir, "x.txt")
+			if c.say == "" {
+				out, isErr = applyPatch(t, d, "web1", "*** Add File: "+filepath.Join(dir, "sub", "y"), "+新")
+				if isErr || readFile(t, filepath.Join(dir, "sub", "y")) != "新\n" {
+					t.Errorf("新建应当成功: %s", out)
+				}
+				onlyFiles(t, filepath.Join(dir, "sub"), "y")
+			}
+		})
+	}
+}
+
+// 有硬链接的文件换不了：换掉之后别的名字下还是旧内容。
+func TestRemoteWriteRefusesHardLink(t *testing.T) {
+	d, dir := newFleetDeps(t, config.Fleet{})
+	f, other := filepath.Join(dir, "f"), filepath.Join(dir, "other")
+	writeTestFile(t, f, "one\n")
+	if err := os.Link(f, other); err != nil {
+		t.Skipf("建不了硬链接: %v", err)
+	}
+	for _, tool := range []string{"edit", "apply_patch"} {
+		out, isErr := changeFile(t, d, tool, "web1", f, "one", "two")
+		if !isErr || !strings.Contains(out, "硬链接") || !strings.Contains(out, "没有改动") {
+			t.Errorf("%s: 应说明有硬链接: %s", tool, out)
+		}
+		if readFile(t, f) != "one\n" || readFile(t, other) != "one\n" {
+			t.Errorf("%s: 文件不该动", tool)
+		}
+	}
+}
+
+// 远端改名之后权限跟着原文件走：脚本仍能执行，0600 的文件不会变成所有人可读。
+func TestApplyPatchMoveKeepsMode(t *testing.T) {
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		for _, mode := range []os.FileMode{0o700, 0o600} {
+			src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "sub", fmt.Sprintf("dst%o", mode))
+			writeTestFile(t, src, "one\n")
+			if err := os.Chmod(src, mode); err != nil {
+				t.Fatal(err)
+			}
+			out, isErr := applyPatch(t, d, target, "*** Update File: "+src, "*** Move to: "+dst, "@@", "-one", "+two")
+			if isErr {
+				t.Fatalf("改名应成功: %s", out)
+			}
+			st, err := os.Stat(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != mode || exists(src) || readFile(t, dst) != "two\n" {
+				t.Errorf("权限应保持 %o，实际 %o", mode, st.Mode().Perm())
+			}
+		}
+	})
 }

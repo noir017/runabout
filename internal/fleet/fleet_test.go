@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -141,12 +140,6 @@ func TestRemoteFS(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inoBefore := before.Sys().(*syscall.Stat_t).Ino
-
 	fsys := &RemoteFS{Runner: f, Target: "web1", MaxBytes: 1 << 20}
 	st, err := fsys.Stat(context.Background(), path)
 	if err != nil {
@@ -155,15 +148,12 @@ func TestRemoteFS(t *testing.T) {
 	if st.Size != 4 || st.IsDir {
 		t.Errorf("Stat 结果不对: %+v", st)
 	}
-	if err := fsys.WriteFile(context.Background(), path, []byte("new content\n"), 0o640); err != nil {
+	if err := fsys.Replace(context.Background(), path, []byte("old\n"), []byte("new content\n")); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if inoAfter := after.Sys().(*syscall.Stat_t).Ino; inoAfter != inoBefore {
-		t.Errorf("远端写回必须保住 inode：%d -> %d", inoBefore, inoAfter)
 	}
 	data, err := fsys.ReadFile(context.Background(), path)
 	if err != nil {
@@ -173,14 +163,14 @@ func TestRemoteFS(t *testing.T) {
 		t.Errorf("读回内容不对: %q", data)
 	}
 	if got := after.Mode().Perm(); got != 0o640 {
-		t.Errorf("cat > 应保留原权限，得到 %o", got)
+		t.Errorf("应保留原权限，得到 %o", got)
 	}
 
 	newPath := filepath.Join(dir, "sub", "new.txt")
 	if err := fsys.MkdirAll(context.Background(), filepath.Dir(newPath)); err != nil {
 		t.Fatal(err)
 	}
-	if err := fsys.WriteFile(context.Background(), newPath, []byte("x"), 0o644); err != nil {
+	if err := fsys.Create(context.Background(), newPath, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	if err := fsys.Remove(context.Background(), newPath); err != nil {
@@ -539,6 +529,134 @@ func TestReplaceDetectsConflict(t *testing.T) {
 			}
 			if es, _ := os.ReadDir(dir); len(es) != 1 {
 				t.Errorf("留下了临时文件: %v", es)
+			}
+		})
+	}
+}
+
+// 改名：目标的权限跟着原文件走，已有同名文件时不盖掉，出错时原处不变。
+func TestMoveKeepsModeAndNeverOverwrites(t *testing.T) {
+	f, _ := newTestFleet(t, config.FleetHost{Name: "web1"})
+	ctx := context.Background()
+	for name, fsys := range map[string]FS{"local": LocalFS{}, "remote": &RemoteFS{Runner: f, Target: "web1"}} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+			for _, mode := range []os.FileMode{0o700, 0o600, 0o644} {
+				if err := os.WriteFile(src, []byte("old"), mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(src, mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := fsys.Move(ctx, src, dst, []byte("old"), []byte("new")); err != nil {
+					t.Fatal(err)
+				}
+				st, err := os.Stat(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Mode().Perm() != mode {
+					t.Errorf("权限从 %o 变成了 %o", mode, st.Mode().Perm())
+				}
+				if data, _ := os.ReadFile(dst); string(data) != "new" {
+					t.Errorf("内容不对: %q", data)
+				}
+				if es, _ := os.ReadDir(dir); len(es) != 1 {
+					t.Errorf("应只剩新文件: %v", es)
+				}
+				if err := os.Remove(dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := os.WriteFile(src, []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, occupy := range []func() error{
+				func() error { return os.WriteFile(dst, []byte("别人的"), 0o644) },
+				func() error { return os.Symlink("/nonexistent-target", dst) }, // 悬空软链也算占着名字
+			} {
+				if err := occupy(); err != nil {
+					t.Fatal(err)
+				}
+				if err := fsys.Move(ctx, src, dst, []byte("old"), []byte("new")); !errors.Is(err, ErrExist) {
+					t.Errorf("目标已存在应返回 ErrExist，得到 %v", err)
+				}
+				if err := fsys.Create(ctx, dst, []byte("new")); !errors.Is(err, ErrExist) {
+					t.Errorf("新建到已有路径应返回 ErrExist，得到 %v", err)
+				}
+				if err := os.Remove(dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fsys.Move(ctx, src, dst, []byte("别的内容"), []byte("new")); !errors.Is(err, ErrConflict) {
+				t.Errorf("原文件变了应返回 ErrConflict，得到 %v", err)
+			}
+			if data, _ := os.ReadFile(src); string(data) != "old" {
+				t.Errorf("失败时原文件不该动: %q", data)
+			}
+			if es, _ := os.ReadDir(dir); len(es) != 1 {
+				t.Errorf("失败时不该留下别的文件: %v", es)
+			}
+		})
+	}
+}
+
+// fakeProc 造一份 /proc：自己看到的挂载表，和另一个进程（容器）看到的。
+func fakeProc(t *testing.T, self, other string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range map[string]string{"self": self, "123": other} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name, "mountinfo"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := procDir
+	procDir = dir
+	t.Cleanup(func() { procDir = old })
+}
+
+// 单独挂进容器的文件认的是 inode，改名替换后容器里还是旧内容：拒绝，并说出挂在哪。
+func TestReplaceRefusesFileMountedAlone(t *testing.T) {
+	f, _ := newTestFleet(t, config.FleetHost{Name: "web1"})
+	for name, fsys := range map[string]FS{"remote": &RemoteFS{Runner: f, Target: "web1"}} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "my app.conf")
+			esc := strings.ReplaceAll(path, " ", `\040`)
+			sub := strings.TrimPrefix(esc, dir)
+			// 分别是：整个根分区、单独的分区、btrfs 子卷。
+			for _, m := range []struct{ self, root string }{
+				{"1 0 8:1 / / rw - ext4 /dev/sda1 rw", esc},
+				{"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:2 / " + dir + " rw - ext4 /dev/sdb1 rw", sub},
+				{"1 0 0:9 /@ / rw - btrfs /dev/sda1 rw\n2 1 0:9 /@data " + dir + " rw - btrfs /dev/sda1 rw", "/@data" + sub},
+			} {
+				lines := strings.Split(m.self, "\n")
+				dev := strings.Fields(lines[len(lines)-1])[2]
+				if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				fakeProc(t, m.self+"\n", "7 6 0:50 / / rw - overlay overlay rw\n8 7 "+dev+" "+m.root+" /etc/app.conf rw - ext4 /dev/x rw\n")
+				err := fsys.Replace(context.Background(), path, []byte("old"), []byte("new"))
+				if err == nil || !strings.Contains(err.Error(), "/etc/app.conf") {
+					t.Errorf("应拒绝并说出挂载点，得到 %v", err)
+				}
+				if data, _ := os.ReadFile(path); string(data) != "old" {
+					t.Errorf("拒绝时不该动文件: %q", data)
+				}
+
+				// 挂进去的是整个目录、或别的分区上同名的文件：照常替换。
+				fakeProc(t, m.self+"\n", "8 7 "+dev+" "+strings.TrimSuffix(m.root, "/my\\040app.conf")+"/ /etc/app rw - ext4 /dev/x rw\n9 7 8:77 "+m.root+" /etc/x rw - ext4 /dev/x rw\n")
+				if err := fsys.Replace(context.Background(), path, []byte("old"), []byte("new")); err != nil {
+					t.Errorf("目录挂载不受影响，得到 %v", err)
+				}
 			}
 		})
 	}

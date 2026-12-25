@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -67,15 +66,6 @@ func newFleetDepsWithSSH(t *testing.T, cfgFleet config.Fleet, env map[string]str
 	}
 	d.Fleet = fleet.New(cfgFleet, d.Cfg.Tools.Shell)
 	return d, dir
-}
-
-func inode(t *testing.T, path string) uint64 {
-	t.Helper()
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return st.Sys().(*syscall.Stat_t).Ino
 }
 
 func TestShellRemoteTarget(t *testing.T) {
@@ -207,13 +197,12 @@ func TestReadRemoteImage(t *testing.T) {
 	}
 }
 
-func TestApplyPatchRemoteKeepsInode(t *testing.T) {
+func TestApplyPatchRemoteReplacesWhole(t *testing.T) {
 	d, dir := newFleetDeps(t, config.Fleet{})
 	f := filepath.Join(dir, "app.conf")
 	if err := os.WriteFile(f, []byte("port=80\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	before := inode(t, f)
 	patch := "*** Begin Patch\n*** Update File: " + f + "\n@@\n-port=80\n+port=8080\n*** End Patch"
 	out, isErr := call(t, &applyPatchTool{d: d}, map[string]any{"target": "web1", "patch": patch})
 	if isErr {
@@ -222,9 +211,10 @@ func TestApplyPatchRemoteKeepsInode(t *testing.T) {
 	if got := readFile(t, f); got != "port=8080\n" {
 		t.Errorf("内容不对: %q", got)
 	}
-	if after := inode(t, f); after != before {
-		t.Errorf("远端写回必须原地覆盖：inode %d -> %d", before, after)
+	if st, _ := os.Stat(f); st.Mode().Perm() != 0o640 {
+		t.Errorf("权限变成了 %o", st.Mode().Perm())
 	}
+	onlyFiles(t, dir, "app.conf")
 }
 
 func TestApplyPatchDeleteRemoteRejectsLargeFile(t *testing.T) {

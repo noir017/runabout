@@ -116,8 +116,14 @@ e2e 测试里专门验了这一条。
   所以 `/tmp/x -> /etc/shadow` 挡得住。匹配时同时用解析后路径和原始输入比一遍。
   远端路径按字面匹配，不解析符号链接（见"机群"一节的已知边界）。
 - **服务自己的 data_dir 自动进黑名单**，否则 agent 可以直接改 `oauth.json` 给自己签令牌。
-- **本机写入一律"临时文件 + rename"**，中途失败不会留下半个文件；远端写回必须原地覆盖
-  （`cat > 文件`），否则 inode 变化会让单文件 bind mount 失效。
+- **写文件要么整份写成，要么原文件一个字节不变**，本机（`localwrite.go`）和远端（`remotewrite.go` 的
+  `putScript`）同一套规矩：同目录写好临时文件 → 核对字节数和原内容 → 改名换上去。断线、磁盘满都只坏在临时文件上。
+  新建用硬链接占名字（不支持时用独占创建），已有同名文件绝不盖掉。
+  - 远端早先是 `cat > 文件` 原地覆盖，为的是保住 inode；但它先清空再收数据，断线就剩半个文件，
+    所以改成换 inode。代价是下面几种文件换了会出别的问题，一律拒绝并说明原因，不悄悄退回原地写：
+    被单独挂进容器的文件（容器认 inode，会一直看到旧内容；查各进程的 mountinfo）、有硬链接的、
+    保不住权限属主的、所在目录不可写的。确实要改就用 shell 原地写，风险由调用方明确承担。
+  - 说不准有没有写成时（写的途中断线）照实说"要么原样，要么整份写成"，不说成单纯的连不上。
 - **同一个文件的改动排队**（`filelock.go`）：模型常一口气发出几个 `edit` 改同一文件，HTTP 层是并发执行的。
   `edit` 和 `apply_patch` 按"机器 + 解开软链后的路径"加锁，从读内容到写回都在锁里；多文件补丁按路径排序后依次加锁。
   锁只管得住 runabout 自己，所以写之前再核对一次内容（远端比对摘要），和读到的不一样就报冲突、不写。
@@ -326,7 +332,9 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - `internal/media/store_test.go`：token 熵与拷贝语义、TTL 过期与后台清扫、按条数/字节淘汰最旧、
   one_time（HEAD 不消费）、下载端点的 405/404 与安全响应头。
 - `internal/tools/edit_test.go`：edit 的唯一/多处/replace_all、找不到时回显最接近内容与行号前缀提示、
-  空白放宽且不丢首行缩进、CRLF、留空新建、黑名单、远端原地写回。
+  空白放宽且不丢首行缩进、CRLF、留空新建、黑名单。
+- `internal/tools/file_write_test.go`：改文件的底线。并发改同一文件、读写之间被外部改过、传到一半断线、写满、
+  目录或文件没有写权限、硬链接、软链、CRLF 与没有结尾换行、缺命令的精简系统，本机和远端各跑一遍。
 - `internal/tools/tools_test.go`：apply_patch 的更新/新增/删除/重命名/dry-run/空白容错/
   **失败时不落盘**、read 的行号与二进制拒绝、write 的原子与追加、search/glob 的忽略规则、
   shell 的超时/stdin/后台任务全链路；`image_test.go` 覆盖读图默认原生返回、`image_url=true` 链接模式、
@@ -377,15 +385,15 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **`target` 参数**：enum 直接写进工具 schema，参数描述每台机器一行，模型不用先调发现工具。
 - **workdir**：每台机器可以配 `fleet.hosts[].workdir`，作为 shell 和文件工具相对路径的基准；不配就是远端登录用户的家目录，shell 不会 cd 到本机的 `default_workdir`。
 - **`servers`**：总览并行探测，单台超时 `fleet.probe_timeout`，结果缓存 30 秒。`approval: true` 的机器只有 `approval_check` 退出 0 才探测，否则跳过探测并显示"未探测"；没配 `approval_check` 就不探测。runabout 不实现审批，审批仍然是容器里那条会阻塞的 ssh。
-- **文件工具**：通过 `FS`（Stat / ReadFile / WriteFile / Remove）操作目标机器，远端实现经 Runner 执行 `stat`/`cat`。图片字节拿回来后走同一个 `imageResult`，本机和远端没有分叉。
+- **文件工具**：通过 `FS`（Stat / ReadFile / Replace / Create / Move / Remove）操作目标机器，远端实现经 Runner 执行 `stat`/`cat` 和 `putScript`。图片字节拿回来后走同一个 `imageResult`，本机和远端没有分叉。
 - **确认令牌**：指纹是 `Fingerprint("shell", target, command, workdir)`，本机签发的令牌不能拿到别的机器上用；审计记录带 `target`。
 
 ### 已知边界
 
 - **远端黑名单不解析符号链接**：只对远端路径做字面匹配，`/tmp/x -> /etc/shadow` 这类软链接在远端挡不住。本机路径仍会 `EvalSymlinks`。
 - **远端后台任务被 kill 时只断开连接**：`shell_kill` 杀的是本地 ssh 进程组，远端进程可能继续跑。要确保远端停止，命令里自己写 pidfile 或交给 systemd。
-- **多文件写回不能回滚**：`apply_patch` 先把所有文件取回、在本地算完，全部通过后才逐个写；远端写到一半断线时无法回滚，结果里会列出已写入和未写入的文件。
-- **远端写回必须原地覆盖**：用 `cat > 文件` 而不是临时文件 + rename，否则 inode 变化会让 docker 单文件挂载失效。
+- **多文件写回不能回滚**：`apply_patch` 先把所有文件取回、在本地算完，全部通过后才逐个写；远端写到一半断线时无法回滚，结果里会列出已写入和未写入的文件；其中每个文件都是完整的旧内容或新内容。
+- **单文件挂载的检测是尽力而为**：靠读各进程的 mountinfo，`/proc` 开了 `hidepid`、或没有 awk 时查不出来，这时改名会成功，但容器要重启才看得到新内容。
 - **探测脚本只保证 POSIX sh**：`servers` 的探测只用 `uname`/`cut`/`awk`/`df`/`command -v`，busybox 上能跑；远端 search/glob 有 rg 用 rg，没有就退回 `grep -rnE` 和 `find`，回退时部分参数可能不生效。
 - **文件名含换行时 glob 会跳过该文件**：脚本按行读路径，换行文件名会被拆开，stat 失败后静默跳过；这是已知限制。
 

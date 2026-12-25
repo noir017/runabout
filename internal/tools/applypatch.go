@@ -33,7 +33,7 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 	targetDoc := ""
 	if t.d.fleetEnabled() {
 		targetDoc = "\n- 远端文件同样先全部取回、在本地算完补丁，全部通过后才逐个写回；" +
-			"写回是原地覆盖，inode 不变。"
+			"每个文件要么整份换成新内容，要么原样不动。"
 	}
 	return mcp.ToolDef{
 		Name:  "apply_patch",
@@ -75,7 +75,6 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 // 同一个文件在补丁里出现几次都是同一个 patchFile，后一段接着前一段的结果算，最后只写一次。
 type patchFile struct {
 	path     string // 落盘用的路径，已有文件是解开软链之后的
-	mode     os.FileMode
 	size     int64
 	onDisk   bool   // 磁盘上原来就有
 	loaded   bool   // original 已经读进来
@@ -83,7 +82,6 @@ type patchFile struct {
 	exists   bool   // 补丁算到目前为止，这个文件在不在
 	content  string
 	from     *patchFile // 由哪个文件改名而来
-	done     bool       // 已经排进落盘清单
 }
 
 // plannedOp 是补丁里的一段，连同它落在哪些文件上。
@@ -184,24 +182,28 @@ func (t *applyPatchTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 	for i, c := range changes {
 		if err := t.commit(cc.Ctx, fsys, c); err != nil {
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "%s写入失败（可能已部分写入）：%s\n原因：%v\n", label(target), c.path(), err)
-			if errors.Is(err, fleet.ErrConflict) {
-				sb.WriteString(rereadHint + "\n")
+			what := "写入失败"
+			if len(written) > 0 {
+				what = "写入失败（可能已部分写入）" // 说的是整份补丁；单个文件不会只写一半
 			}
-			if isConnectError(err) {
-				sb.WriteString("\n" + connectHint() + "\n")
-			}
+			fmt.Fprintf(&sb, "%s%s：%s\n原因：%s\n", label(target), what, c.path(), writeFailure(err))
 			if len(written) > 0 {
 				sb.WriteString("\n已写入：\n")
 				for _, w := range written {
 					sb.WriteString("· " + w + "\n")
 				}
 			}
-			sb.WriteString("\n未写入：\n")
-			for _, rest := range changes[i+1:] {
-				sb.WriteString("· " + rest.path() + "\n")
+			if rest := changes[i+1:]; len(rest) > 0 {
+				sb.WriteString("\n未写入：\n")
+				for _, r := range rest {
+					sb.WriteString("· " + r.path() + "\n")
+				}
+			} else {
+				sb.WriteString("\n未写入：没有别的了\n")
 			}
-			sb.WriteString("\n写回无法回滚；请用 read 或 git diff 确认当前状态")
+			if len(written) > 0 {
+				sb.WriteString("\n写回无法回滚；请用 read 或 git diff 确认当前状态")
+			}
 			return mcp.ToolError("%s", strings.TrimRight(sb.String(), "\n")), nil
 		}
 		written = append(written, c.path())
@@ -235,14 +237,14 @@ func (t *applyPatchTool) locate(cc *mcp.CallContext, target targetInfo, fsys fle
 
 // openPatchFile 返回 abs 对应的 patchFile；补丁里前面已经出现过的，返回同一个。
 func openPatchFile(ctx context.Context, target targetInfo, fsys fleet.FS, files map[string]*patchFile, abs string) (*patchFile, error) {
-	f := &patchFile{path: abs, mode: 0o644}
+	f := &patchFile{path: abs}
 	st, err := fsys.Stat(ctx, abs)
 	switch {
 	case err == nil:
 		if st.IsDir {
 			return nil, fmt.Errorf("%s 是目录", abs)
 		}
-		f.path, f.mode, f.size, f.onDisk, f.exists = st.RealPath, st.Mode, st.Size, true, true
+		f.path, f.size, f.onDisk, f.exists = st.RealPath, st.Size, true, true
 	case isConnectError(err):
 		return nil, err
 	case target.remote:
@@ -342,7 +344,7 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 		if err := p.moved.load(ctx, fsys); err != nil {
 			return err
 		}
-		p.moved.exists, p.moved.content, p.moved.mode, p.moved.from = true, updated, f.mode, f
+		p.moved.exists, p.moved.content, p.moved.from = true, updated, f
 		if !f.onDisk && f.from != nil {
 			p.moved.from = f.from // 连着改名几次，算作从最初那个文件改来的
 		}
@@ -351,57 +353,66 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 	return nil
 }
 
-// fileChanges 把算完的结果变成落盘清单，顺序跟着补丁走，每个文件只出现一次。
+// fileChanges 把算完的结果变成落盘清单，顺序跟着补丁走：每个文件只在最后一次改到它时写一次。
 // 改名的旧文件和新文件放在同一个动作里：新的写成了才删旧的。
 func fileChanges(plans []plannedOp) []fileChange {
-	var out []fileChange
-	// gone 报告 f 是不是原来在磁盘上、补丁之后没了、还没安排删除。
-	gone := func(f *patchFile) bool { return f != nil && f.onDisk && !f.exists && !f.done }
+	last := map[*patchFile]int{}
 	for i := range plans {
-		p := &plans[i]
-		f := p.result()
-		if p.op.kind == kindDelete {
-			for _, g := range []*patchFile{f, f.from} {
-				if gone(g) {
-					g.done = true
-					out = append(out, fileChange{remove: g})
-				}
-			}
+		last[plans[i].result()] = i
+	}
+	var out []fileChange
+	remove := func(f *patchFile) {
+		if f.onDisk && !f.exists {
+			f.onDisk = false
+			out = append(out, fileChange{remove: f})
+		}
+	}
+	for i := range plans {
+		f := plans[i].result()
+		if last[f] != i {
 			continue
 		}
-		if !f.exists || f.done {
-			continue // 后面的段落把它删了、改名了，或者已经排过
+		if !f.exists {
+			if plans[i].op.kind == kindDelete {
+				remove(f)
+			}
+			continue // 否则是后面的段落把它改名走了
 		}
-		f.done = true
 		c := fileChange{write: f}
-		if gone(f.from) {
-			f.from.done = true
-			c.remove = f.from
+		if src := f.from; src != nil && src.onDisk && !(f.onDisk && src.exists) {
+			c.remove = src
+			src.onDisk = false // 改名之后原处就没有文件了；补丁又在原处新建的话，按新建写
 		}
 		out = append(out, c)
+	}
+	// 改名之后又删掉的，旧文件还在原处。
+	for i := range plans {
+		remove(plans[i].file)
 	}
 	return out
 }
 
 func (t *applyPatchTool) commit(ctx context.Context, fsys fleet.FS, c fileChange) error {
-	if w := c.write; w != nil {
-		if w.onDisk {
-			if err := fsys.Replace(ctx, w.path, w.original, []byte(w.content)); err != nil {
-				return err
-			}
-		} else {
-			if err := fsys.MkdirAll(ctx, filepath.Dir(w.path)); err != nil {
-				return err
-			}
-			if err := fsys.WriteFile(ctx, w.path, []byte(w.content), w.mode); err != nil {
-				return err
-			}
+	w, r := c.write, c.remove
+	if w == nil {
+		return fsys.Remove(ctx, r.path)
+	}
+	if w.onDisk {
+		if err := fsys.Replace(ctx, w.path, w.original, []byte(w.content)); err != nil || r == nil {
+			return err
 		}
+		if err := fsys.Remove(ctx, r.path); err != nil {
+			return fmt.Errorf("新内容已写成，但旧文件 %s 没删掉: %w", r.path, err)
+		}
+		return nil
 	}
-	if c.remove != nil {
-		return fsys.Remove(ctx, c.remove.path)
+	if err := fsys.MkdirAll(ctx, filepath.Dir(w.path)); err != nil {
+		return err
 	}
-	return nil
+	if r != nil {
+		return fsys.Move(ctx, r.path, w.path, r.original, []byte(w.content))
+	}
+	return fsys.Create(ctx, w.path, []byte(w.content))
 }
 
 func summarize(plans []plannedOp) string {

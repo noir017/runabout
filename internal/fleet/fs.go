@@ -1,11 +1,7 @@
 package fleet
 
 import (
-	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +12,26 @@ import (
 	"time"
 )
 
-// ErrConflict 表示写之前核对时发现，文件内容已经不是读到时的样子。
-var ErrConflict = errors.New("文件在读取之后被别的程序改过，为免盖掉那次改动，没有写入")
+var (
+	// ErrConflict 表示写之前核对时发现，文件内容已经不是读到时的样子。
+	ErrConflict = errors.New("文件在读取之后被别的程序改过，为免盖掉那次改动，没有写入")
+	// ErrExist 表示要新建的路径上已经有东西。
+	ErrExist = errors.New("已存在同名文件，没有盖掉它")
+)
+
+// UncertainError 表示写的途中断了，不知道最后有没有写成。
+type UncertainError struct{ Err error }
+
+func (e *UncertainError) Error() string {
+	return fmt.Sprintf("写的途中断了（%v）。文件要么还是原样，要么已经整份写成，不会只写一半", e.Err)
+}
+
+func (e *UncertainError) Unwrap() error { return e.Err }
+
+// RefusedError 表示这个文件没法用"临时文件加改名"整份替换，文件没动。
+type RefusedError struct{ Reason string }
+
+func (e *RefusedError) Error() string { return e.Reason }
 
 // FileInfo 是 Stat 的最小信息集，本机与远端保持一致。
 type FileInfo struct {
@@ -36,17 +50,22 @@ type FS interface {
 	// ReadHead 只读文件开头 n 字节，用来嗅探图片 magic，避免为判断类型
 	// 把整个大文件拉回来。
 	ReadHead(ctx context.Context, path string, n int) ([]byte, error)
-	// WriteFile 覆盖写入。远端必须原地覆盖（cat > 文件），保住 inode；
-	// mode 只在新建文件时对本地实现有意义。
-	WriteFile(ctx context.Context, path string, data []byte, mode os.FileMode) error
-	// Replace 把已有文件的内容换成 data。old 是先前读到的内容，写之前再核对一次，
-	// 对不上就返回 ErrConflict，不动文件。
+
+	// 下面三个写入都是"整份写成，或者原样不动"；说不准时返回 *UncertainError。
+	// old 是先前读到的内容，动手前再核对一次，对不上返回 ErrConflict。
+
+	// Replace 把已有文件的内容换成 data，权限不变。path 须是解开软链之后的路径。
 	Replace(ctx context.Context, path string, old, data []byte) error
+	// Create 新建文件；path 上已经有东西（包括悬空的软链）时返回 ErrExist。
+	Create(ctx context.Context, path string, data []byte) error
+	// Move 把 src 改名为 dst，同时把内容换成 data，权限跟着 src。dst 已有东西时返回 ErrExist。
+	Move(ctx context.Context, src, dst string, old, data []byte) error
+
 	Remove(ctx context.Context, path string) error
 	MkdirAll(ctx context.Context, path string) error
 }
 
-// LocalFS 直接操作本机文件，写入保持"临时文件 + rename"。
+// LocalFS 直接操作本机文件。
 type LocalFS struct{}
 
 func (LocalFS) Stat(_ context.Context, path string) (FileInfo, error) {
@@ -82,68 +101,9 @@ func (LocalFS) ReadHead(_ context.Context, path string, n int) ([]byte, error) {
 	return buf[:read], nil
 }
 
-func (LocalFS) WriteFile(_ context.Context, path string, data []byte, mode os.FileMode) error {
-	// 没指定权限时保持已有文件的权限；新文件用 0644。
-	if mode == 0 {
-		mode = 0o644
-		if st, err := os.Stat(path); err == nil {
-			mode = st.Mode().Perm()
-		}
-	}
-	return atomicWrite(path, data, mode, nil)
-}
-
-func (LocalFS) Replace(_ context.Context, path string, old, data []byte) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(path, data, st.Mode().Perm(), func() error {
-		now, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(now, old) {
-			return ErrConflict
-		}
-		return nil
-	})
-}
-
 func (LocalFS) Remove(_ context.Context, path string) error { return os.Remove(path) }
 
 func (LocalFS) MkdirAll(_ context.Context, path string) error { return os.MkdirAll(path, 0o755) }
-
-// atomicWrite 先写同目录临时文件再改名。check 非 nil 时在改名前一刻执行，报错就放弃。
-func atomicWrite(path string, data []byte, mode os.FileMode, check func() error) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return err
-	}
-	if check != nil {
-		if err := check(); err != nil {
-			return err
-		}
-	}
-	return os.Rename(tmpName, path)
-}
 
 // RemoteFS 通过 Runner 操作远端文件。
 type RemoteFS struct {
@@ -236,47 +196,16 @@ func (r *RemoteFS) ReadHead(ctx context.Context, path string, n int) ([]byte, er
 	return []byte(res.Stdout), nil
 }
 
-func (r *RemoteFS) WriteFile(ctx context.Context, path string, data []byte, _ os.FileMode) error {
-	// 必须是 cat > 文件：临时文件加 rename 会换 inode，单文件 bind mount 会失效。
-	res, err := r.run(ctx, "cat > "+QuotePath(path), string(data), 64<<10)
-	if err != nil {
-		return err
-	}
-	if res.ExitCode != 0 {
-		return commandError(res)
-	}
-	return nil
-}
-
-// replaceScript 核对 $1 的内容摘要（$2 是 sha256，$3 是 md5，用机器上有的那个），
-// 一致才把标准输入写进去。
-const replaceScript = `if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum < "$1") want=$2
-elif command -v md5sum >/dev/null 2>&1; then got=$(md5sum < "$1") want=$3
-else echo '这台机器没有 sha256sum 或 md5sum，无法核对文件有没有被别人改过，没有写入' >&2; exit 93
-fi
-[ "${got%% *}" = "$want" ] || exit 91
-cat > "$1"`
-
 func (r *RemoteFS) Replace(ctx context.Context, path string, old, data []byte) error {
-	sha, md := sha256.Sum256(old), md5.Sum(old)
-	res, err := r.run(ctx, shScript(replaceScript, QuotePath(path), hex.EncodeToString(sha[:]), hex.EncodeToString(md[:])),
-		string(data), 64<<10)
-	if err != nil {
-		return err
-	}
-	switch res.ExitCode {
-	case 0:
-		return nil
-	case 91:
-		return ErrConflict
-	}
-	return commandError(res)
+	return r.put(ctx, path, path, old, data)
 }
 
-// shScript 拼出用 POSIX sh 执行 script 的命令，不受登录 shell 是哪种的影响。
-// args 依次是脚本里的 $1、$2……，须已按需加好引号，由登录 shell 展开。
-func shScript(script string, args ...string) string {
-	return "sh -c " + Quote(script) + " sh " + strings.Join(args, " ")
+func (r *RemoteFS) Create(ctx context.Context, path string, data []byte) error {
+	return r.put(ctx, path, "", nil, data)
+}
+
+func (r *RemoteFS) Move(ctx context.Context, src, dst string, old, data []byte) error {
+	return r.put(ctx, dst, src, old, data)
 }
 
 func (r *RemoteFS) Remove(ctx context.Context, path string) error {

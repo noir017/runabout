@@ -107,7 +107,7 @@ Each host can set `workdir`; relative paths on that host resolve there, and with
 
 Hosts marked `approval: true` are probed only when `approval_check` exits 0; otherwise they are skipped and shown as not probed. runabout does not implement approval — the SSH layer blocks until the user approves.
 
-Remote file writes overwrite in place (`cat > file`) so the inode does not change. Multi-file patches cannot be rolled back if the connection drops; the result lists what was written and what was not. Remote path deny rules match literally and do not resolve symlinks.
+File writes are all-or-nothing, locally and remotely: the new content goes to a temporary file in the same directory, is checked, and then renamed into place, so a dropped connection or a full disk leaves the original untouched. The inode changes; files that cannot be replaced this way (mounted on their own into a container, hard-linked, owner or mode cannot be kept, directory not writable) are refused with the reason. A write is also refused when the file changed after it was read. Multi-file patches cannot be rolled back if the connection drops halfway; the result lists which files were written and which were not. Remote path deny rules match literally and do not resolve symlinks.
 
 ## Upstream MCP passthrough
 
