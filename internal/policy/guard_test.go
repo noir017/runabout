@@ -124,7 +124,7 @@ func TestConfirms(t *testing.T) {
 		"rmmod binder",
 		"modprobe -r overlay",
 		"cat ~/.ssh/id_rsa",
-		"base64 ~/.ssh/igithub",
+		"base64 ~/.ssh/deploy_rsa",
 		"cat /home/user/.config/gh/hosts.yml",
 		"crontab -r",
 		"docker system prune -a --volumes",

@@ -46,7 +46,8 @@ auth:
     - username: "noir017"
       password_hash: "$2a$12$替换成 hash-password 的输出"
 
-  # ChatGPT 添加连接器时靠动态注册自助接入（RFC 7591），关掉就得手工预置客户端。
+  # ChatGPT 添加连接器时靠动态注册自助接入（RFC 7591）。关掉后已注册的客户端不受影响，
+  # 新的接不进来，要加的时候临时打开。
   allow_dynamic_registration: true
   # 非空时 /oauth/register 需要带该 Bearer 令牌，可挡住陌生人乱注册。
   registration_token: ""

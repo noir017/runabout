@@ -506,7 +506,6 @@ func Default() *Config {
 			ReadDenyPaths: []string{
 				"/etc/shadow", "/etc/gshadow",
 				"**/.ssh/id_*", "**/.ssh/*_rsa", "**/.ssh/*_ed25519", "**/.ssh/*_ecdsa",
-				"**/.ssh/igithub", "**/.ssh/gcp_key",
 				"**/.aws/credentials", "**/.config/gh/hosts.yml", "**/.docker/config.json",
 				"**/.kube/config", "**/.netrc",
 				"**/.fleetherd/web-bridge/**",

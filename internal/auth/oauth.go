@@ -229,7 +229,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.cfg.Auth.AllowDynamicRegistration {
-		oauthError(w, http.StatusForbidden, "access_denied", "本服务已关闭动态客户端注册；请在配置里预置客户端或打开 auth.allow_dynamic_registration")
+		oauthError(w, http.StatusForbidden, "access_denied", "本服务已关闭动态客户端注册；新客户端要接入，先打开 auth.allow_dynamic_registration，注册完再关")
 		return
 	}
 	if tok := s.cfg.Auth.RegistrationToken; tok != "" {
