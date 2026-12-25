@@ -68,7 +68,7 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - raw=true 时不加行号，适合需要原样内容的场景。
 - 图片（png/jpg/gif/webp/bmp）会以图像形式返回；长边超过 %d 像素或处理后超过 %s 时自动缩小并转成 JPEG。%s%s
 - 服务端启用视觉描述时，图片后还会附一段文字说明。
-- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file。
+- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file；管道、设备等特殊文件不读。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
 			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, props, "path"),
@@ -342,7 +342,7 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		return mcp.ToolError("等待 %s 的其它改动时调用已结束，没有改动", abs), nil
 	}
 	defer unlock()
-	fsys := fleet.LocalFS{NewFileMode: mode}
+	fsys := fleet.LocalFS{NewFileMode: mode, MaxBytes: max(t.d.Cfg.Tools.FS.MaxReadBytes, t.d.Cfg.Tools.FS.MaxWriteBytes)}
 	old, err := fsys.ReadFile(cc.Ctx, abs)
 	existed, oldSize := err == nil, int64(len(old))
 	switch content := []byte(a.Content); {

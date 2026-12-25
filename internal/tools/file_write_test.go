@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/noir017/runabout/internal/config"
+	"github.com/noir017/runabout/internal/fleet"
 )
 
 // 本文件守住改文件的底线：要么整份写成，要么原文件一个字节不变；说成功就真的成功。
@@ -652,5 +656,95 @@ func TestRemoteDeleteDetectsForeignChange(t *testing.T) {
 	}
 	if !exists(f) || readFile(t, f) != "one\n别人加的\n" {
 		t.Error("别人改过的文件被删掉了")
+	}
+}
+
+// 管道、设备、socket 没有内容可读：立即说明类型，不能卡住，也不能一直吃内存。
+func TestSpecialFilesAreRefusedQuickly(t *testing.T) {
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		fifo := filepath.Join(dir, "pipe")
+		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+			t.Skipf("建不了管道: %v", err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(fifo, link); err != nil {
+			t.Fatal(err)
+		}
+		type step struct {
+			name, say string
+			run       func() (string, bool)
+		}
+		read := func(p string) func() (string, bool) {
+			return func() (string, bool) {
+				return call(t, &readTool{d: d}, map[string]any{"target": target, "path": p, "limit": 5})
+			}
+		}
+		for _, s := range []step{
+			{"read 管道", "命名管道", read(fifo)},
+			{"read 指向管道的软链", "命名管道", read(link)},
+			{"read /dev/zero", "设备文件", read("/dev/zero")},
+			{"edit 管道", "命名管道", func() (string, bool) { return changeFile(t, d, "edit", target, fifo, "a", "b") }},
+			{"apply_patch 管道", "命名管道", func() (string, bool) { return changeFile(t, d, "apply_patch", target, fifo, "a", "b") }},
+			{"apply_patch 删管道", "命名管道", func() (string, bool) { return applyPatch(t, d, target, "*** Delete File: "+fifo) }},
+		} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if out, isErr := s.run(); !isErr || !strings.Contains(out, s.say) {
+					t.Errorf("%s: 应说明是%s: %s", s.name, s.say, out)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: 卡住了", s.name)
+			}
+		}
+		if !exists(fifo) {
+			t.Error("管道不该被删")
+		}
+	})
+}
+
+// 大小显示为 0、读起来却没完的文件，读取时另有字节上限。
+func TestReadStopsAtByteLimit(t *testing.T) {
+	d, dir := newTestDeps(t)
+	d.Cfg.Tools.FS.MaxReadBytes, d.Cfg.Tools.FS.MaxImageBytes, d.Cfg.Tools.FS.MaxImageSourceBytes = 1000, 1000, 1000
+	f := filepath.Join(dir, "big")
+	writeTestFile(t, f, strings.Repeat("0123456789\n", 200))
+	fsys, _ := d.fsFor(targetInfo{name: "local"})
+	if data, err := fsys.ReadFile(context.Background(), f); err == nil || len(data) > 0 {
+		t.Errorf("超过上限应报错，却读到 %d 字节", len(data))
+	}
+	if err := os.Truncate(f, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := fsys.ReadFile(context.Background(), f); err != nil || len(data) != 1000 {
+		t.Errorf("刚好到上限应能读: %d 字节，%v", len(data), err)
+	}
+}
+
+// 看状态之后、打开之前文件被换成管道，也不能卡住。
+func TestLocalReadNeverBlocksOnPipe(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("建不了管道: %v", err)
+	}
+	done := make(chan error, 2)
+	go func() {
+		_, err := fleet.LocalFS{}.ReadFile(context.Background(), fifo)
+		done <- err
+		_, err = fleet.LocalFS{}.ReadHead(context.Background(), fifo, 10)
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("应报错")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("卡住了")
+		}
 	}
 }

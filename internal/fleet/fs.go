@@ -76,8 +76,13 @@ type FS interface {
 	MkdirAll(ctx context.Context, path string) error
 }
 
+// defaultMaxRead 是没有指定 MaxBytes 时的单次读取上限。
+const defaultMaxRead = 4 << 20
+
 // LocalFS 直接操作本机文件。
 type LocalFS struct {
+	// MaxBytes 是单次读取上限，超过直接报错而不是截断；0 表示 defaultMaxRead。
+	MaxBytes    int
 	NewFileMode os.FileMode // 新建文件的权限，0 表示 0644
 }
 
@@ -127,25 +132,40 @@ var specialNames = map[string]string{
 	"other":    "特殊文件",
 }
 
-func (LocalFS) ReadFile(_ context.Context, path string) ([]byte, error) {
-	return os.ReadFile(path)
+func (l LocalFS) ReadFile(_ context.Context, path string) ([]byte, error) {
+	limit := l.MaxBytes
+	if limit <= 0 {
+		limit = defaultMaxRead
+	}
+	// 不能只看文件大小：/proc 里的文件显示为 0 字节，读的时候也可能还在变长。
+	data, err := readRegular(path, limit+1)
+	if err == nil && len(data) > limit {
+		return nil, fmt.Errorf("文件超过 %d 字节", limit)
+	}
+	return data, err
 }
 
 func (LocalFS) ReadHead(_ context.Context, path string, n int) ([]byte, error) {
 	if n <= 0 {
 		return nil, nil
 	}
-	f, err := os.Open(path)
+	return readRegular(path, n)
+}
+
+// readRegular 读普通文件的开头最多 n 字节。打开之后再确认一次类型：看状态之后它可能被换成了
+// 管道，而管道在 open 时就会卡住，所以用非阻塞方式打开（对普通文件没有影响）。
+func readRegular(path string, n int) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, n)
-	read, err := io.ReadFull(f, buf)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if st, err := f.Stat(); err != nil {
 		return nil, err
+	} else if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s 不是普通文件", path)
 	}
-	return buf[:read], nil
+	return io.ReadAll(io.LimitReader(f, int64(n)))
 }
 
 func (LocalFS) MkdirAll(_ context.Context, path string) error { return os.MkdirAll(path, 0o755) }
@@ -238,7 +258,7 @@ func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 func (r *RemoteFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	limit := r.MaxBytes
 	if limit <= 0 {
-		limit = 4 << 20
+		limit = defaultMaxRead
 	}
 	res, err := r.runBinary(ctx, "cat -- "+QuotePath(path), "", limit+1)
 	if err != nil {

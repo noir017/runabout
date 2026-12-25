@@ -198,15 +198,9 @@ func (d *Deps) resolveTargetFor(p mcp.Principal, name string) (targetInfo, error
 // fsFor 返回目标机器上的文件操作层与路径守卫。
 func (d *Deps) fsFor(t targetInfo) (fleet.FS, *policy.PathGuard) {
 	guard := d.Paths.ForTarget(t.name)
+	limit := max(d.Cfg.Tools.FS.MaxReadBytes, d.Cfg.Tools.FS.MaxImageBytes, d.Cfg.Tools.FS.MaxImageSourceBytes)
 	if !t.remote {
-		return fleet.LocalFS{}, guard
-	}
-	limit := d.Cfg.Tools.FS.MaxReadBytes
-	if d.Cfg.Tools.FS.MaxImageBytes > limit {
-		limit = d.Cfg.Tools.FS.MaxImageBytes
-	}
-	if d.Cfg.Tools.FS.MaxImageSourceBytes > limit {
-		limit = d.Cfg.Tools.FS.MaxImageSourceBytes
+		return fleet.LocalFS{MaxBytes: limit}, guard
 	}
 	return &fleet.RemoteFS{Runner: d.fleetOrLocal(), Target: t.name, MaxBytes: limit}, guard
 }

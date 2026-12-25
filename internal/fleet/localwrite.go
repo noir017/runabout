@@ -163,7 +163,7 @@ func stage(dir string, data []byte, attrs func(*os.File) error) (name string, er
 
 // unchanged 核对 path 的内容仍是先前读到的 old。
 func unchanged(path string, old []byte) error {
-	now, err := os.ReadFile(path)
+	now, err := readRegular(path, len(old)+1)
 	if err != nil {
 		return err
 	}
