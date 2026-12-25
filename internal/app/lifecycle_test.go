@@ -184,6 +184,16 @@ func (s *service) job(name string, seconds int) (cmd string, started func(), ali
 		mark
 }
 
+// dead 等进程组消失；子进程可能晚一点才被 init 回收，所以留 3 秒。
+func dead(alive func() bool) bool {
+	for deadline := time.Now().Add(3 * time.Second); alive(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
+}
+
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -229,7 +239,7 @@ func TestShutdownStopsRunningCalls(t *testing.T) {
 			t.Errorf("%s 的客户端应收到停机说明，得到 %q, %v", name, r.body, r.err)
 		}
 	}
-	if aliveA() || aliveB() || exists(markA) || exists(markB) {
+	if !dead(aliveA) || !dead(aliveB) || exists(markA) || exists(markB) {
 		t.Error("命令应随停机终止，没有残留进程")
 	}
 	recs := s.audit("tool_call")
@@ -271,7 +281,7 @@ func TestShutdownInterruptsWaitingForOutput(t *testing.T) {
 	if r := <-waiting; !strings.Contains(r.body, "可以重试") {
 		t.Errorf("只读调用应说可以重试: %q, %v", r.body, r.err)
 	}
-	if alive() {
+	if !dead(alive) {
 		t.Error("后台任务应随服务结束")
 	}
 }
@@ -306,5 +316,71 @@ func TestKilledServiceBackfillsAudit(t *testing.T) {
 			t.Errorf("补的记录应带开始时间、工具名和编号: %v", got)
 		}
 		s.stop(syscall.SIGKILL)
+	}
+}
+
+func (s *service) cancel(session, id string) {
+	s.t.Helper()
+	if _, err := s.post(session, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":`+id+`,"reason":"用户点了停止"}}`); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// 客户端取消：同一会话的才认；没带会话头的按凭据加请求 id 认，对应多个就不动。
+func TestCancelNotificationStopsCall(t *testing.T) {
+	s := newService(t, "")
+	run := func(name, session string) (<-chan reply, func() bool, string) {
+		cmd, started, alive, mark := s.job(name, 60)
+		ch := s.callAsync(session, 7, "shell", map[string]any{"command": cmd})
+		started()
+		return ch, alive, mark
+	}
+
+	call, alive, mark := run("mine", "sess-a")
+	s.cancel("sess-b", "7")
+	s.cancel("", "7")
+	s.cancel("sess-a", "8")
+	s.cancel("sess-a", `"7"`)
+	time.Sleep(300 * time.Millisecond)
+	if !alive() {
+		t.Fatal("别的会话、不带会话头、别的 id、类型不同的 id 都不该取消到它")
+	}
+	s.cancel("sess-a", "7")
+	select {
+	case r := <-call:
+		if r.err != nil || strings.TrimSpace(r.body) != "" {
+			t.Errorf("取消的请求按规范不回结果，得到 %q, %v", r.body, r.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消后 3 秒内没有结束")
+	}
+	if !dead(alive) || exists(mark) {
+		t.Error("命令应已终止")
+	}
+
+	// 两个没带会话头的客户端用了同一个 id：分不清是谁的，都不动。
+	_, aliveA, _ := run("anon-a", "")
+	_, aliveB, _ := run("anon-b", "")
+	s.cancel("", "7")
+	time.Sleep(300 * time.Millisecond)
+	if !aliveA() || !aliveB() {
+		t.Fatal("对应多个调用时不该取消")
+	}
+	recs := s.audit("tool_call")
+	if len(recs) != 1 || recs[0]["canceled"] != true || recs[0]["client_gone"] != nil {
+		t.Fatalf("应只有被取消的那条审计，标 canceled: %v", recs)
+	}
+	s.stop(syscall.SIGTERM)
+
+	s.start()
+	only, aliveOnly, _ := run("anon", "")
+	s.cancel("", "7")
+	select {
+	case <-only:
+	case <-time.After(3 * time.Second):
+		t.Fatal("没带会话头、但只对应一个调用时应取消")
+	}
+	if !dead(aliveOnly) {
+		t.Error("命令应已终止")
 	}
 }

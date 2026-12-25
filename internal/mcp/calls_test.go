@@ -166,3 +166,38 @@ func TestClientGoneIsMarkedForEveryTool(t *testing.T) {
 		}
 	}
 }
+
+// 取消只认同一个凭据；请求 id 的字符串和数字不是一回事；会话之间互不影响。
+func TestCancelRequestMatching(t *testing.T) {
+	alice, bob := Principal{Subject: "alice", Method: "static"}, Principal{Subject: "bob", Method: "static"}
+	cases := []struct {
+		name        string
+		session     string
+		sessionless bool
+		who         Principal
+		id          string
+		want        int
+	}{
+		{"同会话同 id", "s1", false, alice, `1`, 1},
+		{"令牌换新后仍是同一客户端", "s1", false, Principal{Subject: "alice", Method: "static", TokenID: "new"}, `1`, 1},
+		{"别的会话", "s2", false, alice, `1`, 0},
+		{"别的凭据拿到了会话 id", "s1", false, bob, `1`, 0},
+		{"字符串 id", "s1", false, alice, `"1"`, 0},
+		{"没带会话头，只对应一个", "tmp", true, bob, `1`, 1},
+		{"没带会话头，对应两个", "tmp", true, alice, `1`, 0},
+		{"没有这个 id", "s1", false, alice, `9`, 0},
+	}
+	for _, tc := range cases {
+		var table callTable
+		add := func(session string, sessionless bool, who Principal) {
+			table.begin(context.Background(), &activeCall{session: session, sessionless: sessionless, principal: who, requestID: requestKey(json.RawMessage(`1`))})
+		}
+		add("s1", false, alice)
+		add("t1", true, alice)
+		add("t2", true, alice)
+		add("t3", true, bob)
+		if got := table.cancelRequest(tc.session, tc.sessionless, tc.who, requestKey(json.RawMessage(tc.id))); got != tc.want {
+			t.Errorf("%s：叫停 %d 个，应为 %d", tc.name, got, tc.want)
+		}
+	}
+}

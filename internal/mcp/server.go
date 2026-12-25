@@ -178,19 +178,28 @@ func (s *Server) Dispatch(ctx context.Context, sessionID, protoVer string, msg *
 		}
 		return nil
 	}
+	if rpcErr == errNoReply {
+		return nil
+	}
 	if rpcErr != nil {
 		return newErrorResponse(msg.ID, rpcErr)
 	}
 	return newResponse(msg.ID, result)
 }
 
+// errNoReply 表示请求已被客户端取消，按规范不再回结果。
+var errNoReply = &RPCError{Message: "请求已取消"}
+
 func (s *Server) call(ctx context.Context, sessionID, protoVer string, msg *Message) (any, *RPCError) {
 	switch msg.Method {
 	case "initialize":
 		return s.handleInitialize(msg.Params)
 
-	case "notifications/initialized", "notifications/cancelled", "notifications/progress",
-		"notifications/roots/list_changed":
+	case "notifications/cancelled":
+		s.handleCancelled(ctx, sessionID, msg.Params)
+		return map[string]any{}, nil
+
+	case "notifications/initialized", "notifications/progress", "notifications/roots/list_changed":
 		return map[string]any{}, nil
 
 	case "ping":
@@ -203,7 +212,7 @@ func (s *Server) call(ctx context.Context, sessionID, protoVer string, msg *Mess
 		return s.handleListTools(ctx), nil
 
 	case "tools/call":
-		return s.handleCallTool(ctx, sessionID, protoVer, msg.Params)
+		return s.handleCallTool(ctx, sessionID, protoVer, msg)
 
 	// 未声明能力但部分客户端仍会探测，返回空列表比报错更省事。
 	case "prompts/list":
@@ -269,9 +278,25 @@ func (s *Server) handleListTools(ctx context.Context) ListToolsResult {
 	return ListToolsResult{Tools: defs}
 }
 
-func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string, raw json.RawMessage) (any, *RPCError) {
+// handleCancelled 叫停客户端要取消的那次工具调用。只有工具调用会登记，别的请求（包括 initialize）不受影响；
+// 找不到就忽略：多半是刚好已经结束。
+func (s *Server) handleCancelled(ctx context.Context, sessionID string, raw json.RawMessage) {
+	var p CancelledParams
+	if json.Unmarshal(raw, &p) != nil {
+		return
+	}
+	id := requestKey(p.RequestID)
+	if id == "" {
+		return
+	}
+	n := s.calls.cancelRequest(sessionID, isSessionless(ctx), PrincipalFromContext(ctx), id)
+	s.log.Info("收到取消通知", "request_id", Truncate(string(p.RequestID), 64), "stopped", n,
+		"reason", Truncate(p.Reason, 200))
+}
+
+func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string, msg *Message) (any, *RPCError) {
 	var p CallToolParams
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
 		return nil, Errorf(CodeInvalidParams, "tools/call 参数无法解析: %v", err)
 	}
 	s.mu.RLock()
@@ -287,7 +312,8 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		args = json.RawMessage("{}")
 	}
 	call := &activeCall{
-		principal: PrincipalFromContext(ctx), session: sessionID, tool: p.Name, args: args,
+		principal: PrincipalFromContext(ctx), session: sessionID, sessionless: isSessionless(ctx),
+		requestID: requestKey(msg.ID), tool: p.Name, args: args,
 		detail: CallAudit{CallID: idgen.New("call")}, start: time.Now(),
 	}
 	ctx, ok = s.calls.begin(ctx, call)
@@ -333,6 +359,9 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 	}
 	s.audit(call, isErr, errMsg, &extra)
 
+	if extra.Canceled {
+		return nil, errNoReply
+	}
 	if isRPCErr {
 		// 协议层错误（参数非法等）用 JSON-RPC error；其余按 isError 回给模型。
 		return nil, rpcErr

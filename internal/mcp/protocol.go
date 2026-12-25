@@ -65,6 +65,12 @@ func newErrorResponse(id json.RawMessage, err *RPCError) *Response {
 	return &Response{JSONRPC: jsonRPCVersion, ID: id, Error: err}
 }
 
+// CancelledParams 是 notifications/cancelled 的参数。
+type CancelledParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
 // ---------- initialize ----------
 
 type Implementation struct {
@@ -159,16 +165,18 @@ type CallAudit struct {
 	ProcessID    string
 	// 以下几项说明调用为什么没跑完就停了，最多一项为 true。
 	ClientGone bool // 调用方断开了连接
+	Canceled   bool // 调用方发来取消通知
 	Shutdown   bool // 服务停机
 }
 
 // MarkStopped 按 StopCause 给的原因打上标记。工具自己标了，就表示它的返回已经讲清楚做到哪一步。
 func (a *CallAudit) MarkStopped(cause error) {
 	a.ClientGone = cause == ErrClientGone
+	a.Canceled = cause == ErrCanceled
 	a.Shutdown = cause == ErrShutdown
 }
 
-func (a *CallAudit) stopped() bool { return a.ClientGone || a.Shutdown }
+func (a *CallAudit) stopped() bool { return a.ClientGone || a.Canceled || a.Shutdown }
 
 // RawResult 用上游返回的原始 JSON 作为序列化结果。Content 与 IsError 仍会
 // 被填写，供审计与协议层判断使用，但不会影响最终输出。

@@ -53,8 +53,9 @@ type Record struct {
 	Truncated    *bool  `json:"truncated,omitempty"`
 	Backgrounded bool   `json:"backgrounded,omitempty"`
 	ProcessID    string `json:"process_id,omitempty"`
-	// 以下几项说明调用为什么没跑完：客户端断开、服务停机、服务异常退出（下次启动时补的记录）。
+	// 以下几项说明调用为什么没跑完：客户端断开、客户端取消、服务停机、服务异常退出（下次启动时补的记录）。
 	ClientGone  bool   `json:"client_gone,omitempty"`
+	Canceled    bool   `json:"canceled,omitempty"`
 	Shutdown    bool   `json:"shutdown,omitempty"`
 	Interrupted bool   `json:"interrupted,omitempty"`
 	StartedAt   string `json:"started_at,omitempty"` // 只有补的记录才有，ts 是补写的时间
@@ -165,7 +166,7 @@ func (l *Logger) toolRecord(p mcp.Principal, session, tool string, args json.Raw
 		r.CallID = extra.CallID
 		r.ExitCode, r.TimedOut, r.Truncated = extra.ExitCode, extra.TimedOut, extra.Truncated
 		r.Backgrounded, r.ProcessID = extra.Backgrounded, extra.ProcessID
-		r.ClientGone, r.Shutdown = extra.ClientGone, extra.Shutdown
+		r.ClientGone, r.Canceled, r.Shutdown = extra.ClientGone, extra.Canceled, extra.Shutdown
 	}
 	switch {
 	case !l.cfg.LogArgs:

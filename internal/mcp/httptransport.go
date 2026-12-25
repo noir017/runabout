@@ -194,6 +194,9 @@ func (t *HTTPTransport) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(headerProtoVer, sess.proto)
 
+	if r.Header.Get(headerSessionID) == "" {
+		r = r.WithContext(withoutSession(r.Context()))
+	}
 	hasReq := false
 	for _, m := range msgs {
 		if !m.IsNotification() {
