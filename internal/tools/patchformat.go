@@ -66,8 +66,7 @@ func parsePatch(src string) ([]patchOp, error) {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	lines := strings.Split(src, "\n")
 
-	// 去掉可能存在的 ``` 代码围栏。
-	lines = stripFences(lines)
+	lines = stripOuterFence(lines)
 
 	i := 0
 	// 跳过 Begin Patch 之前的闲话。
@@ -234,16 +233,28 @@ func isFileMarker(line string) bool {
 		strings.HasPrefix(t, markDeleteFile)
 }
 
-func stripFences(lines []string) []string {
-	out := make([]string, 0, len(lines))
+// stripOuterFence 去掉包在整份补丁外面的那对 ``` 围栏，里面的一律是文件内容，不能动。
+// 第一个标记之前、End Patch 之后的行本来就会被忽略，所以要处理的只有一种：开头有围栏，
+// 又没写 End Patch，收尾的围栏会被当成最后一个文件的内容。
+func stripOuterFence(lines []string) []string {
+	opened := false
 	for _, l := range lines {
-		t := strings.TrimSpace(l)
-		if strings.HasPrefix(t, "```") {
-			continue
+		if strings.TrimSpace(l) == markBeginPatch || isFileMarker(l) {
+			break
 		}
-		out = append(out, l)
+		opened = opened || strings.HasPrefix(strings.TrimSpace(l), "```")
 	}
-	return out
+	last := len(lines) - 1
+	for last >= 0 && strings.TrimSpace(lines[last]) == "" {
+		last--
+	}
+	if !opened || last < 0 {
+		return lines
+	}
+	if t := strings.TrimSpace(lines[last]); len(t) >= 3 && strings.Trim(t, "`") == "" {
+		return lines[:last]
+	}
+	return lines
 }
 
 func validateOps(ops []patchOp) ([]patchOp, error) {
