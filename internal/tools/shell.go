@@ -128,11 +128,16 @@ func (t *shellTool) timeoutDoc() string {
 // outputLimitDoc 是工具说明里关于输出上限与超限落盘的一条。
 func (t *shellTool) outputLimitDoc() string {
 	cfg := t.d.Cfg.Tools.Shell
-	if cfg.MaxSpillBytes > 0 {
-		return fmt.Sprintf("输出超过 %d 字节会保留头尾、省略中间，并自动将完整输出落盘到本机临时文件（单文件上限 %s），返回落盘路径供 read/search 查阅。",
-			cfg.MaxOutputBytes, formatHumanBytes(cfg.MaxSpillBytes))
+	if cfg.MaxSpillBytes <= 0 {
+		return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节会保留头尾、省略中间。", cfg.MaxOutputBytes)
 	}
-	return fmt.Sprintf("输出超过 %d 字节会保留头尾、省略中间。", cfg.MaxOutputBytes)
+	keep := "只保留头尾"
+	if cfg.PreviewBytes > 0 && cfg.PreviewBytes < cfg.MaxOutputBytes {
+		keep = fmt.Sprintf("只返回头尾共 %d 字节的预览", cfg.PreviewBytes)
+	}
+	return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节时%s，完整输出自动落盘到本机临时文件（单文件上限 %s）并返回路径；"+
+		"要看其余部分直接用 read/search 查该文件，不用重跑命令。",
+		cfg.MaxOutputBytes, keep, formatHumanBytes(cfg.MaxSpillBytes))
 }
 
 func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -274,6 +279,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		Env:            a.Env,
 		Stdin:          a.Stdin,
 		MaxOutputBytes: cfg.MaxOutputBytes,
+		PreviewBytes:   t.d.previewBytes(cc.Principal, target.remote),
 		Spill:          t.d.spillConfig("shell"),
 	}
 	started := time.Now()
@@ -285,7 +291,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	if opt.handoff {
 		spec.Detach = func(proc fleet.Process) bool {
 			triedHandoff = true
-			handed, shown = t.adopt(proc, a, target, workdir, started)
+			handed, shown = t.adopt(proc, a, target, workdir, started, spec.PreviewBytes)
 			return handed != nil
 		}
 	}
@@ -336,10 +342,10 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	if res.Truncated {
 		localTarget := t.d.spillReadTarget(cc.Principal, target)
 		var notices []string
-		if n := formatSpillNotice("stdout", res.StdoutSpill, localTarget, false); n != "" {
+		if n := t.d.spillNotice("stdout", res.StdoutSpill, localTarget, false); n != "" {
 			notices = append(notices, n)
 		}
-		if n := formatSpillNotice("stderr", res.StderrSpill, localTarget, false); n != "" {
+		if n := t.d.spillNotice("stderr", res.StderrSpill, localTarget, false); n != "" {
 			notices = append(notices, n)
 		}
 		if len(notices) == 0 {
@@ -453,13 +459,13 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 
 // adopt 把前台超时、仍在运行的进程登记成后台进程，返回登记结果与截至此刻的输出。
 // 后台进程表满了返回 nil，调用方照旧杀掉。
-func (t *shellTool) adopt(proc fleet.Process, a shellArgs, target targetInfo, workdir string, started time.Time) (*Proc, string) {
+func (t *shellTool) adopt(proc fleet.Process, a shellArgs, target targetInfo, workdir string, started time.Time, preview int) (*Proc, string) {
 	p := &Proc{
 		Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
 		Started: started, HandedOff: true, proc: proc, out: proc.Out(), done: make(chan struct{}),
 	}
 	// 截至此刻的输出随本次结果返回，only_new 从这之后算起，不重复交付。
-	shown, _, next := p.out.Since(0)
+	shown, _, next := p.out.Preview(0, preview)
 	p.cursor = next
 	if err := t.d.Procs.Add(p); err != nil {
 		t.d.Log.Info("前台命令超时，后台进程已满，照旧终止", "target", target.name, "err", err)
@@ -479,7 +485,7 @@ func (t *shellTool) handedOffResult(principal mcp.Principal, p *Proc, shown stri
 	sb.WriteString("已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。\n")
 	spill := p.out.SpillInfo()
 	if spill.Path != "" {
-		sb.WriteString(formatSpillNotice("", spill, t.d.spillReadTarget(principal, target), p.Running()))
+		sb.WriteString(t.d.spillNotice("", spill, t.d.spillReadTarget(principal, target), p.Running()))
 		sb.WriteByte('\n')
 	}
 	sb.WriteByte('\n')

@@ -82,23 +82,8 @@ func (w *CapWriter) Write(p []byte) (int, error) {
 	written := len(p)
 	newTotal := w.total + written
 	if !w.binary && w.spillCfg.MaxBytes > 0 && !w.spillDisabled && !w.closed && newTotal > w.limit {
-		if !w.spillTried {
-			w.spillTried = true
-			f, path, err := createSpillFile(w.spillCfg)
-			if err != nil {
-				slog.Warn("创建超限输出落盘文件失败，降级为纯截断", "dir", w.spillCfg.Dir, "err", err)
-				w.spillFailed = true
-			} else {
-				w.spillFile = f
-				w.spillPath = path
-				// 首次跨过阈值时，head + tail 尚未丢弃任何字节，先完整刷入历史缓冲再写本次数据。
-				w.writeSpillLocked(w.head)
-				w.writeSpillLocked(w.tail)
-				w.writeSpillLocked(p)
-			}
-		} else {
-			w.writeSpillLocked(p)
-		}
+		w.openSpillLocked()
+		w.writeSpillLocked(p)
 	}
 	w.newlines += int64(bytes.Count(p, []byte{'\n'}))
 	w.lastByte = p[len(p)-1]
@@ -121,6 +106,43 @@ func (w *CapWriter) Write(p []byte) (int, error) {
 		w.tail = w.tail[len(w.tail)-tailCap:]
 	}
 	return written, nil
+}
+
+// openSpillLocked 建落盘文件并刷入已缓冲的全部输出，只尝试一次。
+// 必须在 head + tail 丢弃任何字节之前调用，否则文件里会缺一段。
+func (w *CapWriter) openSpillLocked() {
+	if w.spillTried {
+		return
+	}
+	w.spillTried = true
+	f, path, err := createSpillFile(w.spillCfg)
+	if err != nil {
+		slog.Warn("创建超限输出落盘文件失败，降级为纯截断", "dir", w.spillCfg.Dir, "err", err)
+		w.spillFailed = true
+		return
+	}
+	w.spillFile = f
+	w.spillPath = path
+	w.writeSpillLocked(w.head)
+	w.writeSpillLocked(w.tail)
+}
+
+// EnsureSpill 保证已写入的输出能在落盘文件里找到，返回是否做到。没超过自身上限的流
+// 平时不落盘；两个流合计超限、它也要被裁成预览时，由调用方在写入结束后补落。
+func (w *CapWriter) EnsureSpill() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.spillPath != "" {
+		return true
+	}
+	if w.binary || w.spillCfg.MaxBytes <= 0 || w.spillDisabled || w.spillTried || w.total > len(w.head)+len(w.tail) {
+		return false
+	}
+	w.openSpillLocked()
+	if w.closed {
+		w.closeSpillFileLocked()
+	}
+	return w.spillPath != ""
 }
 
 func (w *CapWriter) writeSpillLocked(chunk []byte) {
@@ -212,16 +234,74 @@ func (w *CapWriter) Since(off int) (text string, skipped, next int) {
 }
 
 func (w *CapWriter) sinceLocked(off int) (string, int, int) {
+	headPart, tailPart, skipped, next := w.partsLocked(off)
+	return renderOutput(headPart, tailPart, skipped, w.total), skipped, next
+}
+
+// Preview 和 Since 一样从 off 读起，但这段输出超过收集器上限、且完整内容已经落盘时，
+// 只返回头尾合计 n 字节：反正能从文件里查，没必要把上限那么多内容都塞给调用方。
+// 没落盘（关闭或失败）时丢了就找不回来，照 Since 给足上限；n <= 0 等同 Since。
+func (w *CapWriter) Preview(off, n int) (text string, skipped, next int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if n <= 0 || w.spillPath == "" || w.total-off <= w.limit {
+		return w.sinceLocked(off)
+	}
+	return w.clipLocked(off, n)
+}
+
+// Clip 返回全部输出的头尾合计 n 字节；本来就不超过 n 时原样返回。
+func (w *CapWriter) Clip(n int) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	text, _, _ := w.clipLocked(0, n)
+	return text
+}
+
+// clipLocked 把 off 之后仍保留的输出再裁成头尾合计不超过 n 字节。
+func (w *CapWriter) clipLocked(off, n int) (string, int, int) {
+	headPart, tailPart, skipped, next := w.partsLocked(off)
+	if len(headPart)+len(tailPart) <= n {
+		return renderOutput(headPart, tailPart, skipped, w.total), skipped, next
+	}
+	before := len(headPart) + len(tailPart)
+	if skipped == 0 {
+		// 没有缺口，head、tail 只是缓冲的分界，接起来再按 n 重新分头尾。
+		body := append(append(make([]byte, 0, before), headPart...), tailPart...)
+		headPart, tailPart = body, body
+	}
+	// 一边用不满一半时，剩下的让给另一边。
+	headN := n / 2
+	tailN := n - headN
+	if len(headPart) < headN {
+		headN = len(headPart)
+		tailN = n - headN
+	} else if len(tailPart) < tailN {
+		tailN = len(tailPart)
+		headN = n - tailN
+	}
+	headPart = headPart[:headN]
+	tailPart = tailPart[len(tailPart)-tailN:]
+	if !w.binary {
+		headPart = headPart[:completePrefixLen(headPart)]
+		tailPart = tailPart[continuationPrefixLen(tailPart):]
+	}
+	skipped += before - len(headPart) - len(tailPart)
+	return renderOutput(headPart, tailPart, skipped, w.total), skipped, next
+}
+
+// partsLocked 取出 off 之后仍保留的输出，分成缺口前后两段。skipped 为 0 时两段首尾相接。
+func (w *CapWriter) partsLocked(off int) (headPart, tailPart []byte, skipped, next int) {
 	if off < 0 {
 		off = 0
 	}
 	if off > w.total {
 		// 游标越界（正常调用不可达）：读取按末尾算，但返回的游标不回退，
 		// 否则调用方下次会重复拿到已经交付过的区间。
-		return "", 0, off
+		return nil, nil, 0, off
 	}
 	if off == w.total {
-		return "", 0, w.total
+		return nil, nil, 0, w.total
 	}
 	h := len(w.head)
 	gapStart, gapEnd := h, w.total-len(w.tail)
@@ -240,15 +320,10 @@ func (w *CapWriter) sinceLocked(off int) (string, int, int) {
 		if !w.binary && off > 0 {
 			n = continuationPrefixLen(body)
 		}
-		if n == 0 {
-			return string(body), 0, w.total
-		}
-		// 游标落在被上一次 Write 切开的字符中间，跳过续字节并说明。
-		return renderOutput(nil, body[n:], n, w.total), n, w.total
+		// n > 0 时游标落在被上一次 Write 切开的字符中间，跳过续字节并计入 skipped。
+		return nil, body[n:], n, w.total
 	}
 
-	var headPart, tailPart []byte
-	skipped := 0
 	if off < gapStart {
 		// head 末尾可能切在多字节字符中间，半个字符无法还原，整段丢掉；
 		// 起点也可能落在字符中间，向后对齐。off=0 是流的开头，没有前一次
@@ -284,7 +359,7 @@ func (w *CapWriter) sinceLocked(off int) (string, int, int) {
 			skipped += n
 		}
 	}
-	return renderOutput(headPart, tailPart, skipped, w.total), skipped, w.total
+	return headPart, tailPart, skipped, w.total
 }
 
 // renderOutput 拼出一次读取的文本：head 部分、省略标记、tail 部分。

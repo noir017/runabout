@@ -60,14 +60,14 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 		Title: "读取文件",
 		Description: fmt.Sprintf(`读取文件内容，默认带行号输出（形如 "  12\t代码"），便于随后用 edit / apply_patch 精确改动（抄原文时去掉行号）。
 
-- 默认从第 1 行起最多 %d 行；大文件请用 offset/limit 分段读。
+- 默认从第 1 行起最多 %d 行，单次最多返回约 %d 字节（按整行截断）；大文件请用 offset/limit 分段读。
 - 单行超过 %d 字符会被截断。
 - raw=true 时不加行号，适合需要原样内容的场景。
 - 图片（png/jpg/gif/webp/bmp）会以图像形式返回；长边超过 %d 像素或处理后超过 %s 时自动缩小并转成 JPEG。%s%s
 - 服务端启用视觉描述时，图片后还会附一段文字说明。
 - 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
-			fs.DefaultLines, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
+			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, props, "path"),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    mcp.Ptr(true),
@@ -156,7 +156,7 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		limit = fs.DefaultLines
 	}
 
-	text, meta := formatLines(string(data), offset, limit, fs.MaxLineChars, a.Raw)
+	text, meta := formatLines(string(data), offset, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
 	meta["path"] = abs
 	meta["size_bytes"] = st.Size
 	if target.labeled {
@@ -166,8 +166,12 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	var header strings.Builder
 	fmt.Fprintf(&header, "%s%s（%s，共 %d 行）", label(target), abs, humanBytes(st.Size), meta["total_lines"])
 	if meta["truncated_lines"] == true {
-		fmt.Fprintf(&header, "\n显示第 %v-%v 行；还有内容未显示，可继续用 offset=%v 读取",
-			meta["start_line"], meta["end_line"], meta["next_offset"])
+		why := ""
+		if meta["byte_limited"] == true {
+			why = fmt.Sprintf("（单次最多返回约 %d 字节）", fs.MaxOutputBytes)
+		}
+		fmt.Fprintf(&header, "\n显示第 %v-%v 行%s；还有内容未显示，可继续用 offset=%v 读取",
+			meta["start_line"], meta["end_line"], why, meta["next_offset"])
 	}
 	if a.ImageURL {
 		header.WriteString("\n注意：image_url 只对图片生效，本次已忽略")
@@ -175,8 +179,9 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	return mcp.Text(header.String() + "\n\n" + text).WithStructured(meta), nil
 }
 
-// formatLines 按行切片并可选加行号。
-func formatLines(content string, offset, limit, maxLineChars int, raw bool) (string, map[string]any) {
+// formatLines 按行切片并可选加行号。累计超过 maxBytes（<= 0 不限）就停在上一个整行，
+// 至少返回一行，保证按 next_offset 续读总能往前走。
+func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw bool) (string, map[string]any) {
 	lines := strings.Split(content, "\n")
 	// 末尾换行会产生一个空元素，不算作一行。
 	if n := len(lines); n > 0 && lines[n-1] == "" {
@@ -194,15 +199,20 @@ func formatLines(content string, offset, limit, maxLineChars int, raw bool) (str
 	selected := lines[start:end]
 
 	var sb strings.Builder
+	byteLimited := false
 	for i, ln := range selected {
 		if maxLineChars > 0 && len(ln) > maxLineChars {
 			ln = truncate(ln, maxLineChars) + fmt.Sprintf("[本行共 %d 字符，已截断]", len(ln))
 		}
-		if raw {
-			sb.WriteString(ln)
-		} else {
-			fmt.Fprintf(&sb, "%6d\t%s", start+i+1, ln)
+		if !raw {
+			ln = fmt.Sprintf("%6d\t%s", start+i+1, ln)
 		}
+		if maxBytes > 0 && i > 0 && sb.Len()+len(ln)+1 > maxBytes {
+			end = start + i
+			byteLimited = true
+			break
+		}
+		sb.WriteString(ln)
 		sb.WriteString("\n")
 	}
 	meta := map[string]any{
@@ -211,6 +221,9 @@ func formatLines(content string, offset, limit, maxLineChars int, raw bool) (str
 		"end_line":        end,
 		"truncated_lines": end < total,
 		"next_offset":     end + 1,
+	}
+	if byteLimited {
+		meta["byte_limited"] = true
 	}
 	if total == 0 {
 		return "(空文件)", meta

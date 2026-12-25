@@ -25,8 +25,18 @@ func (d *Deps) spillReadTarget(p mcp.Principal, target targetInfo) string {
 	return ""
 }
 
-// formatSpillNotice 拼出超限落盘提示。info.Path 为空时返回空串，由调用方退回纯截断提示。
-func formatSpillNotice(stream string, info fleet.SpillInfo, localTarget string, running bool) string {
+// previewBytes 返回 shell 输出超限后返回给调用方的字节数。没配预览，或调用方读不到本机
+// 的落盘文件时，省掉的内容找不回来，照 max_output_bytes 给足。
+func (d *Deps) previewBytes(p mcp.Principal, remote bool) int {
+	cfg := d.Cfg.Tools.Shell
+	if cfg.PreviewBytes <= 0 || (remote && !d.localUsableFor(p)) {
+		return cfg.MaxOutputBytes
+	}
+	return min(cfg.PreviewBytes, cfg.MaxOutputBytes)
+}
+
+// spillNotice 拼出超限落盘提示。info.Path 为空时返回空串，由调用方退回纯截断提示。
+func (d *Deps) spillNotice(stream string, info fleet.SpillInfo, localTarget string, running bool) string {
 	if info.Path == "" {
 		return ""
 	}
@@ -56,6 +66,10 @@ func formatSpillNotice(stream string, info fleet.SpillInfo, localTarget string, 
 		fmt.Fprintf(&sb, "可用 read（target=%q，配合 offset/limit）或 search 查阅。", localTarget)
 	} else {
 		sb.WriteString("可用 read（配合 offset/limit）或 search 查阅。")
+	}
+	// 压成一行的 JSON 之类，read 按 max_line_chars 截行，照上面的提示去读只会白跑一趟。
+	if limit := int64(d.Cfg.Tools.FS.MaxLineChars); limit > 0 && info.Lines > 0 && info.TotalBytes/info.Lines > limit {
+		sb.WriteString("单行很长，read 会截断，请改用 shell（jq、cut -c 等）从文件里取需要的部分。")
 	}
 	return sb.String()
 }

@@ -45,8 +45,8 @@ func TestShellDescriptionReflectsLimitsAndSpill(t *testing.T) {
 	sh := &shellTool{d: d}
 
 	desc := sh.Definition().Description
-	if !strings.Contains(desc, "40000 字节") || !strings.Contains(desc, "落盘") || !strings.Contains(desc, "10 MiB") {
-		t.Errorf("默认说明应反映 40000 字节上限与 10 MiB 落盘:\n%s", desc)
+	if !strings.Contains(desc, "16000 字节") || !strings.Contains(desc, "共 8000 字节的预览") || !strings.Contains(desc, "落盘") || !strings.Contains(desc, "10 MiB") {
+		t.Errorf("默认说明应反映 16000 字节上限、8000 字节预览与 10 MiB 落盘:\n%s", desc)
 	}
 
 	d.Cfg.Tools.Shell.MaxOutputBytes = 12345

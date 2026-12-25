@@ -70,6 +70,35 @@ func (o outputs) discardAllSpills() {
 	}
 }
 
+// collect 在进程结束后把输出填进 res，按 spec 的上限裁剪。
+func (o outputs) collect(res *Result, spec Spec) {
+	so, se := o.stdout, o.stderr
+	res.Stdout, res.Stderr = so.String(), se.String()
+	res.Truncated = so.Truncated() || se.Truncated()
+	if spec.PreviewBytes > 0 && so != se && so.Total()+se.Total() > so.limit {
+		soN, seN := splitBudget(so.Total(), se.Total(), spec.PreviewBytes)
+		if (so.Total() > soN && !so.EnsureSpill()) || (se.Total() > seN && !se.EnsureSpill()) {
+			soN, seN = splitBudget(so.Total(), se.Total(), so.limit)
+		}
+		res.Stdout, res.Stderr = so.Clip(soN), se.Clip(seN)
+		res.Truncated = true
+	}
+	res.StdoutSpill, res.StderrSpill = so.SpillInfo(), se.SpillInfo()
+}
+
+// splitBudget 把 n 字节分给大小为 a、b 的两段：各得一半，用不完的让给另一段。
+func splitBudget(a, b, n int) (int, int) {
+	half := n / 2
+	switch {
+	case a <= half:
+		return a, n - a
+	case b <= half:
+		return n - b, b
+	default:
+		return n - half, half
+	}
+}
+
 // teeWriter 把同一段输出写进两个收集器。CapWriter 总是整段接收，不会短写。
 type teeWriter struct{ a, b *CapWriter }
 
@@ -186,23 +215,16 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, stop
 	if out.combined != nil && out.combined != out.stdout && out.combined != out.stderr {
 		out.combined.DiscardSpill()
 	}
-	res := Result{
-		Stdout:      out.stdout.String(),
-		Stderr:      out.stderr.String(),
-		Duration:    time.Since(start),
-		Truncated:   out.stdout.Truncated() || out.stderr.Truncated(),
-		StdoutSpill: out.stdout.SpillInfo(),
-		StderrSpill: out.stderr.SpillInfo(),
-	}
+	res := Result{Duration: time.Since(start)}
 	if killed {
 		res.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		res.Canceled = !res.TimedOut
 		if res.Canceled {
+			// 调用方已经走了，没人会来查落盘文件。
 			out.discardAllSpills()
-			res.StdoutSpill = SpillInfo{}
-			res.StderrSpill = SpillInfo{}
 		}
 	}
+	out.collect(&res, spec)
 	if p.waitErr == nil {
 		return res, nil
 	}

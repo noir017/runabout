@@ -288,7 +288,12 @@ type ShellCfg struct {
 	DefaultTimeout time.Duration `yaml:"default_timeout"`
 	MaxTimeout     time.Duration `yaml:"max_timeout"`
 	DefaultWorkdir string        `yaml:"default_workdir"`
-	MaxOutputBytes int           `yaml:"max_output_bytes"`
+	// MaxOutputBytes 以内的输出（stdout 与 stderr 合计）原样返回，超过才截断。
+	MaxOutputBytes int `yaml:"max_output_bytes"`
+	// PreviewBytes 是输出超限且已落盘时返回的头尾预览字节数：完整内容能从文件里查，不必再把
+	// MaxOutputBytes 那么多塞进调用方的上下文。设 0 关闭预览，超限时仍返回 MaxOutputBytes；
+	// 没能落盘时同样如此。
+	PreviewBytes int `yaml:"preview_bytes"`
 	// MaxSpillBytes 是超限输出自动落盘的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
 	MaxSpillBytes int64 `yaml:"max_spill_bytes"`
 	// MaxBackground 限制同时运行的后台进程数。
@@ -311,10 +316,13 @@ type ShellCfg struct {
 }
 
 type FSCfg struct {
-	MaxReadBytes  int `yaml:"max_read_bytes"`
-	MaxLineChars  int `yaml:"max_line_chars"`
-	DefaultLines  int `yaml:"default_lines"`
-	MaxWriteBytes int `yaml:"max_write_bytes"`
+	MaxReadBytes int `yaml:"max_read_bytes"`
+	// MaxOutputBytes 是 read 单次返回文本的字节上限，按整行截断并给出续读的 offset。
+	// 只有行数与行宽限制时，长行多的文件一次就能返回几百 KB。
+	MaxOutputBytes int `yaml:"max_output_bytes"`
+	MaxLineChars   int `yaml:"max_line_chars"`
+	DefaultLines   int `yaml:"default_lines"`
+	MaxWriteBytes  int `yaml:"max_write_bytes"`
 	// MaxImageBytes 是处理后图片的体积上限，超过会降质量或继续缩小。
 	MaxImageBytes int `yaml:"max_image_bytes"`
 	// MaxImageSourceBytes 是图片原始文件的大小上限。图片不套用 max_read_bytes，
@@ -435,7 +443,8 @@ func Default() *Config {
 				Path:           "/bin/bash",
 				DefaultTimeout: 120 * time.Second,
 				MaxTimeout:     time.Hour,
-				MaxOutputBytes: 40_000,
+				MaxOutputBytes: 16_000,
+				PreviewBytes:   8_000,
 				MaxSpillBytes:  10 << 20,
 				MaxBackground:  16,
 				// 网页端常不传 timeout_ms，被默认超时杀掉的长命令只能从头再跑一遍。
@@ -445,6 +454,7 @@ func Default() *Config {
 			},
 			FS: FSCfg{
 				MaxReadBytes:        4 << 20,
+				MaxOutputBytes:      40_000,
 				MaxLineChars:        2000,
 				DefaultLines:        2000,
 				MaxWriteBytes:       8 << 20,
@@ -582,8 +592,9 @@ func (c *Config) Normalize() error {
 		c.Tools.Shell.MaxTimeout = c.Tools.Shell.DefaultTimeout
 	}
 	if c.Tools.Shell.MaxOutputBytes <= 0 {
-		c.Tools.Shell.MaxOutputBytes = 40_000
+		c.Tools.Shell.MaxOutputBytes = 16_000
 	}
+	c.Tools.Shell.PreviewBytes = min(max(c.Tools.Shell.PreviewBytes, 0), c.Tools.Shell.MaxOutputBytes)
 	if c.Tools.Shell.MaxSpillBytes < 0 {
 		c.Tools.Shell.MaxSpillBytes = 0
 	}
@@ -595,6 +606,9 @@ func (c *Config) Normalize() error {
 		}
 	}
 	c.Tools.Shell.EnvStripPrefixes = prefixes
+	if c.Tools.FS.MaxOutputBytes <= 0 {
+		c.Tools.FS.MaxOutputBytes = 40_000
+	}
 	if c.Tools.FS.MaxImageSourceBytes <= 0 {
 		c.Tools.FS.MaxImageSourceBytes = 32 << 20
 	}

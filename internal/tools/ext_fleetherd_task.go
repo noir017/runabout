@@ -163,7 +163,7 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		return mcp.ToolError("%sfleetherd_task %s 失败：%s", label(target), action, msg), nil
 	}
 	if res.Truncated {
-		if n := formatSpillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
+		if n := t.d.spillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
 			stdout += "\n\n" + n
 		} else {
 			stdout += "\n\n⚠️ 输出过长，已省略中间部分"

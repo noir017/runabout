@@ -224,6 +224,12 @@ func (p *Proc) watch(log *slog.Logger, cleanup func()) {
 // Output 返回全部已捕获输出。
 func (p *Proc) Output() string { return p.out.String() }
 
+// OutputPreview 同 Output，但超限且已落盘时只返回头尾共 n 字节。
+func (p *Proc) OutputPreview(n int) string {
+	out, _, _ := p.out.Preview(0, n)
+	return out
+}
+
 // TakeNew 返回自上次 TakeNew 以来新增的输出，并推进游标。
 // 游标是 capWriter 的绝对写入偏移，不是快照字符串的下标：输出被截断后，
 // 省略标记和 tail 的位置都会变化，字符串下标会指向错误的字节，导致漏输出。
@@ -234,6 +240,15 @@ func (p *Proc) TakeNew() string {
 	out, _, next := p.out.Since(p.cursor)
 	p.cursor = next
 	return out
+}
+
+// TakeNewPreview 同 TakeNew，但新增部分超限且已落盘时只返回头尾共 n 字节。
+// skipped 是这次没给出来的字节数。
+func (p *Proc) TakeNewPreview(n int) (out string, skipped int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out, skipped, p.cursor = p.out.Preview(p.cursor, n)
+	return out, skipped
 }
 
 // Signal 给整个进程组发信号：后台任务常常自己再拉子进程，只杀父进程会留孤儿。

@@ -95,8 +95,10 @@ tools:
     max_timeout: 1h
     # 默认工作目录，留空则用进程启动目录。
     default_workdir: "/workspace"
-    # 单次命令返回给模型的最大输出字节数（~40 KB），超出后保留头尾摘要。
-    max_output_bytes: 40000
+    # 单次命令的输出（stdout 与 stderr 合计）在这个字节数以内原样返回，超过才截断。
+    max_output_bytes: 16000
+    # 超限且完整输出已落盘时，只返回头尾共这么多字节的预览；设 0 则仍返回 max_output_bytes。
+    preview_bytes: 8000
     # 超限输出自动落盘到本机临时文件（/tmp/runabout-output）的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
     max_spill_bytes: 10485760
     max_background: 16
@@ -117,6 +119,8 @@ tools:
 
   fs:
     max_read_bytes: 4194304
+    # read 单次返回文本的字节上限，按整行截断，并提示从第几行接着读。
+    max_output_bytes: 40000
     max_line_chars: 2000
     default_lines: 2000
     max_write_bytes: 8388608

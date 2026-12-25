@@ -119,12 +119,21 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 		}
 	}
 
-	out := p.Output()
-	if a.OnlyNew {
-		out = p.TakeNew()
-	}
-	if a.TailLines > 0 {
-		out = tailLines(out, a.TailLines)
+	remote := t.d.fleetEnabled() && p.Target != t.d.fleetOrLocal().LocalName()
+	preview := t.d.previewBytes(cc.Principal, remote)
+	var out string
+	complete := false // 这次要的内容全给了，不必再提示去查落盘文件
+	switch {
+	case a.TailLines > 0 && a.OnlyNew:
+		out = tailLines(p.TakeNew(), a.TailLines)
+	case a.TailLines > 0:
+		out = tailLines(p.Output(), a.TailLines)
+	case a.OnlyNew:
+		var skipped int
+		out, skipped = p.TakeNewPreview(preview)
+		complete = skipped == 0
+	default:
+		out = p.OutputPreview(preview)
 	}
 
 	running, code, runErr, _ := p.Status()
@@ -142,12 +151,12 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 		}
 	}
 	spill := p.out.SpillInfo()
-	if spill.Path != "" {
+	if spill.Path != "" && !complete {
 		localTarget := ""
-		if t.d.fleetEnabled() && p.Target != t.d.fleetOrLocal().LocalName() && t.d.localUsableFor(cc.Principal) {
+		if remote && t.d.localUsableFor(cc.Principal) {
 			localTarget = t.d.fleetOrLocal().LocalName()
 		}
-		sb.WriteString(formatSpillNotice("", spill, localTarget, running))
+		sb.WriteString(t.d.spillNotice("", spill, localTarget, running))
 		sb.WriteByte('\n')
 	}
 	sb.WriteString("\n")
@@ -158,7 +167,7 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 
 	meta := map[string]any{
 		"process_id": p.ID, "running": running, "exit_code": code,
-		"output": out, "total_bytes": p.out.Total(),
+		"total_bytes": p.out.Total(),
 	}
 	if spill.Path != "" {
 		meta["spill_path"] = spill.Path
