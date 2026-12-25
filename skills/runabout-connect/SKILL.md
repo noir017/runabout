@@ -76,8 +76,17 @@ curl -s https://你的域名/.well-known/oauth-authorization-server | grep regis
 ```bash
 docker exec -it runabout runabout hash-password
 # 输出的哈希填进 config.yaml 的 auth.users[0].password_hash，然后
-docker compose up -d
+docker compose restart
 ```
+
+`config.yaml` 是挂载进去的，服务只在启动时读它：`up -d` 看不出它变了，不会重建容器，改动不生效。
+（改 `.env` 正好相反，要 `up -d` 才会读到。）看日志里最新一条 `runabout 启动` 的时间，确认是改完之后的：
+
+```bash
+docker compose logs --since 1m | grep 'runabout 启动'
+```
+
+改完密码，之前发给这个用户的授权全部失效，各客户端要重新授权一次。
 
 ## 其它 MCP 客户端
 
@@ -136,5 +145,12 @@ auth:
   allow_dynamic_registration: false   # 已注册的客户端不受影响
 ```
 
-改完 `docker compose up -d`。之后要再加客户端时临时打开即可。
+改完 `docker compose restart`（不是 `up -d`，它不会因为 `config.yaml` 变了就重启），再确认真的关上了：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/oauth/register" \
+  -H 'Content-Type: application/json' -d '{"redirect_uris":["https://example.com/cb"]}'   # 应是 403
+```
+
+之后要再加客户端时临时打开即可。
 更多收紧项见 `runabout-harden`。
