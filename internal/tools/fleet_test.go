@@ -802,7 +802,13 @@ func TestAuditRecordsTarget(t *testing.T) {
 	if out, isErr := call(t, &shellTool{d: d}, map[string]any{"target": "web1", "command": "rm -rf /"}); !isErr {
 		t.Fatalf("拒绝级命令应失败: %s", out)
 	}
-	aud.ToolCall(mcp.Principal{Subject: "tester"}, "sess", "shell", json.RawMessage(`{"target":"web1"}`), false, "", time.Millisecond, nil)
+	s := mcp.NewServer(mcp.Implementation{Name: "t"}, nil, log)
+	s.SetAuditor(aud)
+	s.Register(&shellTool{d: d})
+	s.Dispatch(context.Background(), "sess", mcp.ProtocolLatest, &mcp.Message{
+		JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call",
+		Params: json.RawMessage(`{"name":"shell","arguments":{"target":"web1","command":"true"}}`),
+	})
 	data, err := os.ReadFile(cfg.Audit.File)
 	if err != nil {
 		t.Fatal(err)

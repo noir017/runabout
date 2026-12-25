@@ -111,13 +111,15 @@ func Build(cfg *config.Config, log *slog.Logger) (*Built, error) {
 	}
 	upMgr := upstream.New(cfg.Upstreams, log)
 	projMCP := upstream.NewProjectPool(cfg.ProjectMCP, cfg.Tools.Shell.EnvStripPrefixes, log)
+	procs := tools.NewProcManager(cfg.Tools.Shell.MaxBackground)
+	procs.Audit = aud
 	deps := &tools.Deps{
 		Cfg:        cfg,
 		Paths:      policy.NewPathGuard(cfg.Policy, cfg.Tools.Shell.DefaultWorkdir),
 		Shell:      shellGuard,
 		Confirm:    policy.NewConfirmStore(cfg.Policy.ConfirmTTL),
 		Audit:      aud,
-		Procs:      tools.NewProcManager(cfg.Tools.Shell.MaxBackground),
+		Procs:      procs,
 		Fleet:      fleet.New(cfg.Fleet, cfg.Tools.Shell),
 		Upstreams:  upMgr,
 		ProjectMCP: projMCP,

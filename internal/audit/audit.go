@@ -32,13 +32,15 @@ type Record struct {
 	User     string `json:"user,omitempty"`
 	ClientID string `json:"client_id,omitempty"`
 	// ClientLabel 是 OAuth 客户端的备注（授权时填），同名客户端靠它区分账号。
-	ClientLabel string          `json:"client_label,omitempty"`
-	AuthMode    string          `json:"auth,omitempty"`
-	Session     string          `json:"session,omitempty"`
-	Tool        string          `json:"tool,omitempty"`
-	Target      string          `json:"target,omitempty"`
-	Args        json.RawMessage `json:"args,omitempty"`
-	ArgsLen     int             `json:"args_len,omitempty"`
+	ClientLabel string `json:"client_label,omitempty"`
+	AuthMode    string `json:"auth,omitempty"`
+	Session     string `json:"session,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	Target      string `json:"target,omitempty"`
+	// Upstream 是上游工具所在的上游名。
+	Upstream string          `json:"upstream,omitempty"`
+	Args     json.RawMessage `json:"args,omitempty"`
+	ArgsLen  int             `json:"args_len,omitempty"`
 	// ArgsSHA256 只在 args 超长被截断时有，是完整参数的摘要。
 	ArgsSHA256 string `json:"args_sha256,omitempty"`
 	Decision   string `json:"decision,omitempty"`
@@ -160,10 +162,10 @@ func (l *Logger) ToolCall(p mcp.Principal, session, tool string, args json.RawMe
 func (l *Logger) toolRecord(p mcp.Principal, session, tool string, args json.RawMessage, extra *mcp.CallAudit) Record {
 	r := Record{
 		Event: "tool_call", User: p.Subject, ClientID: p.ClientID, ClientLabel: p.ClientLabel,
-		AuthMode: p.Method, Session: session, Tool: tool, Target: targetFromArgs(args), ArgsLen: len(args),
+		AuthMode: p.Method, Session: session, Tool: tool, ArgsLen: len(args),
 	}
 	if extra != nil {
-		r.CallID = extra.CallID
+		r.CallID, r.Target, r.Upstream = extra.CallID, extra.Target, extra.Upstream
 		r.ExitCode, r.TimedOut, r.Truncated = extra.ExitCode, extra.TimedOut, extra.Truncated
 		r.Backgrounded, r.ProcessID = extra.Backgrounded, extra.ProcessID
 		r.ClientGone, r.Canceled, r.Shutdown = extra.ClientGone, extra.Canceled, extra.Shutdown
@@ -229,16 +231,32 @@ func (l *Logger) PolicyTarget(p mcp.Principal, session, tool, target, decision, 
 		"user", p.Subject, "command", shown)
 }
 
-// targetFromArgs 从工具参数里取 target，单机模式没有这个字段时返回空。
-func targetFromArgs(args json.RawMessage) string {
-	var meta struct {
-		Target string `json:"target"`
+// Process 是审计里的一个后台任务：谁、哪次调用起的，在哪台机器上。
+type Process struct {
+	ID        string
+	Target    string
+	Principal mcp.Principal
+	Session   string
+	CallID    string // 起它的那次工具调用
+}
+
+func (p Process) record() Record {
+	return Record{
+		Event: "process_end", CallID: p.CallID, User: p.Principal.Subject, ClientID: p.Principal.ClientID,
+		ClientLabel: p.Principal.ClientLabel, AuthMode: p.Principal.Method, Session: p.Session,
+		Target: p.Target, ProcessID: p.ID,
 	}
-	if len(args) == 0 {
-		return ""
-	}
-	_ = json.Unmarshal(args, &meta)
-	return meta.Target
+}
+
+// ProcessStart 登记一个后台任务，和 ToolStart 一样只在服务异常退出时有用。
+func (l *Logger) ProcessStart(p Process) { l.begin(p.record()) }
+
+// ProcessEnd 记录后台任务怎么结束的，每个任务一条；exitCode 为 nil 表示没等到它退出。
+func (l *Logger) ProcessEnd(p Process, exitCode *int, dur time.Duration, shutdown bool, msg string) {
+	r := p.record()
+	r.ExitCode, r.DurMS, r.Shutdown, r.Message = exitCode, dur.Milliseconds(), shutdown, msg
+	r.IsError = exitCode == nil || *exitCode != 0
+	l.finish(r)
 }
 
 // Auth 记录鉴权相关事件（登录成功/失败、发令牌、动态注册）。

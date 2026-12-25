@@ -3,11 +3,13 @@ package app_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -201,7 +203,7 @@ func exists(path string) bool {
 
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("等不到：%s", what)
 		}
@@ -382,5 +384,133 @@ func TestCancelNotificationStopsCall(t *testing.T) {
 	}
 	if !dead(aliveOnly) {
 		t.Error("命令应已终止")
+	}
+}
+
+// fleetConf 给服务配两台假机器，默认走 web1：桩脚本把"远端"命令放在本机执行。
+func fleetConf(t *testing.T) string {
+	t.Helper()
+	stub := filepath.Join(t.TempDir(), "stub-ssh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("fleet:\n  ssh_command: [%q]\n  default_target: web1\n  hosts:\n    - {name: web1, ssh: web1}\n    - {name: nas, ssh: nas}\n", stub)
+}
+
+// slowUpstream 是一个上游，工具 deploy 带自己的 target 参数，收到请求后一直不回。
+func slowUpstream(t *testing.T) (conf string, called <-chan struct{}) {
+	t.Helper()
+	ch := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		result := `{}`
+		switch req.Method {
+		case "initialize":
+			result = `{"protocolVersion":"2025-06-18"}`
+		case "tools/list":
+			result = `{"tools":[{"name":"deploy","description":"发布","inputSchema":{"type":"object"}}]}`
+		case "tools/call":
+			ch <- struct{}{}
+			<-r.Context().Done()
+			return
+		default:
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result)
+	}))
+	t.Cleanup(srv.Close)
+	return fmt.Sprintf("upstreams:\n  - {name: ci, url: %q, prefix: ci, tools: [deploy]}\n", srv.URL), ch
+}
+
+// 审计要说得清在哪台机器、哪个上游、怎么结束的，不从参数里猜。
+func TestAuditRecordsWhatActuallyHappened(t *testing.T) {
+	upConf, upCalled := slowUpstream(t)
+	s := newService(t, fleetConf(t)+upConf)
+	call := func(tool string, args map[string]any) string {
+		t.Helper()
+		out, err := s.post("", toolCallBody(1, tool, args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	call("shell", map[string]any{"command": "true"})
+	call("read", map[string]any{"path": "/etc/hostname", "target": "nas"})
+	out := call("shell", map[string]any{"command": "sleep 0.2; exit 7", "run_in_background": true})
+	id := regexp.MustCompile(`"process_id":"([0-9a-f]+)"`).FindStringSubmatch(out)
+	if id == nil {
+		t.Fatalf("没有进程 id: %s", out)
+	}
+	call("shell_output", map[string]any{"process_id": id[1], "wait_ms": 5000})
+	call("no_such_tool", map[string]any{"x": 1})
+
+	// 上游调用中途客户端离开。
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/mcp",
+		strings.NewReader(toolCallBody(2, "ci_deploy", map[string]any{"target": "prod"})))
+	go func() { <-upCalled; cancel() }()
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	waitFor(t, "上游调用写完审计", func() bool { return len(s.audit("tool_call")) == 6 })
+
+	recs := s.audit("tool_call")
+	for i, want := range []map[string]any{
+		{"tool": "shell", "target": "web1"}, // 省略 target 时记实际用的默认机器
+		{"tool": "read", "target": "nas"},
+		{"tool": "shell", "target": "web1", "process_id": id[1]},
+		{"tool": "shell_output", "target": "web1"},
+		{"tool": "no_such_tool", "is_error": true},
+		{"tool": "ci_deploy", "target": nil, "upstream": "ci", "client_gone": true}, // target 是上游工具自己的参数
+	} {
+		for k, v := range want {
+			if recs[i][k] != v {
+				t.Errorf("第 %d 条的 %s 应为 %v: %v", i+1, k, v, recs[i])
+			}
+		}
+	}
+
+	ends := s.audit("process_end")
+	if len(ends) != 1 {
+		t.Fatalf("后台任务结束应有一条 process_end: %v", ends)
+	}
+	for k, v := range map[string]any{"process_id": id[1], "exit_code": float64(7), "target": "web1", "auth": "disabled",
+		"call_id": recs[2]["call_id"], "is_error": true} {
+		if ends[0][k] != v {
+			t.Errorf("process_end 的 %s 应为 %v: %v", k, v, ends[0])
+		}
+	}
+}
+
+// 后台任务没等到自己结束：停机时标 shutdown；服务被强杀的，下次启动补一条。
+func TestProcessEndSurvivesServiceExit(t *testing.T) {
+	s := newService(t, "")
+	background := func(name string) {
+		cmd, started, _, _ := s.job(name, 60)
+		if _, err := s.post("", toolCallBody(1, "shell", map[string]any{"command": cmd, "run_in_background": true})); err != nil {
+			t.Fatal(err)
+		}
+		started()
+	}
+	background("one")
+	s.stop(syscall.SIGTERM)
+	if ends := s.audit("process_end"); len(ends) != 1 || ends[0]["shutdown"] != true || ends[0]["process_id"] == nil {
+		t.Fatalf("停机结束的后台任务应有一条标 shutdown 的记录: %v", ends)
+	}
+	s.start()
+	background("two")
+	s.stop(syscall.SIGKILL)
+	s.start()
+	ends := s.audit("process_end")
+	if len(ends) != 2 || ends[1]["interrupted"] != true || ends[1]["process_id"] == nil ||
+		!strings.Contains(fmt.Sprint(ends[1]["message"]), "可能还在执行") {
+		t.Fatalf("强杀后应补一条并写明可能还在执行: %v", ends)
 	}
 }

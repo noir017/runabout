@@ -331,7 +331,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	if opt.handoff {
 		spec.Detach = func(proc fleet.Process) bool {
 			triedHandoff = true
-			handed, shown = t.adopt(proc, a, target, workdir, started, spec.PreviewBytes)
+			handed, shown = t.adopt(cc, proc, a, target, workdir, started, spec.PreviewBytes)
 			return handed != nil
 		}
 	}
@@ -479,7 +479,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 	}
 
 	p := &Proc{
-		Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
+		Target: target.name, Remote: target.remote, Origin: cc, Label: a.Label, Command: a.Command, Workdir: workdir,
 		Started: time.Now(), proc: proc, out: proc.Out(), done: make(chan struct{}),
 	}
 	if err := t.d.Procs.Add(p); err != nil {
@@ -511,9 +511,9 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 
 // adopt 把前台超时、仍在运行的进程登记成后台进程，返回登记结果与截至此刻的输出。
 // 后台进程表满了返回 nil，调用方照旧杀掉。
-func (t *shellTool) adopt(proc fleet.Process, a shellArgs, target targetInfo, workdir string, started time.Time, preview int) (*Proc, string) {
+func (t *shellTool) adopt(cc *mcp.CallContext, proc fleet.Process, a shellArgs, target targetInfo, workdir string, started time.Time, preview int) (*Proc, string) {
 	p := &Proc{
-		Target: target.name, Label: a.Label, Command: a.Command, Workdir: workdir,
+		Target: target.name, Remote: target.remote, Origin: cc, Label: a.Label, Command: a.Command, Workdir: workdir,
 		Started: started, HandedOff: true, proc: proc, out: proc.Out(), done: make(chan struct{}),
 	}
 	// 截至此刻的输出随本次结果返回，only_new 从这之后算起，不重复交付。

@@ -155,8 +155,10 @@ type CallToolResult struct {
 // CallAudit 是附带给审计日志的调用细节：执行类工具（shell、query）填退出码、是否超时、
 // 是否转了后台，被叫停的调用填原因。
 type CallAudit struct {
-	// CallID 是这次调用的编号，由 Server 填。
+	// CallID 是这次调用的编号，Target、Upstream 是它实际落到的机器和上游（见 AuditScoper），都由 Server 填。
 	CallID    string
+	Target    string
+	Upstream  string
 	ExitCode  *int
 	TimedOut  *bool
 	Truncated *bool

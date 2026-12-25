@@ -67,9 +67,11 @@ func PrincipalFromContext(ctx context.Context) Principal {
 
 // CallContext 是工具执行时可见的调用环境。
 type CallContext struct {
-	Ctx             context.Context
-	Principal       Principal
-	SessionID       string
+	Ctx       context.Context
+	Principal Principal
+	SessionID string
+	// CallID 是这次调用在审计里的编号。
+	CallID          string
 	ProtocolVersion string
 }
 
@@ -83,6 +85,12 @@ type Handler interface {
 type ContextualHandler interface {
 	Handler
 	DefinitionFor(p Principal) ToolDef
+}
+
+// AuditScoper 由知道自己会在哪执行的工具实现，执行前调用。审计据此记机器和上游，不从参数里猜：
+// 省略 target 时参数里没有机器名，上游工具也可能自己有个叫 target 的参数。
+type AuditScoper interface {
+	AuditScope(p Principal, args json.RawMessage) (target, upstream string)
 }
 
 // Auditor 接收工具调用审计事件。每次执行先 ToolStart、后 ToolCall，各一次，detail.CallID 相同；
@@ -302,11 +310,6 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 	s.mu.RLock()
 	h, ok := s.tools[p.Name]
 	s.mu.RUnlock()
-	if !ok {
-		return nil, Errorf(CodeMethodNotFound, "未知工具 %q，可用工具: %s",
-			p.Name, strings.Join(s.ToolNames(), ", "))
-	}
-
 	args := p.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
@@ -315,6 +318,15 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		principal: PrincipalFromContext(ctx), session: sessionID, sessionless: isSessionless(ctx),
 		requestID: requestKey(msg.ID), tool: p.Name, args: args,
 		detail: CallAudit{CallID: idgen.New("call")}, start: time.Now(),
+	}
+	if !ok {
+		call.tool = Truncate(p.Name, 128)
+		s.audit(call, true, "未知工具", &call.detail)
+		return nil, Errorf(CodeMethodNotFound, "未知工具 %q，可用工具: %s",
+			p.Name, strings.Join(s.ToolNames(), ", "))
+	}
+	if sc, ok := h.(AuditScoper); ok {
+		call.detail.Target, call.detail.Upstream = sc.AuditScope(call.principal, args)
 	}
 	ctx, ok = s.calls.begin(ctx, call)
 	if !ok {
@@ -330,6 +342,7 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 		Ctx:             ctx,
 		Principal:       call.principal,
 		SessionID:       sessionID,
+		CallID:          call.detail.CallID,
 		ProtocolVersion: protoVer,
 	}
 	res, err := s.safeCall(h, cc, args)
@@ -345,7 +358,7 @@ func (s *Server) handleCallTool(ctx context.Context, sessionID, protoVer string,
 	extra := call.detail
 	if res != nil && res.Audit != nil {
 		extra = *res.Audit
-		extra.CallID = call.detail.CallID
+		extra.CallID, extra.Target, extra.Upstream = call.detail.CallID, call.detail.Target, call.detail.Upstream
 	}
 	var rpcErr *RPCError
 	isRPCErr := asRPCError(err, &rpcErr)

@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/noir017/runabout/internal/audit"
 	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
@@ -32,12 +33,21 @@ type Proc struct {
 	// HandedOff 表示这是前台超时后转过来的进程。
 	HandedOff bool
 
+	// Origin 是起它的那次调用，结束时进审计。
+	Origin *mcp.CallContext
+	// Remote 表示它跑在远端，本机这头只是一条 ssh。
+	Remote bool
+
 	proc fleet.Process
 	out  *capWriter
 	done chan struct{}
+	mgr  *ProcManager
+	// audited 保证只写一条 process_end：自己结束和停机兜底谁先到算谁的。
+	audited sync.Once
 
 	mu       sync.Mutex
-	cursor   int // shell_output 已读到的绝对字节偏移，受 mu 保护
+	signaled bool // 由 Signal 发过信号
+	cursor   int  // shell_output 已读到的绝对字节偏移，受 mu 保护
 	finished bool
 	ended    time.Time
 	exitCode int
@@ -47,9 +57,12 @@ type Proc struct {
 // ProcManager 管理后台进程集合。
 type ProcManager struct {
 	max int
+	// Audit 记录后台任务怎么结束的，可以为 nil。
+	Audit *audit.Logger
 
-	mu    sync.Mutex
-	procs map[string]*Proc
+	mu       sync.Mutex
+	procs    map[string]*Proc
+	stopping bool // 正在停机
 }
 
 func NewProcManager(max int) *ProcManager {
@@ -72,7 +85,11 @@ func (m *ProcManager) Add(p *Proc) error {
 		delete(m.procs, id)
 	}
 	p.ID = m.newIDLocked()
+	p.mgr = m
 	m.procs[p.ID] = p
+	if m.Audit != nil {
+		m.Audit.ProcessStart(p.auditInfo())
+	}
 	return nil
 }
 
@@ -192,6 +209,9 @@ const killGrace = 3 * time.Second
 // KillAll 在服务退出时结束所有后台进程，并等它们真的退出：发完信号就走，
 // 来不及退的会变成孤儿继续跑。
 func (m *ProcManager) KillAll() {
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
 	var running []*Proc
 	for _, p := range m.List() {
 		if p.Running() && p.Signal(syscall.SIGTERM) == nil {
@@ -206,8 +226,46 @@ func (m *ProcManager) KillAll() {
 		}
 	}
 	for _, p := range running {
-		p.Wait(context.Background(), time.Second)
+		if !p.Wait(context.Background(), time.Second) {
+			p.recordEnd(nil, "停机时没等到它退出，可能还在执行")
+		}
 	}
+}
+
+// auditInfo 是写进审计的身份信息。
+func (p *Proc) auditInfo() audit.Process {
+	info := audit.Process{ID: p.ID, Target: p.Target}
+	if cc := p.Origin; cc != nil {
+		info.Principal, info.Session, info.CallID = cc.Principal, cc.SessionID, cc.CallID
+	}
+	return info
+}
+
+// recordEnd 写下这个任务唯一的 process_end。
+func (p *Proc) recordEnd(exitCode *int, msg string) {
+	if p.mgr == nil || p.mgr.Audit == nil {
+		return
+	}
+	p.audited.Do(func() {
+		p.mgr.mu.Lock()
+		stopping := p.mgr.stopping
+		p.mgr.mu.Unlock()
+		p.mgr.Audit.ProcessEnd(p.auditInfo(), exitCode, time.Since(p.Started), stopping, msg)
+	})
+}
+
+// endMessage 说明任务怎么结束的。远端任务被发过信号、或 ssh 以 255 退出时，断开的只是连接。
+func (p *Proc) endMessage(code int, err error) string {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Remote && (p.signaled || code == 255) {
+		msg += "；只断开了连接，命令可能还在远端执行"
+	}
+	return msg
 }
 
 // Running 报告进程是否仍在运行。
@@ -242,6 +300,8 @@ func (p *Proc) watch(log *slog.Logger, cleanup func()) {
 			defer cleanup()
 		}
 		code, err := p.proc.Wait()
+		// 先写审计再宣布结束：等它结束的人（停机流程）看到时，记录已经在了。
+		p.recordEnd(&code, p.endMessage(code, err))
 		p.markDone(code, err)
 		log.Info("后台任务结束", "id", p.ID, "target", p.Target, "exit", code, "dur", time.Since(p.Started))
 	}()
@@ -282,6 +342,9 @@ func (p *Proc) Signal(sig syscall.Signal) error {
 	if p.proc == nil {
 		return fmt.Errorf("进程尚未启动")
 	}
+	p.mu.Lock()
+	p.signaled = true
+	p.mu.Unlock()
 	return p.proc.Signal(sig)
 }
 
