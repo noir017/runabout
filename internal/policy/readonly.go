@@ -100,6 +100,17 @@ func (g *ShellGuard) CheckReadOnlyRequest(req ShellRequest) error {
 	for _, c := range req.parse(tg.home).Cmds {
 		// 不管什么命令，直接点名受保护的文件一律不行；通配、目录由下面的 shell 规则判断。
 		words, _ := operandPaths(c, c.Name())
+		// 选项的值按这条命令的选项表取，-fid_rsa 这种紧贴的相对路径也认得出来。
+		if spec, ok := readonlySpecs[c.Name()]; ok && spec.custom == nil {
+			opt := ""
+			spec.walk(c.Args(), func(kind argKind, _ int, text string) {
+				if kind != argValue {
+					opt = text
+				} else if !useOption.MatchString(opt) {
+					words = append(words, pathWord{text: text})
+				}
+			})
+		}
 		for _, w := range words {
 			if act, why := tg.protected(c, pathWord{text: w.text}); act != ActionAllow {
 				return fmt.Errorf("命令涉及敏感路径 %s，只读查询不允许", why)
@@ -165,7 +176,7 @@ func checkReadOnlyCmd(c *Cmd) error {
 		return err
 	}
 	if spec.check != nil {
-		return spec.check(argv[1:])
+		return spec.check(argv[1:], spec)
 	}
 	return nil
 }
@@ -212,8 +223,8 @@ type cmdSpec struct {
 	shortRequired string
 	// custom 非空时替代通用选项检查（find 的谓词是单横线长词）。
 	custom func([]string) error
-	// check 在选项检查之后做子命令/位置参数判定。
-	check func([]string) error
+	// check 在选项检查之后做子命令/位置参数判定，spec 就是这条命令自己的选项表。
+	check func(args []string, spec cmdSpec) error
 }
 
 func set(names string) map[string]bool {
@@ -224,53 +235,82 @@ func set(names string) map[string]bool {
 	return m
 }
 
-// checkOptions 校验所有选项都在白名单里。--name=value 只取 name 精确匹配，
-// 所以 --out= 不会因为像 --output 而被放行。
-func checkOptions(args []string, spec cmdSpec) error {
+// argKind 是 walk 遇到的一项的种类。
+type argKind int
+
+const (
+	argLong       argKind = iota // 长选项名，不含 -- 和 =值
+	argShort                     // 一个短选项字母
+	argValue                     // 某个选项的值，紧贴的或是下一个词
+	argPositional                // 位置参数
+)
+
+// walk 按选项表走一遍参数。哪些选项带值只有这一份说法：校验选项、找子命令、
+// 查选项的值都走这里，免得两处说法不一，把选项的值当成子命令。
+// visit 收到的 i 是这一项所在的参数下标。
+func (spec cmdSpec) walk(args []string, visit func(kind argKind, i int, text string)) {
 	end := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if end {
-			continue
-		}
-		if a == "--" {
+		switch {
+		case !end && a == "--":
 			end = true
-			continue
-		}
-		if strings.HasPrefix(a, "--") {
-			name := strings.TrimPrefix(a, "--")
-			attached := false
-			if j := strings.IndexByte(name, '='); j >= 0 {
-				name = name[:j]
-				attached = true
-			}
-			if name == "" || !spec.long[name] {
-				return fmt.Errorf("不支持的选项 %q", a)
-			}
-			// 需要值的选项把下一个 token 当值跳过，值以 - 开头也合法。
-			if !attached && spec.longValue[name] && i+1 < len(args) {
+		case end || a == "-" || !strings.HasPrefix(a, "-"):
+			visit(argPositional, i, a)
+		case strings.HasPrefix(a, "--"):
+			name, val, attached := strings.Cut(a[2:], "=")
+			visit(argLong, i, name)
+			if attached {
+				visit(argValue, i, val)
+			} else if spec.longValue[name] && i+1 < len(args) {
+				// 需要值的选项把下一个词当值，值以 - 开头也合法。
 				i++
+				visit(argValue, i, args[i])
 			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			letters := a[1:]
-			for j := 0; j < len(letters); j++ {
-				ch := letters[j]
-				if !strings.ContainsRune(spec.short, rune(ch)) {
-					return fmt.Errorf("不支持的短选项 %q", a)
+		default:
+			for j := 1; j < len(a); j++ {
+				ch := a[j : j+1]
+				visit(argShort, i, ch)
+				if !strings.Contains(spec.shortValue, ch) {
+					continue
 				}
-				if strings.ContainsRune(spec.shortValue, rune(ch)) {
-					if j == len(letters)-1 && strings.ContainsRune(spec.shortRequired, rune(ch)) &&
-						i+1 < len(args) {
-						i++
-					}
-					break // 后面的部分是选项值
+				if j+1 < len(a) {
+					visit(argValue, i, a[j+1:])
+				} else if strings.Contains(spec.shortRequired, ch) && i+1 < len(args) {
+					i++
+					visit(argValue, i, args[i])
 				}
+				break // 后面的部分是选项值
 			}
 		}
 	}
-	return nil
+}
+
+// checkOptions 校验所有选项都在白名单里。长选项按完整名字精确匹配，
+// 所以 --out= 不会因为像 --output 而被放行。
+func checkOptions(args []string, spec cmdSpec) error {
+	var err error
+	spec.walk(args, func(kind argKind, i int, text string) {
+		switch {
+		case err != nil:
+		case kind == argLong && !spec.long[text]:
+			err = fmt.Errorf("不支持的选项 %q", args[i])
+		case kind == argShort && !strings.Contains(spec.short, text):
+			err = fmt.Errorf("不支持的短选项 %q", args[i])
+		}
+	})
+	return err
+}
+
+// firstPositional 返回第一个位置参数的下标，没有就是 -1。
+func (spec cmdSpec) firstPositional(args []string) int {
+	first := -1
+	spec.walk(args, func(kind argKind, i int, _ string) {
+		if kind == argPositional && first < 0 {
+			first = i
+		}
+	})
+	return first
 }
 
 var readonlySpecs = map[string]cmdSpec{
@@ -401,10 +441,11 @@ var readonlySpecs = map[string]cmdSpec{
 			list-catalogs dump-catalog fields field list-fields synced namespace root directory
 			file machine boot list-boots utc no-utc help version`),
 		short: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-		longValue: set(`since until unit identifier priority grep lines output output-fields
+		// -n / --lines 的值可以省略：后面跟的是选项时 journalctl 照样执行那个选项，不能跳过不看。
+		longValue: set(`since until unit identifier priority grep output output-fields
 			cursor after-cursor directory file root namespace machine field`),
 		shortValue:    "cCDgnopStuU",
-		shortRequired: "cCDgnopStuU",
+		shortRequired: "cCDgopStuU",
 	},
 	"systemctl": {
 		long: set(`system user global no-pager no-legend no-block quiet full value recursive
@@ -414,9 +455,9 @@ var readonlySpecs = map[string]cmdSpec{
 			with-dependencies`),
 		short: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
 		longValue: set(`job-mode state type property lines output timestamp host machine root
-			image drop-in signal kill-whom what message`),
-		shortValue:    "tpnoHMs",
-		shortRequired: "tpnoHMs",
+			image drop-in signal kill-whom what message legend check-inhibitors`),
+		shortValue:    "tpPnoHMs",
+		shortRequired: "tpPnoHMs",
 		check:         checkSystemctl,
 	},
 	"docker": {
@@ -620,9 +661,9 @@ var readonlySpecs = map[string]cmdSpec{
 	},
 	"logread": {
 		long:          set(`help version`),
-		short:         "flzsprFSeh",
-		shortValue:    "lsp",
-		shortRequired: "lsp",
+		short:         "flzse", // OpenWrt 上 -F 写文件、-r 把日志发到远端，都不放行
+		shortValue:    "lzse",
+		shortRequired: "lzse",
 	},
 }
 
@@ -672,15 +713,6 @@ func checkFind(args []string) error {
 	return nil
 }
 
-var systemctlValueOpts = map[string]bool{
-	"-t": true, "--type": true, "--state": true,
-	"-p": true, "--property": true,
-	"-n": true, "--lines": true, "-o": true, "--output": true,
-	"-H": true, "--host": true, "-M": true, "--machine": true,
-	"--signal": true, "--kill-whom": true, "--root": true, "--image": true,
-	"--drop-in": true, "--job-mode": true, "--timestamp": true,
-}
-
 var systemctlReadOnly = map[string]bool{
 	"status": true, "is-active": true, "is-enabled": true, "is-failed": true,
 	"is-system-running": true, "get-default": true, "show-environment": true,
@@ -689,9 +721,9 @@ var systemctlReadOnly = map[string]bool{
 	"show": true, "cat": true, "help": true,
 }
 
-func checkSystemctl(args []string) error {
-	i, ok := firstPositionalIndex(args, systemctlValueOpts)
-	if !ok {
+func checkSystemctl(args []string, spec cmdSpec) error {
+	i := spec.firstPositional(args)
+	if i < 0 {
 		// 只带全局选项（systemctl、systemctl --failed）时是列单元，只读。
 		return nil
 	}
@@ -699,18 +731,6 @@ func checkSystemctl(args []string) error {
 		return fmt.Errorf("systemctl %s 会改变系统状态，只读查询不允许", args[i])
 	}
 	return nil
-}
-
-var dockerValueOpts = map[string]bool{
-	"-H": true, "--host": true, "-c": true, "--context": true,
-	"--config": true, "-l": true, "--log-level": true,
-	"--tlscacert": true, "--tlscert": true, "--tlskey": true,
-}
-
-var composeValueOpts = map[string]bool{
-	"-f": true, "--file": true, "-p": true, "--project-name": true,
-	"--project-directory": true, "--env-file": true, "--profile": true,
-	"--ansi": true, "--progress": true, "--parallel": true,
 }
 
 var dockerTopReadOnly = map[string]bool{
@@ -734,19 +754,20 @@ var dockerObjects = map[string]map[string]bool{
 		"images": true, "ls": true, "version": true},
 }
 
-func checkDocker(args []string) error {
-	i, ok := firstPositionalIndex(args, dockerValueOpts)
-	if !ok {
+func checkDocker(args []string, spec cmdSpec) error {
+	i := spec.firstPositional(args)
+	if i < 0 {
 		return fmt.Errorf("docker 缺少子命令")
 	}
 	sub, rest := args[i], args[i+1:]
 	if verbs, ok := dockerObjects[sub]; ok {
-		opts := dockerValueOpts
 		if sub == "compose" {
-			opts = composeValueOpts
+			// compose 自己的 -f 文件、-p 项目名带值；docker logs -f、docker ps -f 不经过这里。
+			spec.shortValue += "fp"
+			spec.shortRequired += "fp"
 		}
-		j, ok := firstPositionalIndex(rest, opts)
-		if !ok {
+		j := spec.firstPositional(rest)
+		if j < 0 {
 			return nil // 只打帮助，无副作用
 		}
 		if !verbs[rest[j]] {
@@ -858,45 +879,16 @@ func parseIPOptions(args []string) ([]string, error) {
 	return pos, nil
 }
 
-func checkHostname(args []string) error {
-	if i, ok := firstPositionalIndex(args, nil); ok {
+func checkHostname(args []string, spec cmdSpec) error {
+	if i := spec.firstPositional(args); i >= 0 {
 		return fmt.Errorf("hostname %s 会修改主机名，只读查询不允许", args[i])
 	}
 	return nil
 }
 
-func checkDate(args []string) error {
-	if i, ok := firstPositionalIndex(args, dateValueOpts); ok && !strings.HasPrefix(args[i], "+") {
+func checkDate(args []string, spec cmdSpec) error {
+	if i := spec.firstPositional(args); i >= 0 && !strings.HasPrefix(args[i], "+") {
 		return fmt.Errorf("date %s 会修改系统时间，只读查询不允许", args[i])
 	}
 	return nil
-}
-
-var dateValueOpts = map[string]bool{
-	"-d": true, "--date": true, "-f": true, "--file": true,
-	"-r": true, "--reference": true,
-}
-
-// firstPositionalIndex 返回第一个位置参数的索引，跳过选项和已知带值的选项。
-func firstPositionalIndex(args []string, valueOpts map[string]bool) (int, bool) {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			if i+1 < len(args) {
-				return i + 1, true
-			}
-			return 0, false
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			if strings.Contains(a, "=") {
-				continue
-			}
-			if valueOpts[a] {
-				i++
-			}
-			continue
-		}
-		return i, true
-	}
-	return 0, false
 }

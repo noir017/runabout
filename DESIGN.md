@@ -239,7 +239,11 @@ cut、tr、dig、realpath、readlink、dirname、basename、logread。
 
 - 选项走允许列表：长选项按完整名字精确匹配（`--out=` 不会被当成 `--output`），短选项按字母判定；
   带值的选项会跳过下一个 token，所以 `journalctl --since '-1 hour'`、`date -d '-1 day'` 可用。
-  find 的谓词单独按允许列表判定。
+  find 的谓词单独按允许列表判定。哪些选项带值只在 `cmdSpec` 里写一份，校验选项、找
+  systemctl / docker 的动词、检查选项值里的凭据路径都从它走，否则 `systemctl --message show stop x`
+  会把 `show` 当成动词。
+- 判定用的是还原后的 argv：`find . \-delete`、`sort {-o,out} in` 里的转义和花括号先按 bash 的规则还原，
+  再查选项；`find . \( … \)`、`'*.{a,b}'` 照常可用。
 - 命令名前缀只允许不带选项的 sudo（`sudo ls`）；env、timeout、nice、command、xargs、nohup 等包装
   一律拒绝。命令名带 `/`、带变量赋值前缀（`PATH=... ls`、`LD_PRELOAD=... ls`）、带 `~user/...`
   这类 ExpandHome 不处理的写法，也一律拒绝。
