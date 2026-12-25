@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -581,7 +582,7 @@ func (s *Server) grantAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.issueTokenPair(w, client.ID, ac.subject, ac.scope, ac.resource)
+	s.issueTokenPair(w, client.ID, ac.subject, ac.scope, ac.resource, "")
 	s.audit.Auth("token_issued", ac.subject, client.ID, "授权码兑换")
 	if len(s.cfg.Auth.ClientPolicies) > 0 && s.allowedTargetsForClient(client, client.ID) == nil {
 		s.log.Warn(`客户端没有命中任何 auth.client_policies，可访问全部机器；要兜底就加一条 client_name: "*"`,
@@ -600,25 +601,21 @@ func (s *Server) grantRefreshToken(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_request", "缺少 refresh_token")
 		return
 	}
-	ref, ok := s.store.ConsumeRefreshToken(raw)
-	if !ok {
-		oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token 无效或已被使用（本服务每次刷新都会轮换）")
+	ref, err := s.store.ConsumeRefreshToken(raw, client.ID)
+	if err != nil {
+		if errors.Is(err, errRefreshReplayed) {
+			s.audit.Auth("refresh_replayed", "", client.ID, "已轮换的刷新令牌又被使用，整串吊销")
+			s.log.Warn("已轮换的刷新令牌又被使用，按泄露处理", "client", client.ID)
+		}
+		oauthError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 		return
 	}
-	if ref.Expired() {
-		oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token 已过期，请重新授权")
-		return
-	}
-	if ref.ClientID != client.ID {
-		oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token 不属于该客户端")
-		return
-	}
-	s.issueTokenPair(w, client.ID, ref.Subject, ref.Scope, ref.Resource)
+	s.issueTokenPair(w, client.ID, ref.Subject, ref.Scope, ref.Resource, ref.Family)
 	s.audit.Auth("token_refreshed", ref.Subject, client.ID, "")
 }
 
-func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, subject, scope, resource string) {
-	refreshRaw, ref := s.store.IssueRefreshToken(clientID, subject, scope, resource, s.cfg.Auth.RefreshTokenTTL)
+func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, subject, scope, resource, family string) {
+	refreshRaw, ref := s.store.IssueRefreshToken(clientID, subject, scope, resource, family, s.cfg.Auth.RefreshTokenTTL)
 	accessRaw, tok := s.store.IssueAccessToken(clientID, subject, scope, resource, s.cfg.Auth.AccessTokenTTL, ref.Hash)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token":  accessRaw,

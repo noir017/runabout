@@ -44,6 +44,11 @@ func (s *Store) ApplyRevocations() ([]string, error) {
 				delete(s.data.Refresh, k)
 			}
 		}
+		for k, u := range s.data.Used {
+			if u.ClientID == id {
+				delete(s.data.Used, k)
+			}
+		}
 	}
 	if err := s.flush(); err != nil {
 		return nil, err

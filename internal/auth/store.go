@@ -9,6 +9,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,8 +89,10 @@ type Token struct {
 	Resource  string    `json:"resource,omitempty"`
 	IssuedAt  time.Time `json:"issued_at"`
 	ExpiresAt time.Time `json:"expires_at"`
-	// RefreshHash 关联的刷新令牌，便于整串吊销。
+	// RefreshHash 是同时签发的刷新令牌，它被用掉时这个访问令牌一并失效。
 	RefreshHash string `json:"refresh_hash,omitempty"`
+	// Family 见 Refresh.Family。
+	Family string `json:"family,omitempty"`
 	// Cred 是签发时该用户的口令摘要，见 Store.BindUsers。
 	Cred string `json:"cred,omitempty"`
 }
@@ -105,7 +108,18 @@ type Refresh struct {
 	Resource  string    `json:"resource,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Cred      string    `json:"cred,omitempty"`
+	// Family 标识同一次授权：由它轮换出来的访问令牌、刷新令牌都沿用，吊销时一起处理。
+	Family string `json:"family,omitempty"`
 }
+
+// usedRefresh 是已经用掉的刷新令牌，留到原定的过期时间。refreshGrace 之内再次出现当作
+// 重试（响应在路上丢了、客户端并发刷新），之后再出现就是有别人拿着它，整串吊销。
+type usedRefresh struct {
+	Refresh
+	UsedAt time.Time `json:"used_at"`
+}
+
+const refreshGrace = time.Minute
 
 func (r *Refresh) Expired() bool { return time.Now().After(r.ExpiresAt) }
 
@@ -122,6 +136,8 @@ type storeFile struct {
 	Tokens   map[string]*Token   `json:"tokens"`
 	Refresh  map[string]*Refresh `json:"refresh_tokens"`
 	Sessions map[string]*Session `json:"sessions"`
+	// Used 单独放一张表，不在 Refresh 里加标记：退回旧版本时它会被忽略，而不是当成还能用的。
+	Used map[string]*usedRefresh `json:"used_refresh_tokens,omitempty"`
 }
 
 // Store 是 OAuth 状态的持久化存储：一个 JSON 文件 + 进程内缓存。
@@ -146,6 +162,7 @@ func OpenStore(dir string) (*Store, error) {
 		data: storeFile{
 			Clients: map[string]*Client{}, Tokens: map[string]*Token{},
 			Refresh: map[string]*Refresh{}, Sessions: map[string]*Session{},
+			Used: map[string]*usedRefresh{},
 		},
 	}
 	raw, err := os.ReadFile(s.path)
@@ -159,7 +176,7 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("解析 %s 失败: %w（如需重置，删掉该文件并重新授权）", s.path, err)
 	}
 	s.ensureMaps()
-	s.inferAuthorized()
+	s.adoptLegacy()
 	s.gc()
 	return s, nil
 }
@@ -176,6 +193,9 @@ func (s *Store) ensureMaps() {
 	}
 	if s.data.Sessions == nil {
 		s.data.Sessions = map[string]*Session{}
+	}
+	if s.data.Used == nil {
+		s.data.Used = map[string]*usedRefresh{}
 	}
 }
 
@@ -211,6 +231,11 @@ func (s *Store) gc() {
 			delete(s.data.Refresh, k)
 		}
 	}
+	for k, v := range s.data.Used {
+		if now.After(v.ExpiresAt) {
+			delete(s.data.Used, k)
+		}
+	}
 	for k, v := range s.data.Sessions {
 		if now.After(v.ExpiresAt) {
 			delete(s.data.Sessions, k)
@@ -218,16 +243,23 @@ func (s *Store) gc() {
 	}
 }
 
-// inferAuthorized 给旧版本留下的客户端登记补上 Authorized：有备注或令牌就是授权过。
-// 要在 gc 之前调，过期的令牌也是证据。
-func (s *Store) inferAuthorized() {
+// adoptLegacy 给旧版本留下的记录补上后来加的字段。要在 gc 之前调：过期的令牌也能证明
+// 客户端授权过。
+func (s *Store) adoptLegacy() {
 	granted := map[string]bool{}
 	for _, t := range s.data.Tokens {
 		granted[t.ClientID] = true
+		if t.Family == "" {
+			t.Family = t.RefreshHash
+		}
 	}
-	for _, r := range s.data.Refresh {
+	for h, r := range s.data.Refresh {
 		granted[r.ClientID] = true
+		if r.Family == "" {
+			r.Family = h
+		}
 	}
+	// 有备注或令牌的客户端就是授权过。
 	yes := true
 	for id, c := range s.data.Clients {
 		if c.Authorized == nil && (c.Label != "" || granted[id]) {
@@ -392,6 +424,9 @@ func (s *Store) IssueAccessToken(clientID, subject, scope, resource string, ttl 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r, ok := s.data.Refresh[refreshHash]; ok {
+		tok.Family = r.Family
+	}
 	s.data.Tokens[tok.Hash] = tok
 	s.gc()
 	s.save()
@@ -435,11 +470,13 @@ func (s *Store) RenewAccessToken(hash string, ttl time.Duration) bool {
 
 // ---------- 刷新令牌 ----------
 
-func (s *Store) IssueRefreshToken(clientID, subject, scope, resource string, ttl time.Duration) (string, *Refresh) {
+// IssueRefreshToken 生成并保存一个刷新令牌。family 为空表示一次新的授权，轮换时传上一个的。
+func (s *Store) IssueRefreshToken(clientID, subject, scope, resource, family string, ttl time.Duration) (string, *Refresh) {
 	raw := idgen.Secret(32)
 	r := &Refresh{
 		Hash: idgen.Hash(raw), ClientID: clientID, Subject: subject,
 		Scope: scope, Resource: resource, ExpiresAt: time.Now().Add(ttl), Cred: s.creds[subject],
+		Family: orDefault(family, idgen.Hash(raw)),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -448,47 +485,87 @@ func (s *Store) IssueRefreshToken(clientID, subject, scope, resource string, ttl
 	return raw, r
 }
 
-// ConsumeRefreshToken 取出并删除刷新令牌（轮换：每次刷新都换新的）。
-func (s *Store) ConsumeRefreshToken(raw string) (*Refresh, bool) {
+var (
+	errRefreshUnknown  = errors.New("refresh_token 无效")
+	errRefreshClient   = errors.New("refresh_token 不属于该客户端")
+	errRefreshExpired  = errors.New("refresh_token 已过期，请重新授权")
+	errRefreshReplayed = errors.New("refresh_token 早已用过（每次刷新都会轮换），按泄露处理，这次授权的令牌已全部吊销，请重新授权")
+)
+
+// ConsumeRefreshToken 用掉一个刷新令牌（轮换：每次刷新都换新的），返回它的内容供签发下一对。
+// 先核对客户端再动它，别的客户端拿来试不会把它消耗掉。
+func (s *Store) ConsumeRefreshToken(raw, clientID string) (*Refresh, error) {
 	h := idgen.Hash(raw)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.data.Refresh[h]
-	if !ok || !s.credOK(r.Subject, r.Cred) {
-		return nil, false
+	r, fresh := s.data.Refresh[h]
+	used := s.data.Used[h]
+	if used != nil {
+		r = &used.Refresh
+	}
+	switch {
+	case r == nil || !s.credOK(r.Subject, r.Cred):
+		return nil, errRefreshUnknown
+	case r.ClientID != clientID:
+		return nil, errRefreshClient
+	case r.Expired():
+		return nil, errRefreshExpired
+	case !fresh && time.Since(used.UsedAt) <= refreshGrace:
+		return r, nil
+	case !fresh:
+		s.revokeFamily(r.Family)
+		s.save()
+		return nil, errRefreshReplayed
 	}
 	delete(s.data.Refresh, h)
-	// 同一串里的访问令牌一并失效，避免刷新后旧令牌还能用。
+	s.data.Used[h] = &usedRefresh{Refresh: *r, UsedAt: time.Now()}
+	// 同时签发的访问令牌一并失效，避免刷新后旧令牌还能用。
 	for k, t := range s.data.Tokens {
 		if t.RefreshHash == h {
 			delete(s.data.Tokens, k)
 		}
 	}
 	s.save()
-	return r, true
+	return r, nil
 }
 
-// RevokeByRaw 吊销一个访问令牌或刷新令牌。
+// revokeFamily 删掉同一次授权轮换出来的全部令牌，包括宽限期内还能重试的。调用方持有锁。
+func (s *Store) revokeFamily(family string) {
+	if family == "" {
+		return
+	}
+	for k, t := range s.data.Tokens {
+		if t.Family == family {
+			delete(s.data.Tokens, k)
+		}
+	}
+	for k, r := range s.data.Refresh {
+		if r.Family == family {
+			delete(s.data.Refresh, k)
+		}
+	}
+	for k, u := range s.data.Used {
+		if u.Family == family {
+			delete(s.data.Used, k)
+		}
+	}
+}
+
+// RevokeByRaw 吊销一个访问令牌或刷新令牌，连同它所属的那次授权。
 func (s *Store) RevokeByRaw(raw string) bool {
 	h := idgen.Hash(raw)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := false
+	found := true
 	if t, ok := s.data.Tokens[h]; ok {
-		delete(s.data.Tokens, h)
-		if t.RefreshHash != "" {
-			delete(s.data.Refresh, t.RefreshHash)
-		}
-		found = true
-	}
-	if _, ok := s.data.Refresh[h]; ok {
-		delete(s.data.Refresh, h)
-		for k, t := range s.data.Tokens {
-			if t.RefreshHash == h {
-				delete(s.data.Tokens, k)
-			}
-		}
-		found = true
+		delete(s.data.Tokens, h) // 单独签发的访问令牌没有 Family
+		s.revokeFamily(t.Family)
+	} else if r, ok := s.data.Refresh[h]; ok {
+		s.revokeFamily(r.Family)
+	} else if u, ok := s.data.Used[h]; ok {
+		s.revokeFamily(u.Family)
+	} else {
+		found = false
 	}
 	if found {
 		s.save()

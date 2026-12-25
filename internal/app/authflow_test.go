@@ -306,3 +306,57 @@ func TestAuthorizePageShowsCallback(t *testing.T) {
 		t.Errorf("授权过一次的来源应免密:\n%s", page)
 	}
 }
+
+// TestRefreshRetryAndReplay 验证刷新响应丢了可以在宽限期内重试、并发刷新都成功；
+// 拿错客户端来刷新不会把令牌消耗掉。
+func TestRefreshRetryAndReplay(t *testing.T) {
+	h := newHarnessWith(t, func(cfg *config.Config) {
+		cfg.Auth.Users = []config.User{{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}}
+	})
+	f := newFlow(h, "https://a.example/cb").connect("a", "alice", "alice-password")
+
+	other := newFlow(h, "https://b.example/cb").register("b")
+	if status, _, _ := other.useRefresh(f.refresh); status != http.StatusBadRequest {
+		t.Errorf("别的客户端拿来刷新应 400，实际 %d", status)
+	}
+
+	type result struct {
+		status          int
+		access, refresh string
+	}
+	results := make(chan result, 4)
+	for range cap(results) {
+		go func() {
+			form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {f.refresh},
+				"client_id": {f.id}, "client_secret": {f.secret}}
+			resp, err := http.PostForm(f.base+"/oauth/token", form)
+			if err != nil {
+				results <- result{}
+				return
+			}
+			defer resp.Body.Close()
+			var tok struct {
+				Access  string `json:"access_token"`
+				Refresh string `json:"refresh_token"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&tok)
+			results <- result{resp.StatusCode, tok.Access, tok.Refresh}
+		}()
+	}
+	for range cap(results) {
+		r := <-results
+		if r.status != http.StatusOK {
+			t.Errorf("并发刷新应都成功，实际 %d", r.status)
+			continue
+		}
+		if got := f.callStatus(r.access); got != http.StatusOK {
+			t.Errorf("每次刷新拿到的访问令牌都该能用，实际 %d", got)
+		}
+	}
+	if status, access, _ := f.useRefresh(f.refresh); status != http.StatusOK || f.callStatus(access) != http.StatusOK {
+		t.Errorf("宽限期内重试应再拿到一对可用的令牌，实际 %d", status)
+	}
+	if got := f.callStatus(f.access); got != http.StatusUnauthorized {
+		t.Errorf("刷新后旧访问令牌应失效，实际 %d", got)
+	}
+}

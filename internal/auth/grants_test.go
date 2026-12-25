@@ -70,7 +70,7 @@ func TestLegacyGrantsAfterUpgrade(t *testing.T) {
 	if a, sess := valid(s); a || sess {
 		t.Errorf("改密码后旧授权应失效: 访问令牌=%v 登录态=%v", a, sess)
 	}
-	if _, ok := s.ConsumeRefreshToken("old-refresh"); ok {
+	if _, err := s.ConsumeRefreshToken("old-refresh", "client_old"); err == nil {
 		t.Error("改密码后旧刷新令牌应失效")
 	}
 	if a, _ := valid(openBound(t, dir, before)); !a {
@@ -93,7 +93,7 @@ func TestRevokeRequest(t *testing.T) {
 	raw := map[string]string{}
 	for _, id := range []string{"client_aa1", "client_aa2", "client_b"} {
 		s.SaveClient(&Client{ID: id})
-		_, ref := s.IssueRefreshToken(id, "alice", "", "", time.Hour)
+		_, ref := s.IssueRefreshToken(id, "alice", "", "", "", time.Hour)
 		raw[id], _ = s.IssueAccessToken(id, "alice", "", "", time.Hour, ref.Hash)
 	}
 
@@ -164,4 +164,89 @@ func TestCallbackHost(t *testing.T) {
 			t.Errorf("callbackHost(%q) = %q，应为 %q", in, got, want)
 		}
 	}
+}
+
+// TestRefreshRotation 验证刷新令牌的轮换：宽限期内可以重试，过了宽限期再出现就整串吊销，
+// 主动吊销后宽限期内的旧令牌也不能再换出新的。旧格式的刷新令牌走同一套规则。
+func TestRefreshRotation(t *testing.T) {
+	alice := config.User{Username: "alice", PasswordHash: "$2a$04$x"}
+	const client = "client_old"
+	// rotate 用 raw 刷新一次并签发下一对，返回新的访问令牌与刷新令牌。
+	rotate := func(t *testing.T, s *Store, raw string) (string, string) {
+		t.Helper()
+		r, err := s.ConsumeRefreshToken(raw, client)
+		if err != nil {
+			t.Fatalf("刷新应成功: %v", err)
+		}
+		next, ref := s.IssueRefreshToken(client, r.Subject, "", "", r.Family, time.Hour)
+		access, _ := s.IssueAccessToken(client, r.Subject, "", "", time.Hour, ref.Hash)
+		return access, next
+	}
+	setup := func(t *testing.T) (*Store, string) {
+		dir := t.TempDir()
+		writeLegacyStore(t, dir)
+		return openBound(t, dir, alice), dir
+	}
+	alive := func(s *Store, access string) bool {
+		_, ok := s.LookupAccessToken(access)
+		return ok
+	}
+
+	t.Run("过了宽限期重放", func(t *testing.T) {
+		s, dir := setup(t)
+		other, _ := s.IssueAccessToken(client, "alice", "", "", time.Hour, "")
+		a1, r1 := rotate(t, s, "old-refresh")
+		a2, r2 := rotate(t, s, r1)
+		if alive(s, "old-access") || alive(s, a1) || !alive(s, a2) {
+			t.Fatal("刷新后应只有最新的访问令牌有效")
+		}
+		if _, err := s.ConsumeRefreshToken("old-refresh", "别的客户端"); err != errRefreshClient {
+			t.Errorf("客户端对不上时不该触发吊销，实际 %v", err)
+		}
+		s.data.Used[idgen.Hash("old-refresh")].UsedAt = time.Now().Add(-2 * refreshGrace)
+		s.save()
+
+		s = openBound(t, dir, alice) // 重启后仍记得它用过
+		if _, err := s.ConsumeRefreshToken("old-refresh", client); err != errRefreshReplayed {
+			t.Fatalf("过了宽限期重放应报泄露，实际 %v", err)
+		}
+		if alive(s, a2) {
+			t.Error("重放后整串的访问令牌应失效")
+		}
+		for _, raw := range []string{r1, r2, "old-refresh"} {
+			if _, err := s.ConsumeRefreshToken(raw, client); err != errRefreshUnknown {
+				t.Errorf("重放后整串的刷新令牌应失效，实际 %v", err)
+			}
+		}
+		if !alive(s, other) {
+			t.Error("另一次授权的令牌不该受影响")
+		}
+	})
+
+	t.Run("宽限期内重试", func(t *testing.T) {
+		s, _ := setup(t)
+		a1, _ := rotate(t, s, "old-refresh")
+		a2, _ := rotate(t, s, "old-refresh")
+		if !alive(s, a1) || !alive(s, a2) {
+			t.Error("宽限期内每次刷新拿到的令牌都该有效")
+		}
+	})
+
+	t.Run("主动吊销", func(t *testing.T) {
+		for _, pick := range []string{"access", "refresh", "used"} {
+			s, _ := setup(t)
+			access, refresh := rotate(t, s, "old-refresh")
+			if !s.RevokeByRaw(map[string]string{"access": access, "refresh": refresh, "used": "old-refresh"}[pick]) {
+				t.Errorf("%s 应能吊销", pick)
+			}
+			if alive(s, access) {
+				t.Errorf("吊销 %s 后访问令牌还能用", pick)
+			}
+			for _, raw := range []string{refresh, "old-refresh"} {
+				if _, err := s.ConsumeRefreshToken(raw, client); err != errRefreshUnknown {
+					t.Errorf("吊销 %s 后刷新令牌还能用: %v", pick, err)
+				}
+			}
+		}
+	})
 }
