@@ -1,0 +1,266 @@
+package app_test
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/noir017/runabout/internal/auth"
+	"github.com/noir017/runabout/internal/config"
+)
+
+const flowVerifier = "verifier-0123456789-0123456789-0123456789"
+
+// flow 是一个 OAuth 客户端加它背后的浏览器，按步骤走授权，便于在中间插断言。
+type flow struct {
+	t        *testing.T
+	base     string
+	browser  *http.Client
+	callback string
+
+	id, secret      string
+	access, refresh string
+}
+
+func newFlow(h *harness, callback string) *flow {
+	jar, _ := cookiejar.New(nil)
+	return &flow{t: h.t, base: h.base, callback: callback, browser: &http.Client{Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+// at 把同一个客户端和浏览器搬到另一个实例上，模拟服务重启。
+func (f *flow) at(h *harness) *flow {
+	moved := *f
+	moved.t, moved.base = h.t, h.base
+	from, _ := url.Parse(f.base)
+	to, _ := url.Parse(h.base)
+	moved.browser.Jar.SetCookies(to, f.browser.Jar.Cookies(from))
+	return &moved
+}
+
+func (f *flow) do(resp *http.Response, err error) (int, string, *url.URL) {
+	f.t.Helper()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	loc, _ := url.Parse(resp.Header.Get("Location"))
+	return resp.StatusCode, string(body), loc
+}
+
+func (f *flow) postRegister(meta map[string]any) (int, string) {
+	f.t.Helper()
+	raw, _ := json.Marshal(meta)
+	status, body, _ := f.do(f.browser.Post(f.base+"/oauth/register", "application/json", strings.NewReader(string(raw))))
+	return status, body
+}
+
+func (f *flow) register(name string) *flow {
+	f.t.Helper()
+	status, body := f.postRegister(map[string]any{"client_name": name, "redirect_uris": []string{f.callback}})
+	var reg struct {
+		ID     string `json:"client_id"`
+		Secret string `json:"client_secret"`
+	}
+	if json.Unmarshal([]byte(body), &reg); status != http.StatusCreated || reg.ID == "" {
+		f.t.Fatalf("注册失败（%d）: %s", status, body)
+	}
+	f.id, f.secret = reg.ID, reg.Secret
+	return f
+}
+
+// open 打开授权页，返回状态码、页面和跳转地址（直接签码时才有）。
+func (f *flow) open() (int, string, *url.URL) {
+	f.t.Helper()
+	sum := sha256.Sum256([]byte(flowVerifier))
+	return f.do(f.browser.Get(f.base + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {f.id}, "redirect_uri": {f.callback}, "state": {"s"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
+	}.Encode()))
+}
+
+var reqIDRE = regexp.MustCompile(`name="req_id" value="([^"]+)"`)
+
+// submit 提交授权页上的表单，fields 里不用带 req_id。
+func (f *flow) submit(page string, fields url.Values) (int, string, *url.URL) {
+	f.t.Helper()
+	m := reqIDRE.FindStringSubmatch(page)
+	if m == nil {
+		f.t.Fatalf("页面里没有 req_id:\n%s", page)
+	}
+	form := url.Values{"req_id": {m[1]}}
+	for k, v := range fields {
+		form[k] = v
+	}
+	return f.do(f.browser.PostForm(f.base+"/oauth/login", form))
+}
+
+func (f *flow) token(form url.Values) (status int, access, refresh string) {
+	f.t.Helper()
+	form.Set("client_id", f.id)
+	form.Set("client_secret", f.secret)
+	status, body, _ := f.do(f.browser.PostForm(f.base+"/oauth/token", form))
+	var tok struct {
+		Access  string `json:"access_token"`
+		Refresh string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal([]byte(body), &tok)
+	return status, tok.Access, tok.Refresh
+}
+
+func (f *flow) useRefresh(raw string) (status int, access, refresh string) {
+	f.t.Helper()
+	return f.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {raw}})
+}
+
+// exchange 用回调地址里的授权码换令牌，存进 f。
+func (f *flow) exchange(loc *url.URL) *flow {
+	f.t.Helper()
+	code := loc.Query().Get("code")
+	if code == "" {
+		f.t.Fatalf("没有拿到授权码: %s", loc)
+	}
+	var status int
+	status, f.access, f.refresh = f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code},
+		"redirect_uri": {f.callback}, "code_verifier": {flowVerifier}})
+	if status != http.StatusOK || f.access == "" || f.refresh == "" {
+		f.t.Fatalf("换令牌失败: %d", status)
+	}
+	return f
+}
+
+// connect 注册并用密码走完授权。
+func (f *flow) connect(name, user, password string) *flow {
+	f.t.Helper()
+	f.register(name)
+	_, page, _ := f.open()
+	status, body, loc := f.submit(page, url.Values{"username": {user}, "password": {password}, "label": {name}})
+	if status != http.StatusFound {
+		f.t.Fatalf("登录应成功，实际 %d:\n%s", status, body)
+	}
+	return f.exchange(loc)
+}
+
+// callStatus 用访问令牌调一次 tools/list，返回 HTTP 状态码。
+func (f *flow) callStatus(access string) int {
+	f.t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, f.base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+access)
+	status, _, _ := f.do(f.browser.Do(req))
+	return status
+}
+
+func hashPassword(t *testing.T, pw string) string {
+	t.Helper()
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(h)
+}
+
+// TestPasswordChangeInvalidatesGrants 验证改密码、删用户之后，之前发出的访问令牌、刷新令牌、
+// 浏览器登录态全部失效；配置没变的重启和别的用户不受影响。
+func TestPasswordChangeInvalidatesGrants(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	alice := config.User{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}
+	bob := config.User{Username: "bob", PasswordHash: hashPassword(t, "bob-password")}
+	start := func(users ...config.User) *harness {
+		return newHarnessWith(t, func(cfg *config.Config) {
+			cfg.Server.DataDir = dataDir
+			cfg.Auth.Users = users
+		})
+	}
+	const cb = "https://client.example/callback"
+	h := start(alice, bob)
+	a := newFlow(h, cb).connect("a", "alice", "alice-password")
+	b := newFlow(h, cb).connect("b", "bob", "bob-password")
+
+	check := func(label string, h *harness, f *flow, valid bool) {
+		t.Helper()
+		f = f.at(h)
+		if got := f.callStatus(f.access); (got == http.StatusOK) != valid {
+			t.Errorf("%s：访问令牌应有效=%v，实际 %d", label, valid, got)
+		}
+		// 已有备注的客户端凭登录态直接签码；登录态失效就该退回密码页。
+		status, page, _ := f.open()
+		if direct := status == http.StatusFound; direct != valid || (!valid && !strings.Contains(page, `name="password"`)) {
+			t.Errorf("%s：登录态应有效=%v，实际授权页状态 %d", label, valid, status)
+		}
+		if valid {
+			return // 刷新会轮换令牌，留给失效的情形去试
+		}
+		if status, _, _ := f.useRefresh(f.refresh); status != http.StatusBadRequest {
+			t.Errorf("%s：刷新令牌应失效，实际 %d", label, status)
+		}
+	}
+
+	h = start(alice, bob)
+	check("配置没变的重启 alice", h, a, true)
+	check("配置没变的重启 bob", h, b, true)
+
+	changed := config.User{Username: "alice", PasswordHash: hashPassword(t, "new-password")}
+	h = start(changed, bob)
+	check("alice 改了密码", h, a, false)
+	check("alice 改密码不该影响 bob", h, b, true)
+
+	h = start(bob)
+	check("alice 被删掉", h, a, false)
+	check("删 alice 不该影响 bob", h, b, true)
+}
+
+// TestRevokeRunningClient 验证服务运行中吊销一个客户端：很快就 401，重启后仍是 401，别的客户端不受影响。
+func TestRevokeRunningClient(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	users := []config.User{{Username: "alice", PasswordHash: hashPassword(t, "alice-password")}}
+	tweak := func(cfg *config.Config) {
+		cfg.Server.DataDir = dataDir
+		cfg.Auth.Users = users
+	}
+	h := newHarnessWith(t, tweak)
+	bad := newFlow(h, "https://a.example/cb").connect("bad", "alice", "alice-password")
+	good := newFlow(h, "https://b.example/cb").connect("good", "alice", "alice-password")
+
+	if _, err := auth.RequestRevoke(dataDir, bad.id[:16], users); err != nil {
+		t.Fatal(err)
+	}
+	if !auth.WaitRevoked(dataDir, bad.id, 5*time.Second) {
+		t.Fatal("运行中的服务没有处理吊销请求")
+	}
+	check := func(when string, h *harness) {
+		t.Helper()
+		b, g := bad.at(h), good.at(h)
+		if got := b.callStatus(b.access); got != http.StatusUnauthorized {
+			t.Errorf("%s：被吊销的访问令牌应 401，实际 %d", when, got)
+		}
+		if got, _, _ := b.useRefresh(b.refresh); got != http.StatusUnauthorized {
+			t.Errorf("%s：被吊销客户端刷新应 401，实际 %d", when, got)
+		}
+		if got, _, _ := b.open(); got != http.StatusBadRequest {
+			t.Errorf("%s：被吊销的客户端不能凭登录态重新拿到授权，实际 %d", when, got)
+		}
+		if got := g.callStatus(g.access); got != http.StatusOK {
+			t.Errorf("%s：别的客户端应不受影响，实际 %d", when, got)
+		}
+	}
+	check("运行中", h)
+	check("重启后", newHarnessWith(t, tweak))
+	if raw, _ := os.ReadFile(h.auditPath); !strings.Contains(string(raw), "client_revoked") {
+		t.Error("吊销应留下审计记录")
+	}
+}

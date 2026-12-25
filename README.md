@@ -472,12 +472,15 @@ runabout hash-password [password]          bcrypt hash for auth.users
 runabout gen-token                         generate a random static token
 runabout check-policy [-c config] 'cmd'    inspect shell policy decisions
 runabout clients [-c config]               list OAuth clients: label, source, last call, token expiry
+runabout clients revoke <id>               revoke one client; a unique id prefix is enough
 runabout version                           print the version and license info
 ```
 
 - `serve` is the default subcommand. When neither `-c` nor `RB_CONFIG` is set, runabout automatically loads `/etc/runabout/config.yaml` if it exists; otherwise it uses defaults plus environment variables.
 - `check-policy` accepts `-c` to include custom rules from a config file and returns exit status `0` for allow, `2` for deny, and `3` for confirm.
-- `clients` is read-only and safe to run while the server is up. Clients from one platform often share a name (every account shows up as the same client name), so the authorization page has an optional label field; with a live browser session, a client without a label gets a one-step confirm page to set one. The label is also written to audit records as `client_label`. `source` fingerprints the redirect URIs: on platforms whose callback embeds an account ID, the same source means the same account.
+- `clients` only reads when listing and is safe to run while the server is up. Clients from one platform often share a name (every account shows up as the same client name), so the authorization page has an optional label field; with a live browser session, a client without a label gets a one-step confirm page to set one. The label is also written to audit records as `client_label`. `source` fingerprints the redirect URIs: on platforms whose callback embeds an account ID, the same source means the same account.
+- `clients revoke` drops the client's registration and all its tokens. The running server applies it within about a second and the command waits for that; if the server is down, it takes effect on the next start. To use the connector again, remove it on the client side and add it back.
+- Access tokens, refresh tokens, and browser logins are tied to the user's `password_hash`: change it (regenerating the hash counts) or remove the user, restart, and everything issued to that user before stops working. Other users and ordinary restarts are unaffected. When upgrading from a version without this, start the new version once before changing the password, because grants issued earlier are bound to the password in effect at that first start.
 
 ## Skills
 

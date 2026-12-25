@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/idgen"
 )
 
@@ -86,6 +87,8 @@ type Token struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	// RefreshHash 关联的刷新令牌，便于整串吊销。
 	RefreshHash string `json:"refresh_hash,omitempty"`
+	// Cred 是签发时该用户的口令摘要，见 Store.BindUsers。
+	Cred string `json:"cred,omitempty"`
 }
 
 func (t *Token) Expired() bool { return time.Now().After(t.ExpiresAt) }
@@ -98,6 +101,7 @@ type Refresh struct {
 	Scope     string    `json:"scope,omitempty"`
 	Resource  string    `json:"resource,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Cred      string    `json:"cred,omitempty"`
 }
 
 func (r *Refresh) Expired() bool { return time.Now().After(r.ExpiresAt) }
@@ -107,6 +111,7 @@ type Session struct {
 	Hash      string    `json:"hash"`
 	Subject   string    `json:"subject"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Cred      string    `json:"cred,omitempty"`
 }
 
 type storeFile struct {
@@ -122,13 +127,15 @@ type storeFile struct {
 // 少一个依赖就少一处运维负担；写入走"临时文件 + rename"保证不会写坏。
 type Store struct {
 	path string
+	// creds 是当前每个用户的口令摘要，BindUsers 在开始服务前设好，之后只读。
+	creds map[string]string
 
 	mu   sync.RWMutex
 	data storeFile
 }
 
 func OpenStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(revokeDir(dir), 0o700); err != nil {
 		return nil, fmt.Errorf("创建数据目录 %s 失败: %w", dir, err)
 	}
 	s := &Store{
@@ -207,6 +214,63 @@ func (s *Store) gc() {
 	}
 }
 
+// ---------- 授权与用户口令的绑定 ----------
+
+// credGone 标在升级时用户就已不在配置里的旧记录上，永远对不上任何摘要。
+const credGone = "-"
+
+// userCreds 算出每个用户当前口令的摘要。摘要取自 password_hash 而不是口令本身，
+// 所以重新生成一次哈希（哪怕口令没变）也等同改密码。
+func userCreds(users []config.User) map[string]string {
+	creds := make(map[string]string, len(users))
+	for _, u := range users {
+		creds[u.Username] = idgen.Hash(u.Username + "\x00" + u.PasswordHash)[:16]
+	}
+	return creds
+}
+
+// BindUsers 把授权和用户当前的口令绑在一起：此后签发的令牌、刷新令牌、登录态都带上当时的
+// 口令摘要，使用时用户得还在、摘要得一致，改密码或删用户就等于收回之前的全部授权。
+//
+// 升级前的旧记录没有摘要，在这里补上当前的，不会因为升级掉线。必须在启动时一次补齐，
+// 不能等首次使用：否则改密码之前没用过的旧令牌，会在改完之后被补成有效的。
+// 对不上的记录只是不认，不删：配置改回来还能接着用，否则留到自然过期。
+func (s *Store) BindUsers(users []config.User) (stale int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.creds = userCreds(users)
+	changed := false
+	bind := func(subject string, cred *string) {
+		if *cred == "" {
+			if *cred = s.creds[subject]; *cred == "" {
+				*cred = credGone
+			}
+			changed = true
+		}
+		if *cred != s.creds[subject] {
+			stale++
+		}
+	}
+	for _, t := range s.data.Tokens {
+		bind(t.Subject, &t.Cred)
+	}
+	for _, r := range s.data.Refresh {
+		bind(r.Subject, &r.Cred)
+	}
+	for _, sess := range s.data.Sessions {
+		bind(sess.Subject, &sess.Cred)
+	}
+	if changed {
+		s.save()
+	}
+	return stale
+}
+
+// credOK 报告一条授权记录的用户是否还在、口令是否没变过。没绑定用户时不检查。
+func (s *Store) credOK(subject, cred string) bool {
+	return s.creds == nil || (cred != "" && cred == s.creds[subject])
+}
+
 // ---------- 客户端 ----------
 
 func (s *Store) SaveClient(c *Client) {
@@ -275,7 +339,7 @@ func (s *Store) IssueAccessToken(clientID, subject, scope, resource string, ttl 
 	tok := &Token{
 		Hash: idgen.Hash(raw), ClientID: clientID, Subject: subject, Scope: scope,
 		Resource: resource, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(ttl),
-		RefreshHash: refreshHash,
+		RefreshHash: refreshHash, Cred: s.creds[subject],
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -285,12 +349,15 @@ func (s *Store) IssueAccessToken(clientID, subject, scope, resource string, ttl 
 	return raw, tok
 }
 
-// LookupAccessToken 按原文查找令牌。
+// LookupAccessToken 按原文查找令牌；签发后用户被删或改过密码的视为不存在。
 func (s *Store) LookupAccessToken(raw string) (*Token, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	t, ok := s.data.Tokens[idgen.Hash(raw)]
-	return t, ok
+	if !ok || !s.credOK(t.Subject, t.Cred) {
+		return nil, false
+	}
+	return t, true
 }
 
 // RenewAccessToken 滑动续期：剩余有效期不足 ttl 的一半时，把到期时间顺延到 now+ttl。
@@ -323,7 +390,7 @@ func (s *Store) IssueRefreshToken(clientID, subject, scope, resource string, ttl
 	raw := idgen.Secret(32)
 	r := &Refresh{
 		Hash: idgen.Hash(raw), ClientID: clientID, Subject: subject,
-		Scope: scope, Resource: resource, ExpiresAt: time.Now().Add(ttl),
+		Scope: scope, Resource: resource, ExpiresAt: time.Now().Add(ttl), Cred: s.creds[subject],
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -338,7 +405,7 @@ func (s *Store) ConsumeRefreshToken(raw string) (*Refresh, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.data.Refresh[h]
-	if !ok {
+	if !ok || !s.credOK(r.Subject, r.Cred) {
 		return nil, false
 	}
 	delete(s.data.Refresh, h)
@@ -387,7 +454,7 @@ func (s *Store) IssueSession(subject string, ttl time.Duration) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.Sessions[idgen.Hash(raw)] = &Session{
-		Hash: idgen.Hash(raw), Subject: subject, ExpiresAt: time.Now().Add(ttl),
+		Hash: idgen.Hash(raw), Subject: subject, ExpiresAt: time.Now().Add(ttl), Cred: s.creds[subject],
 	}
 	s.save()
 	return raw
@@ -400,7 +467,7 @@ func (s *Store) LookupSession(raw string) (*Session, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	sess, ok := s.data.Sessions[idgen.Hash(raw)]
-	if !ok || sess.Expired() {
+	if !ok || sess.Expired() || !s.credOK(sess.Subject, sess.Cred) {
 		return nil, false
 	}
 	return sess, true
@@ -416,9 +483,10 @@ type ClientSummary struct {
 	TokenExpires time.Time
 }
 
-// ReadClients 只读加载 dir 下的 OAuth 状态并按客户端汇总，不写盘。
+// ReadClients 只读加载 dir 下的 OAuth 状态并按客户端汇总，不写盘。users 是配置里的用户，
+// 用来略过因改密码、删用户而失效的令牌。
 // 服务运行时也能调：服务写盘走临时文件 + rename，读到的总是完整的某一版。
-func ReadClients(dir string) ([]ClientSummary, error) {
+func ReadClients(dir string, users []config.User) ([]ClientSummary, error) {
 	path := filepath.Join(dir, "oauth.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -428,8 +496,13 @@ func ReadClients(dir string) ([]ClientSummary, error) {
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
 	}
+	creds := userCreds(users)
 	expires := map[string]time.Time{}
 	for _, t := range data.Tokens {
+		// 没有摘要的是升级前的旧记录，服务下次启动才会补上。
+		if cred, ok := creds[t.Subject]; !ok || (t.Cred != "" && t.Cred != cred) {
+			continue
+		}
 		if t.ExpiresAt.After(expires[t.ClientID]) {
 			expires[t.ClientID] = t.ExpiresAt
 		}

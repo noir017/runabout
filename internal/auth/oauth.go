@@ -86,7 +86,15 @@ func New(cfg *config.Config, store *Store, aud *audit.Logger, log *slog.Logger) 
 		cfg: cfg, store: store, audit: aud, log: log,
 		pending: map[string]*pendingAuth{}, codes: map[string]*authCode{},
 	}
+	// 关掉鉴权的调试实例不碰这一步：它可能没配用户，会把旧授权全标成失效。
+	if cfg.Auth.Enabled {
+		if n := store.BindUsers(cfg.Auth.Users); n > 0 {
+			log.Info("有授权因用户已删除或密码已改而失效", "count", n)
+		}
+	}
+	s.applyRevocations()
 	go s.reap()
+	go s.watchRevocations()
 	return s, nil
 }
 

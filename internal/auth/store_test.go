@@ -19,6 +19,7 @@ func TestProtectSlidingRenewal(t *testing.T) {
 		cfg := config.Default()
 		cfg.Auth.AccessTokenTTL = time.Hour
 		cfg.Auth.AccessTokenSliding = sliding
+		cfg.Auth.Users = []config.User{{Username: "u", PasswordHash: "$2a$04$x"}}
 		store, err := OpenStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -29,6 +30,7 @@ func TestProtectSlidingRenewal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		store.SaveClient(&Client{ID: "c"})
 		raw, tok := store.IssueAccessToken("c", "u", "", "", 10*time.Minute, "")
 
 		h := srv.Protect(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
@@ -153,7 +155,7 @@ func TestClientLabels(t *testing.T) {
 
 	s.IssueAccessToken("a1", "u", "", "", time.Hour, "")
 	s.IssueAccessToken("a1", "u", "", "", 2*time.Hour, "")
-	list, err := ReadClients(dir)
+	list, err := ReadClients(dir, []config.User{{Username: "u"}})
 	if err != nil {
 		t.Fatal(err)
 	}

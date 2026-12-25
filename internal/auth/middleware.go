@@ -100,7 +100,11 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 		}
 		var client *Client
 		if tok.ClientID != "" {
-			client, _ = s.store.Client(tok.ClientID)
+			// 登记没了就是被吊销了。令牌本该一起删掉，这里兜住吊销那一刻正在签发的。
+			if client, ok = s.store.Client(tok.ClientID); !ok {
+				s.challenge(w, "invalid_token", "客户端已被吊销")
+				return
+			}
 		}
 		var label string
 		if client != nil {
@@ -147,9 +151,6 @@ func (s *Server) allowedTargetsForClient(client *Client, clientID string) []stri
 	}
 	if client != nil {
 		intersect(client.AllowedTargets)
-	}
-	if client == nil && clientID != "" && len(s.cfg.Auth.ClientPolicies) > 0 {
-		return mcp.NoTargets() // 登记已不在，按名字写的策略没法判定，从严
 	}
 	var fallback []config.ClientPolicy
 	for _, cp := range s.cfg.Auth.ClientPolicies {

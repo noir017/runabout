@@ -40,6 +40,7 @@ const usage = `runabout —— 给 agent 用的服务器基础工具 MCP 服务
   runabout gen-token                生成一个随机静态令牌，填到 auth.static_tokens
   runabout check-policy '命令'      查看某条 shell 命令会被策略如何处理
   runabout clients [-c 配置文件]    列出已授权的客户端：备注、来源、最近调用、令牌到期
+  runabout clients revoke <id>      吊销一个客户端，id 写开头几位即可
   runabout version                  打印版本与许可信息
 
 环境变量（覆盖配置文件）：
@@ -109,18 +110,52 @@ func resolveConfigPath(flagValue string) string {
 	return ""
 }
 
-// cmdClients 列出已注册的 OAuth 客户端，按最近调用排序。只读，服务运行时也能用。
+// cmdClients 列出或吊销 OAuth 客户端，服务运行时也能用。
 func cmdClients(args []string) error {
 	fs := flag.NewFlagSet("clients", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "配置文件路径；不指定则按 serve 的顺序查找")
-	if err := fs.Parse(args); err != nil {
-		return err
+	// flag 遇到第一个非选项参数就停，这里接着解析，-c 写在 revoke 前后都行。
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if rest = fs.Args(); len(rest) == 0 {
+			break
+		}
+		pos, rest = append(pos, rest[0]), rest[1:]
+	}
+	if len(pos) > 0 && (pos[0] != "revoke" || len(pos) != 2) {
+		return errors.New("用法: runabout clients [-c 配置文件] [revoke <客户端 id>]")
 	}
 	cfg, err := config.Load(resolveConfigPath(*cfgPath))
 	if err != nil {
 		return err
 	}
-	clients, err := auth.ReadClients(cfg.Server.DataDir)
+	if len(pos) > 0 {
+		return revokeClient(cfg, pos[1])
+	}
+	return listClients(cfg)
+}
+
+// revokeClient 请服务吊销一个客户端，并等它确认生效。
+func revokeClient(cfg *config.Config, id string) error {
+	c, err := auth.RequestRevoke(cfg.Server.DataDir, id, cfg.Auth.Users)
+	if err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s（%s，备注 %s）", c.ID, orDash(c.Name), orDash(c.Label))
+	if !auth.WaitRevoked(cfg.Server.DataDir, c.ID, 5*time.Second) {
+		return fmt.Errorf("已记下对 %s 的吊销，但 5 秒内没有服务来处理：服务没在运行的话，下次启动时生效；"+
+			"正在运行的话，它的版本太旧或用的是别的 data_dir，令牌仍然有效", name)
+	}
+	fmt.Printf("已吊销 %s，它的令牌立即失效。要再用，得在客户端那边删掉连接器重新添加。\n", name)
+	return nil
+}
+
+// listClients 列出已注册的客户端，按最近调用排序。只读。
+func listClients(cfg *config.Config) error {
+	clients, err := auth.ReadClients(cfg.Server.DataDir, cfg.Auth.Users)
 	if err != nil {
 		return err
 	}
