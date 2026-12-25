@@ -1222,6 +1222,39 @@ func TestManagerWaitFirstIsBoundedAndShared(t *testing.T) {
 	}
 }
 
+// 白名单里的工具在上游不见了（多半是改了名）：只 WARN 一次并列出现有的名字，恢复后再丢会重新提示。
+func TestManagerWarnsOnMissingTool(t *testing.T) {
+	fake := newFake()
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	var logs bytes.Buffer
+	m := New([]config.Upstream{testConfig(srv.URL)}, slog.New(slog.NewTextHandler(&logs, nil)))
+	defer m.Close()
+	refresh := func(want int, names ...string) {
+		t.Helper()
+		fake.mu.Lock()
+		fake.tools = nil
+		for _, n := range names {
+			fake.tools = append(fake.tools, Tool{Name: n, InputSchema: json.RawMessage(`{}`)})
+		}
+		fake.mu.Unlock()
+		if err := m.RefreshAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(logs.String(), "level=WARN"); got != want {
+			t.Errorf("上游有 %v 时累计应有 %d 条 WARN，得到 %d:\n%s", names, want, got, logs.String())
+		}
+	}
+	refresh(0, "echo")
+	refresh(1, "echo_v2", "other")
+	refresh(1, "echo_v2", "other")
+	if !strings.Contains(logs.String(), "echo_v2") || !strings.Contains(logs.String(), "tool=echo ") {
+		t.Errorf("应写明缺哪个、上游现在有哪些:\n%s", logs.String())
+	}
+	refresh(1, "echo")
+	refresh(2, "echo_v2")
+}
+
 func TestManagerInstructions(t *testing.T) {
 	fake := newFake()
 	fake.instructions = "上游使用说明"

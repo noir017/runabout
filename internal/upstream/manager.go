@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,8 +64,8 @@ type endpoint struct {
 	mu      sync.RWMutex
 	defs    map[string]mcp.ToolDef // 上游工具名 -> 对外定义
 	fetched bool
-	// warned 记录已经 warn 过的超限工具，避免每次刷新都重复刷日志。
-	warned map[string]bool
+	// warned 记录已经 warn 过的工具和原因（超限、上游没有），避免每次刷新都重复刷日志。
+	warned map[string]string
 }
 
 // New 构造 Manager。cfgs 为空时所有方法都是安全的空操作。
@@ -86,7 +88,7 @@ func New(cfgs []config.Upstream, log *slog.Logger) *Manager {
 			client:  newClient(cfg, log),
 			allowed: make(map[string]bool, len(cfg.Tools)),
 			defs:    map[string]mcp.ToolDef{},
-			warned:  map[string]bool{},
+			warned:  map[string]string{},
 		}
 		for _, name := range cfg.Tools {
 			ep.allowed[name] = true
@@ -232,6 +234,7 @@ func (m *Manager) refresh(ctx context.Context, ep *endpoint) error {
 
 	type badTool struct{ name, reason string }
 	var bad []badTool
+	problems := map[string]string{} // 工具名 -> 要提示的问题
 	defs := make(map[string]mcp.ToolDef, len(ep.cfg.Tools))
 	for _, name := range ep.cfg.Tools {
 		if reason, rejected := list.Rejected[name]; rejected {
@@ -241,42 +244,38 @@ func (m *Manager) refresh(ctx context.Context, ep *endpoint) error {
 			}
 			defs[name] = def
 			bad = append(bad, badTool{name: name, reason: reason})
+			problems[name] = "oversized"
 			continue
 		}
 		t, ok := byName[name]
 		if !ok {
+			problems[name] = "missing"
 			continue
 		}
 		defs[name] = ep.buildDef(t)
 	}
 
-	badSet := make(map[string]bool, len(bad))
-	for _, b := range bad {
-		badSet[b.name] = true
-	}
-
 	ep.mu.Lock()
 	ep.defs = defs
 	ep.fetched = true
-	var fresh []badTool
-	for _, b := range bad {
-		if !ep.warned[b.name] {
-			ep.warned[b.name] = true
-			fresh = append(fresh, b)
-		}
-	}
-	// 工具恢复正常后清掉记录，下次再超限时重新 warn 一次。
-	for name := range ep.warned {
-		if !badSet[name] {
-			delete(ep.warned, name)
-		}
-	}
+	// 只提示新出现的问题；工具恢复正常后记录随之清掉，下次再出问题会重新提示。
+	warned := ep.warned
+	ep.warned = problems
 	ep.mu.Unlock()
 
-	for _, b := range fresh {
-		m.log.Warn("上游工具定义超限，跳过本次更新", "upstream", ep.cfg.Name, "tool", b.name, "reason", b.reason)
+	for _, b := range bad {
+		if warned[b.name] != "oversized" {
+			m.log.Warn("上游工具定义超限，跳过本次更新", "upstream", ep.cfg.Name, "tool", b.name, "reason", b.reason)
+		}
 	}
-	m.log.Info("上游工具列表已刷新", "upstream", ep.cfg.Name, "exposed", len(defs), "skipped", len(bad))
+	for _, name := range ep.cfg.Tools {
+		if problems[name] == "missing" && warned[name] != "missing" {
+			m.log.Warn("白名单里的工具在上游不存在，可能改了名；调用它会报错", "upstream", ep.cfg.Name,
+				"tool", name, "available", mcp.Truncate(strings.Join(slices.Sorted(maps.Keys(byName)), ","), 2000))
+		}
+	}
+	m.log.Info("上游工具列表已刷新", "upstream", ep.cfg.Name, "exposed", len(defs), "skipped", len(bad),
+		"missing", len(problems)-len(bad))
 	return nil
 }
 
