@@ -227,24 +227,20 @@ func builtinCmdRules() []cmdRule {
 		{
 			id:     "mass-kill",
 			reason: "批量杀进程",
-			hint:   "kill -1 / killall5 会把整台机器的进程打光；请指定具体 PID 或进程名",
+			hint:   "kill -9 -1 / killall5 会把整台机器的进程打光；请指定具体 PID 或进程名",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
 				name := c.Name()
 				if name == "killall5" {
 					return ActionDeny, "killall5"
 				}
 				if name == "kill" {
-					targets, _ := c.Targets()
-					for _, t := range targets {
-						if t == "-1" {
-							return ActionDeny, "kill -1（杀掉所有可杀进程）"
-						}
+					// 第一个参数是信号（-1 就是 HUP），之后再出现 -1 才是"所有进程"。
+					args := c.Args()
+					if len(args) > 1 && strings.HasPrefix(args[0], "-") && args[0] != "--" {
+						args = args[1:]
 					}
-					// -9 -1 会被当成选项，单独兜一层。
-					for _, a := range c.Args() {
-						if a == "-1" {
-							return ActionDeny, "kill -1（杀掉所有可杀进程）"
-						}
+					if in("-1", args...) {
+						return ActionDeny, "kill -1（杀掉所有可杀进程）"
 					}
 				}
 				if in(name, "pkill", "killall") {

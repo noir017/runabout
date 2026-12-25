@@ -273,3 +273,47 @@ func TestDenyPathsAndRedirectBlocking(t *testing.T) {
 		t.Errorf("uniagent 应拒绝读取专属黑名单: %s", v.Action)
 	}
 }
+
+// TestKillSignalOneVersusEveryone 区分 kill -1 的两种意思：后面跟着 PID 时是发 HUP
+// （常用来重载配置），-1 出现在 PID 的位置才是"所有进程"。
+func TestKillSignalOneVersusEveryone(t *testing.T) {
+	g := newTestGuard(t)
+	for _, cmd := range []string{
+		"kill -1 1234",
+		"kill -1 1234 5678",
+		"kill -1 -- 1234",
+		"kill -1 $(cat /run/nginx.pid)",
+		"kill -1 \"$PID\"",
+		"sudo kill -1 1234",
+		"sudo -u app kill -1 1234",
+		"kill -1 -1234", // 进程组
+		"kill -HUP 1234",
+		"kill -s 1 1234",
+		"kill -n 1 1234",
+	} {
+		if v := g.Inspect(cmd); v.Blocked() {
+			t.Errorf("%q 只是给指定进程发信号，本应放行\n%s", cmd, v.Explain())
+		}
+	}
+	for _, cmd := range []string{
+		"kill -1",
+		"kill -9 -1",
+		"kill -1 -1",
+		"kill -KILL -1",
+		"kill -s HUP -1",
+		"kill -sHUP -1",
+		"kill -n 9 -1",
+		"kill --signal HUP -1",
+		"kill --signal=HUP -1",
+		"kill -- -1",
+		"kill -9 -- -1",
+		"kill -1 -- -1",
+		"kill -9 1234 -1",
+		"kill \"$SIG\" -1",
+		"sudo -u root kill -9 -1",
+	} {
+		if v := g.Inspect(cmd); v.Action != ActionDeny {
+			t.Errorf("%q 会杀掉所有进程，本应拒绝，实际 %s", cmd, v.Action)
+		}
+	}
+}
