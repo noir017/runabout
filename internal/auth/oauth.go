@@ -562,6 +562,10 @@ func (s *Server) grantAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 
 	s.issueTokenPair(w, client.ID, ac.subject, ac.scope, ac.resource)
 	s.audit.Auth("token_issued", ac.subject, client.ID, "授权码兑换")
+	if len(s.cfg.Auth.ClientPolicies) > 0 && s.allowedTargetsForClient(client, client.ID) == nil {
+		s.log.Warn(`客户端没有命中任何 auth.client_policies，可访问全部机器；要兜底就加一条 client_name: "*"`,
+			"client", client.ID, "name", client.Name)
+	}
 }
 
 func (s *Server) grantRefreshToken(w http.ResponseWriter, r *http.Request) {

@@ -573,3 +573,41 @@ func TestLoadWarnsLoosePermission(t *testing.T) {
 		}
 	}
 }
+
+// TestBlankAllowedTargetsRejected 验证白名单写了内容、清理后却是空的配置会拒绝启动并指出是哪一项：
+// 空名单的意思是不限制，默默放过就等于把限制关了。
+func TestBlankAllowedTargetsRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		edit func(*Config)
+		want string // 错误信息里应出现的配置项；空表示应能启动
+	}{
+		{"静态令牌只有空串", func(c *Config) {
+			c.Auth.StaticTokens = append(c.Auth.StaticTokens, StaticToken{Name: "b", Token: "y", AllowedTargets: []string{"", " "}})
+		}, "auth.static_tokens[1].allowed_targets"},
+		{"客户端策略只有空串", func(c *Config) {
+			c.Auth.ClientPolicies = []ClientPolicy{{ClientName: "x", AllowedTargets: []string{""}}}
+		}, "auth.client_policies[0].allowed_targets"},
+		{"客户端策略没写名单", func(c *Config) {
+			c.Auth.ClientPolicies = []ClientPolicy{{ClientName: "x", AllowedTargets: []string{"local"}}, {ClientID: "y"}}
+		}, "auth.client_policies[1].allowed_targets"},
+		{"静态令牌不写名单就是不限制", func(*Config) {}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Auth.StaticTokens = []StaticToken{{Name: "t", Token: "x"}}
+			tc.edit(cfg)
+			err := cfg.Normalize()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("不该报错: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("应拒绝启动并指出 %s，实际: %v", tc.want, err)
+			}
+		})
+	}
+}

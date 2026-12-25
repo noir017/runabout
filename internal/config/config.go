@@ -246,6 +246,8 @@ type Auth struct {
 	// StaticTokens 是绕过 OAuth 的长期令牌，方便 curl 调试或别的 agent 直连。
 	StaticTokens []StaticToken `yaml:"static_tokens"`
 	// ClientPolicies 按 OAuth client_id 或 client_name 限制可访问的 target 白名单。
+	// 重新添加连接器后 client_id 会变，client_name 由客户端自己上报；要保证没命中的客户端
+	// 也受限，加一条 client_name: "*" 兜底。
 	ClientPolicies []ClientPolicy `yaml:"client_policies,omitempty"`
 	// AllowUnauthenticatedInitialize 放行不带令牌的 initialize 握手（仅它一个）。
 	//
@@ -267,10 +269,14 @@ type StaticToken struct {
 
 // ClientPolicy 为特定 OAuth 客户端配置 target 访问白名单。
 type ClientPolicy struct {
-	ClientID       string   `yaml:"client_id,omitempty"`
+	ClientID string `yaml:"client_id,omitempty"`
+	// ClientName 按名字精确匹配；"*" 是兜底，只用于没命中别的策略的客户端。
 	ClientName     string   `yaml:"client_name,omitempty"`
 	AllowedTargets []string `yaml:"allowed_targets,omitempty"`
 }
+
+// IsFallback 报告这条策略是不是兜底：只在别的策略都没命中时生效。
+func (p ClientPolicy) IsFallback() bool { return p.ClientID == "" && p.ClientName == "*" }
 
 type Tools struct {
 	// Disabled 列出要下线的工具名。
@@ -766,6 +772,10 @@ func (c *Config) normalizeAuthPolicies() error {
 				out = append(out, t)
 			}
 		}
+		if len(out) == 0 {
+			// 空名单的意思是不限制，写了内容却清理成空，放过去就等于把限制关了。
+			return nil, fmt.Errorf("%s.allowed_targets 里只有空白项；要限制就写机器名，不限制就删掉这一项", label)
+		}
 		return out, nil
 	}
 	for i := range c.Auth.StaticTokens {
@@ -781,6 +791,9 @@ func (c *Config) normalizeAuthPolicies() error {
 		cp.ClientName = strings.TrimSpace(cp.ClientName)
 		if cp.ClientID == "" && cp.ClientName == "" {
 			return fmt.Errorf("auth.client_policies[%d] 至少要指定 client_id 或 client_name", i)
+		}
+		if len(cp.AllowedTargets) == 0 {
+			return fmt.Errorf("auth.client_policies[%d].allowed_targets 不能为空：这条策略等于没写，对应客户端不受限制", i)
 		}
 		cleaned, err := cleanTargets(fmt.Sprintf("auth.client_policies[%d]", i), cp.AllowedTargets)
 		if err != nil {

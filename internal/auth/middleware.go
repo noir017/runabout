@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
@@ -118,7 +119,8 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 
 // allowedTargetsForClient 解析 OAuth 客户端的 target 白名单。client 是 store 里查到的
 // 客户端，查不到时为 nil。同时检查客户端自身的 allowed_targets 与配置里的
-// auth.client_policies；多条命中时取交集（最严格），均未配置时返回 nil（不限制）。
+// auth.client_policies；多条命中时取交集（最严格），没有交集就一台都不许。
+// 一条都没命中时用 client_name 为 "*" 的兜底策略，没配兜底才返回 nil（不限制）。
 func (s *Server) allowedTargetsForClient(client *Client, clientID string) []string {
 	var result []string
 	hasRestriction := false
@@ -146,17 +148,33 @@ func (s *Server) allowedTargetsForClient(client *Client, clientID string) []stri
 	if client != nil {
 		intersect(client.AllowedTargets)
 	}
+	if client == nil && clientID != "" && len(s.cfg.Auth.ClientPolicies) > 0 {
+		return mcp.NoTargets() // 登记已不在，按名字写的策略没法判定，从严
+	}
+	var fallback []config.ClientPolicy
 	for _, cp := range s.cfg.Auth.ClientPolicies {
+		if cp.IsFallback() {
+			fallback = append(fallback, cp)
+			continue
+		}
 		if cp.ClientID != "" && cp.ClientID != clientID {
 			continue
 		}
-		if cp.ClientName != "" && (client == nil || client.Name != cp.ClientName) {
+		if cp.ClientName != "" && cp.ClientName != "*" && (client == nil || client.Name != cp.ClientName) {
 			continue
 		}
 		intersect(cp.AllowedTargets)
 	}
 	if !hasRestriction {
+		for _, cp := range fallback {
+			intersect(cp.AllowedTargets)
+		}
+	}
+	switch {
+	case !hasRestriction:
 		return nil
+	case len(result) == 0:
+		return mcp.NoTargets()
 	}
 	return result
 }

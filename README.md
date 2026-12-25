@@ -424,7 +424,7 @@ Commonly changed settings:
 | Login accounts | `auth.users`, `auth.session_cookie_ttl` |
 | Token lifetime | `auth.access_token_ttl`, `auth.access_token_sliding` (on by default: tokens in use keep extending, so the TTL acts as an idle limit), `auth.refresh_token_ttl` |
 | Client registration | `auth.allow_dynamic_registration`, `auth.registration_token`, `auth.allow_unauthenticated_initialize` |
-| Target scoping | `auth.static_tokens[].allowed_targets`, `auth.client_policies` |
+| Target scoping | `auth.static_tokens[].allowed_targets`, `auth.client_policies` (several matches intersect; an empty intersection allows no target; `client_name: "*"` applies to clients no other policy matches, which are otherwise unrestricted) |
 | MCP tools | `tools.disabled`, `tools.query.enabled` |
 | Shell execution | `tools.shell.default_workdir`, timeouts, `max_output_bytes`, `preview_bytes`, `max_spill_bytes`, `max_background`, `background_on_timeout`, `long_job_hint`, `env`, `env_strip_prefixes` |
 | File & image tools | `tools.fs.max_read_bytes`, `tools.fs.max_output_bytes`, `tools.fs.max_image_*`, `tools.fs.image_max_edge`, `tools.fs.vision.*`, `tools.fs.image_url.*` |

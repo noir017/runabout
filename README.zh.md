@@ -429,7 +429,7 @@ RB_LOG_FORMAT
 | 身份认证 | `auth.users`、`auth.session_cookie_ttl` |
 | 令牌有效期 | `auth.access_token_ttl`、`auth.access_token_sliding`（默认开：在用的令牌自动顺延，TTL 成了闲置上限）、`auth.refresh_token_ttl` |
 | 客户端注册 | `auth.allow_dynamic_registration`、`auth.registration_token`、`auth.allow_unauthenticated_initialize` |
-| 目标白名单 | `auth.static_tokens[].allowed_targets`、`auth.client_policies` |
+| 目标白名单 | `auth.static_tokens[].allowed_targets`、`auth.client_policies`（命中多条取交集，没有交集就一台都不许；`client_name: "*"` 用于没命中别的策略的客户端，不配的话它们不受限制） |
 | MCP 工具 | `tools.disabled`、`tools.query.enabled` |
 | Shell 执行 | `tools.shell.default_workdir`、timeout、`max_output_bytes`、`preview_bytes`、`max_spill_bytes`、`max_background`、`background_on_timeout`、`long_job_hint`、`env`、`env_strip_prefixes` |
 | 文件与图片 | `tools.fs.max_read_bytes`、`tools.fs.max_output_bytes`、`tools.fs.max_image_*`、`tools.fs.image_max_edge`、`tools.fs.vision.*`、`tools.fs.image_url.*` |

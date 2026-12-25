@@ -342,7 +342,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **换认证**：`auth.Server.Protect` 是标准中间件，要接外部 OIDC 就替换它，其余不动。
 - **多用户**：`auth.users` 已经是列表，令牌里带 subject，审计也记了。
   真要做多用户还需要按 subject 分权。目前能分的只有机器：静态令牌和 OAuth 客户端
-  （`auth.client_policies`，按 client_id 或 client_name 匹配）可以各配 `allowed_targets`；工具和规则对所有人相同。
+  （`auth.client_policies`，按 client_id 或 client_name 匹配，`client_name: "*"` 兜底）可以各配 `allowed_targets`；工具和规则对所有人相同。
 
 ## 12. 许可与 AGPL 第 13 条
 

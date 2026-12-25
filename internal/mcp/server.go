@@ -21,9 +21,14 @@ type Principal struct {
 	ClientLabel string
 	TokenID     string
 	Method      string // oauth | static | disabled
-	// AllowedTargets 限制当前身份可访问的机群 target 白名单；为空表示不限制。
+	// AllowedTargets 限制当前身份可访问的机群 target 白名单；为空表示不限制，
+	// 一台都不许用 NoTargets。
 	AllowedTargets []string
 }
+
+// NoTargets 是"一台都不许"的白名单：只含一个不可能是机器名的空串。
+// 不用长度为 0 的切片表示，是因为复制、判 len 的地方都会把它和"不限制"混为一谈。
+func NoTargets() []string { return []string{""} }
 
 // AllowsTarget 报告当前身份是否允许访问指定的 target。
 func (p Principal) AllowsTarget(target string) bool {
@@ -31,7 +36,7 @@ func (p Principal) AllowsTarget(target string) bool {
 		return true
 	}
 	for _, t := range p.AllowedTargets {
-		if t == target {
+		if t != "" && t == target {
 			return true
 		}
 	}

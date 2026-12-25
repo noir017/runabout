@@ -75,9 +75,14 @@ auth:
 
   # 可选：按 OAuth client_id 或 client_name 限制客户端可访问的 target 白名单。
   # 留空表示不限制；配置后 tools/list、servers 与工具调用均只暴露并放行白名单机器。
+  # 同一客户端命中多条时取交集，没有交集就一台都不许；每条都必须写 allowed_targets。
+  # 重新添加连接器后 client_id 会变，名字又是客户端自己报的，所以建议加一条 client_name: "*"
+  # 兜底：没命中别的策略的客户端用它。不加兜底的话，没命中的客户端不受限制。
   client_policies: []
   #  - client_name: "gemini-web-task"
-  #    allowed_targets: ["uniagent"]
+  #    allowed_targets: ["web1", "nas"]
+  #  - client_name: "*"
+  #    allowed_targets: ["web1"]
 
 tools:
   # 想下线某些工具就填名字，例如 ["edit"] 只保留 apply_patch 改文件。

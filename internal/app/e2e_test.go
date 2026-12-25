@@ -977,6 +977,57 @@ func TestAllowedTargetsE2E(t *testing.T) {
 	checkRestricted("oauth-client")
 }
 
+// TestClientPoliciesFailClosed 验证几种容易静默变成"不限制"的情况：
+// 两条策略没有交集时一台都不许；没命中别的策略的客户端按 client_name: "*" 那条兜底。
+func TestClientPoliciesFailClosed(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "stub-ssh")
+	script := "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const self = "测试客户端" // h.authorize() 注册的客户端名
+	policy := func(name string, targets ...string) config.ClientPolicy {
+		return config.ClientPolicy{ClientName: name, AllowedTargets: targets}
+	}
+	cases := []struct {
+		name     string
+		policies []config.ClientPolicy
+		allowed  []string
+	}{
+		{"两条策略没有交集", []config.ClientPolicy{policy(self, "web1"), policy(self, "nas")}, nil},
+		{"没命中的客户端按兜底", []config.ClientPolicy{policy("别的客户端", "nas"), policy("*", "web1")}, []string{"web1"}},
+		{"命中了就不看兜底", []config.ClientPolicy{policy("*", "web1"), policy(self, "nas")}, []string{"nas"}},
+		{"没有兜底时没命中的不受限", []config.ClientPolicy{policy("别的客户端", "nas")}, []string{"local", "web1", "nas"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarnessWith(t, func(cfg *config.Config) {
+				cfg.Fleet = config.Fleet{SSHCommand: []string{stub}, ProbeTimeout: 3 * time.Second,
+					Hosts: []config.FleetHost{{Name: "web1"}, {Name: "nas"}}}
+				cfg.Auth.ClientPolicies = tc.policies
+			})
+			h.authorize()
+			h.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18",
+				"clientInfo": map[string]any{"name": "t", "version": "1"}})
+
+			want := map[string]bool{}
+			for _, n := range tc.allowed {
+				want[n] = true
+			}
+			overview, _ := h.callTool("servers", nil)
+			for _, target := range []string{"local", "web1", "nas"} {
+				out, isErr := h.callTool("shell", map[string]any{"target": target, "command": "echo ran"})
+				if ran := !isErr && strings.Contains(out, "ran"); ran != want[target] {
+					t.Errorf("target=%s 能否执行应为 %v，实际:\n%s", target, want[target], out)
+				}
+				if strings.Contains(overview, "["+target+"]") != want[target] {
+					t.Errorf("servers 总览里是否有 %s 应为 %v，实际:\n%s", target, want[target], overview)
+				}
+			}
+		})
+	}
+}
+
 // upstreamStub 是一个供 e2e 使用的假 MCP 上游，校验令牌与会话头，
 // 并在 tools/call 里返回一个 runabout 不认识的内容块与额外字段。
 type upstreamStub struct {
