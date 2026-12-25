@@ -36,27 +36,56 @@ func (c *Config) normalizeDataDir() error {
 	if dir == "" {
 		return fmt.Errorf("server.data_dir 不能为空")
 	}
-	abs, err := filepath.Abs(dir)
+	abs, legacy, err := absPath("server.data_dir", dir)
 	if err != nil {
-		return fmt.Errorf("server.data_dir %q 无法转成绝对路径: %w", dir, err)
+		return err
 	}
-	if dir == "~" || strings.HasPrefix(dir, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return fmt.Errorf("server.data_dir %q 里的 ~ 无法展开: %w", dir, err)
-		}
-		expanded := filepath.Join(home, dir[1:])
-		// 旧版本不展开 ~，会在启动目录下建一个名叫 ~ 的目录。状态还在那里就接着用，
-		// 换到新位置等于丢掉全部已发出的授权。
-		if hasState(abs) && !hasState(expanded) {
-			c.warnings = append(c.warnings, fmt.Sprintf("server.data_dir 写的是 %s，但旧版本没有展开 ~，"+
-				"OAuth 状态实际在 %s，先继续用它；停服务后把里面的文件挪到 %s 即可", dir, abs, expanded))
-		} else {
-			abs = expanded
-		}
+	// 旧版本不展开 ~，会在启动目录下建一个名叫 ~ 的目录。状态还在那里就接着用，
+	// 换到新位置等于丢掉全部已发出的授权。
+	if hasState(legacy) && !hasState(abs) {
+		c.warnings = append(c.warnings, fmt.Sprintf("server.data_dir 写的是 %s，但旧版本没有展开 ~，"+
+			"OAuth 状态实际在 %s，先继续用它；停服务后把里面的文件挪到 %s 即可", dir, legacy, abs))
+		abs = legacy
 	}
 	c.Server.DataDir = abs
 	return nil
+}
+
+// normalizeAuditFile 给审计文件填默认位置，写了的和 data_dir 一样展开 ~、转成绝对路径。
+func (c *Config) normalizeAuditFile() error {
+	file := strings.TrimSpace(c.Audit.File)
+	if !c.Audit.Enabled {
+		return nil
+	}
+	if file == "" {
+		c.Audit.File = filepath.Join(c.Server.DataDir, "audit.jsonl")
+		return nil
+	}
+	abs, legacy, err := absPath("audit.file", file)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(legacy); err == nil && legacy != abs {
+		c.warnings = append(c.warnings, fmt.Sprintf("audit.file 写的是 %s，旧版本没有展开 ~，"+
+			"之前的审计在 %s；从现在起写到 %s", file, legacy, abs))
+	}
+	c.Audit.File = abs
+	return nil
+}
+
+// absPath 展开 p 开头的 ~ 并转成绝对路径。legacy 是旧版本不展开 ~ 时落到的位置，没有 ~ 时与 abs 相同。
+func absPath(label, p string) (abs, legacy string, err error) {
+	if legacy, err = filepath.Abs(p); err != nil {
+		return "", "", fmt.Errorf("%s %q 无法转成绝对路径: %w", label, p, err)
+	}
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return legacy, legacy, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", fmt.Errorf("%s %q 里的 ~ 无法展开: %w", label, p, err)
+	}
+	return filepath.Join(home, p[1:]), legacy, nil
 }
 
 func hasState(dir string) bool {

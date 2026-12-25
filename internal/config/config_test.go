@@ -644,3 +644,56 @@ func TestDuplicateUsersRejected(t *testing.T) {
 		t.Errorf("重复的用户名应拒绝启动并指出是哪一项，实际 %v", err)
 	}
 }
+
+// 只有注释的配置文件等于全用默认值，不该报 EOF。
+func TestLoadCommentOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("RB_AUTH_DISABLED", "1")
+	t.Setenv("RB_DATA_DIR", t.TempDir())
+	for _, body := range []string{"# 还没写\n", "", "---\n# 空文档\n"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil || cfg.Server.Listen != Default().Server.Listen {
+			t.Errorf("%q 应按默认值加载: %v", body, err)
+		}
+	}
+}
+
+// audit.file 和 data_dir 一样展开 ~、转成绝对路径；旧版本写在名叫 ~ 的目录里的，提醒一声。
+func TestAuditFileSpellings(t *testing.T) {
+	home, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(cwd)
+	load := func(file string) *Config {
+		cfg := Default()
+		cfg.Auth.Enabled = false
+		cfg.Server.DataDir = t.TempDir()
+		cfg.Audit.File = file
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("audit.file=%q: %v", file, err)
+		}
+		return cfg
+	}
+	for in, want := range map[string]string{
+		"~/logs/a.jsonl": filepath.Join(home, "logs/a.jsonl"),
+		"logs/a.jsonl":   filepath.Join(cwd, "logs/a.jsonl"),
+		"/var/log/a":     "/var/log/a",
+		"/dev/stdout":    "/dev/stdout",
+	} {
+		if cfg := load(in); cfg.Audit.File != want || len(cfg.Warnings()) != 0 {
+			t.Errorf("audit.file=%q 应为 %s，实际 %s %q", in, want, cfg.Audit.File, cfg.Warnings())
+		}
+	}
+	legacy := filepath.Join(cwd, "~", "logs", "a.jsonl")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := load("~/logs/a.jsonl"); !strings.Contains(strings.Join(cfg.Warnings(), "\n"), legacy) {
+		t.Errorf("应提醒旧文件在 %s: %q", legacy, cfg.Warnings())
+	}
+}

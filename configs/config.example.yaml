@@ -261,7 +261,7 @@ policy:
 
 audit:
   enabled: true
-  # 留空则写到 data_dir/audit.jsonl
+  # 留空则写到 data_dir/audit.jsonl。可以写 ~/...，相对路径按启动目录解析。
   file: ""
   # 记录工具参数原文。关掉后调用记录只留参数长度和报错首行，策略记录只留规则 id 和命令的
   # sha256，隐私更好但排查更难。

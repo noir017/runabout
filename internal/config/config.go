@@ -2,7 +2,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path"
@@ -524,7 +526,8 @@ func Load(path string) (*Config, error) {
 		}
 		dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 		dec.KnownFields(true)
-		if err := dec.Decode(cfg); err != nil {
+		// 空文件或只有注释时 Decode 返回 EOF，等于什么都没改。
+		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("解析配置 %s: %w", path, err)
 		}
 		if cfg.file, err = filepath.Abs(path); err != nil {
@@ -665,8 +668,8 @@ func (c *Config) Normalize() error {
 	if err := c.normalizeDataDir(); err != nil {
 		return err
 	}
-	if c.Audit.Enabled && c.Audit.File == "" {
-		c.Audit.File = filepath.Join(c.Server.DataDir, "audit.jsonl")
+	if err := c.normalizeAuditFile(); err != nil {
+		return err
 	}
 	if err := c.normalizeFleet(); err != nil {
 		return err
