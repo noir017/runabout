@@ -435,7 +435,7 @@ RB_LOG_FORMAT
 | 文件与图片 | `tools.fs.max_read_bytes`、`tools.fs.max_output_bytes`、`tools.fs.max_image_*`、`tools.fs.image_max_edge`、`tools.fs.vision.*`、`tools.fs.image_url.*` |
 | 搜索与匹配 | `tools.search.use_ripgrep`、`tools.search.max_results`、`tools.search.max_glob_results`、`tools.search.ignore_dirs` |
 | 机群 | `fleet.expose_local`、`fleet.default_target`、`fleet.local_name`、`fleet.local_desc`、`fleet.hosts`（`ssh`、`workdir`、`approval`、`deny_paths`）、`fleet.ssh_command`、`fleet.probe_timeout`、`fleet.approval_check` |
-| 文件访问策略 | `policy.write_deny_paths`、`policy.read_deny_paths`、`policy.deny_paths`、`policy.target_deny_paths` |
+| 文件访问策略 | `policy.write_deny_paths`、`policy.read_deny_paths`、`policy.deny_paths`、`policy.target_deny_paths`（写目录名就连里面的东西一起挡；通配写坏、机器名不存在会拒绝启动） |
 | Shell 策略 | `policy.disabled_shell_rules`、`policy.downgrade_to_confirm`、`policy.extra_shell_rules` |
 | 可选扩展 | `extensions.skill`、`extensions.fleetherd_task`（默认关闭） |
 | 上游透传 | `upstreams`（默认关闭） |

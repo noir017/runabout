@@ -212,7 +212,7 @@ type Server struct {
 	// StrictSessions 为 true 时，缺少 Mcp-Session-Id 的非初始化请求直接 404。
 	// 部分客户端（含 ChatGPT 的某些版本）不回传该头，默认宽松处理。
 	StrictSessions bool `yaml:"strict_sessions"`
-	// DataDir 存放 OAuth 客户端注册信息与令牌。
+	// DataDir 存放 OAuth 客户端注册信息与令牌。开头的 ~ 会展开，相对路径按启动目录转成绝对路径。
 	DataDir string `yaml:"data_dir"`
 	// SourceURL 是对应源码的获取地址，展示在服务根页面上。
 	// 本项目按 AGPL-3.0 授权：如果你改了代码并对外提供服务，
@@ -394,6 +394,7 @@ type Policy struct {
 	ReadDenyPaths []string `yaml:"read_deny_paths"`
 	// DenyPaths 全局追加的敏感路径黑名单（glob，支持 ** 与 ~），同时作用于读写与 shell 检查，
 	// 与内置规则做并集合并，不会覆盖默认黑名单。
+	// 这里和其它几份黑名单一样：写目录名就连里面的东西一起挡，写坏的通配拒绝启动。
 	DenyPaths []string `yaml:"deny_paths,omitempty"`
 	// TargetDenyPaths 按 target 机器名追加的敏感路径黑名单（键为 target 名，如 uniagent）。
 	TargetDenyPaths map[string][]string `yaml:"target_deny_paths,omitempty"`
@@ -649,10 +650,16 @@ func (c *Config) Normalize() error {
 	if iu.MaxTotalBytes <= 0 {
 		iu.MaxTotalBytes = 64 << 20
 	}
+	if err := c.normalizeDataDir(); err != nil {
+		return err
+	}
 	if c.Audit.Enabled && c.Audit.File == "" {
 		c.Audit.File = filepath.Join(c.Server.DataDir, "audit.jsonl")
 	}
 	if err := c.normalizeFleet(); err != nil {
+		return err
+	}
+	if err := c.normalizeDenyPaths(); err != nil {
 		return err
 	}
 	if err := c.normalizeAuthPolicies(); err != nil {
@@ -668,9 +675,11 @@ func (c *Config) Normalize() error {
 		return err
 	}
 	// 服务自身的数据目录永远不允许被文件工具改写，否则 agent 可以自签令牌。
-	c.Policy.WriteDenyPaths = append(c.Policy.WriteDenyPaths,
-		c.Server.DataDir, filepath.Join(c.Server.DataDir, "**"))
-	c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, filepath.Join(c.Server.DataDir, "**"))
+	for _, dir := range uniq(c.Server.DataDir, realPath(c.Server.DataDir)) {
+		dir = escapeGlob(dir)
+		c.Policy.WriteDenyPaths = append(c.Policy.WriteDenyPaths, dir, dir+"/**")
+		c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, dir+"/**")
+	}
 	// 配置文件同理：写黑名单不必重复加，写入时两份名单都会查。
 	if c.file != "" {
 		c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, configFilePatterns(c.file)...)
@@ -720,11 +729,15 @@ func (c *Config) normalizeFleet() error {
 		if strings.TrimSpace(h.SSH) == "" {
 			h.SSH = h.Name
 		}
-		if len(h.DenyPaths) > 0 {
+		deny, err := denyPatterns(fmt.Sprintf("fleet.hosts[%d].deny_paths", i), h.DenyPaths)
+		if err != nil {
+			return err
+		}
+		if len(deny) > 0 {
 			if c.Policy.TargetDenyPaths == nil {
 				c.Policy.TargetDenyPaths = map[string][]string{}
 			}
-			c.Policy.TargetDenyPaths[h.Name] = append(c.Policy.TargetDenyPaths[h.Name], h.DenyPaths...)
+			c.Policy.TargetDenyPaths[h.Name] = append(c.Policy.TargetDenyPaths[h.Name], deny...)
 		}
 	}
 	f.DefaultTarget = f.CanonTarget(f.DefaultTarget)
@@ -735,11 +748,6 @@ func (c *Config) normalizeFleet() error {
 		if !validTargets[f.DefaultTarget] {
 			return fmt.Errorf("fleet.default_target %q 不在可用目标列表中", f.DefaultTarget)
 		}
-	}
-	// 按本机别名 local 写的机器专属黑名单，并到本机的实际名字下。
-	if pats, ok := c.Policy.TargetDenyPaths["local"]; ok && localName != "local" {
-		delete(c.Policy.TargetDenyPaths, "local")
-		c.Policy.TargetDenyPaths[localName] = append(c.Policy.TargetDenyPaths[localName], pats...)
 	}
 	return nil
 }

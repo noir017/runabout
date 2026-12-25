@@ -2,10 +2,15 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/noir017/runabout/internal/globmatch"
 )
 
 // Warnings 返回加载时发现的、不至于拒绝启动的问题，由启动流程打进日志。
@@ -22,6 +27,106 @@ func configFilePatterns(file string) []string {
 		pats = append(pats, g, g+".*", g+"~", escapeGlob(filepath.Dir(p))+"/.env*")
 	}
 	return uniq(pats...)
+}
+
+// normalizeDataDir 展开 data_dir 开头的 ~ 并转成绝对路径。黑名单按绝对路径比对，
+// 相对写法会让自动加的保护不生效。
+func (c *Config) normalizeDataDir() error {
+	dir := strings.TrimSpace(c.Server.DataDir)
+	if dir == "" {
+		return fmt.Errorf("server.data_dir 不能为空")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("server.data_dir %q 无法转成绝对路径: %w", dir, err)
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("server.data_dir %q 里的 ~ 无法展开: %w", dir, err)
+		}
+		expanded := filepath.Join(home, dir[1:])
+		// 旧版本不展开 ~，会在启动目录下建一个名叫 ~ 的目录。状态还在那里就接着用，
+		// 换到新位置等于丢掉全部已发出的授权。
+		if hasState(abs) && !hasState(expanded) {
+			c.warnings = append(c.warnings, fmt.Sprintf("server.data_dir 写的是 %s，但旧版本没有展开 ~，"+
+				"OAuth 状态实际在 %s，先继续用它；停服务后把里面的文件挪到 %s 即可", dir, abs, expanded))
+		} else {
+			abs = expanded
+		}
+	}
+	c.Server.DataDir = abs
+	return nil
+}
+
+func hasState(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "oauth.json"))
+	return err == nil
+}
+
+// normalizeDenyPaths 校验并补全各处黑名单。写错的条目不会报错也不会生效，
+// 看上去有保护其实没有，所以拒绝启动。
+func (c *Config) normalizeDenyPaths() error {
+	p := &c.Policy
+	for _, l := range []struct {
+		label string
+		pats  *[]string
+	}{
+		{"policy.write_deny_paths", &p.WriteDenyPaths},
+		{"policy.read_deny_paths", &p.ReadDenyPaths},
+		{"policy.deny_paths", &p.DenyPaths},
+	} {
+		out, err := denyPatterns(l.label, *l.pats)
+		if err != nil {
+			return err
+		}
+		*l.pats = out
+	}
+	if len(p.TargetDenyPaths) == 0 {
+		return nil
+	}
+	// 本机没暴露时也认它的名字：写了只是用不上，不是写错。
+	known := map[string]bool{c.Fleet.LocalTargetName(): true}
+	for _, h := range c.Fleet.Hosts {
+		known[h.Name] = true
+	}
+	cleaned := make(map[string][]string, len(p.TargetDenyPaths))
+	for _, raw := range slices.Sorted(maps.Keys(p.TargetDenyPaths)) {
+		name := c.Fleet.CanonTarget(raw)
+		if !known[name] {
+			return fmt.Errorf("policy.target_deny_paths 里的机器 %q 不存在；可用的有 %s",
+				raw, strings.Join(slices.Sorted(maps.Keys(known)), "、"))
+		}
+		out, err := denyPatterns("policy.target_deny_paths."+name, p.TargetDenyPaths[raw])
+		if err != nil {
+			return err
+		}
+		cleaned[name] = append(cleaned[name], out...)
+	}
+	p.TargetDenyPaths = cleaned
+	return nil
+}
+
+// denyPatterns 校验一组黑名单，并让目录名连同里面的东西一起挡：末段不含通配符、
+// 或以斜杠结尾的条目补一条 <路径>/**。
+func denyPatterns(label string, pats []string) ([]string, error) {
+	out := make([]string, 0, len(pats))
+	for i, raw := range pats {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		if err := globmatch.Validate(pat); err != nil {
+			return nil, fmt.Errorf("%s[%d] %q 的通配写法不对，不会匹配任何路径：%w", label, i, raw, err)
+		}
+		isDir := strings.HasSuffix(pat, "/")
+		pat = path.Clean(pat)
+		out = append(out, pat)
+		if isDir || !strings.ContainsAny(path.Base(pat), `*?[\`) {
+			out = append(out, strings.TrimSuffix(pat, "/")+"/**")
+		}
+	}
+	return uniq(out...), nil
 }
 
 // loosePermission 报告配置文件是否能被不相干的用户读到。属组可读只在服务自己就是属主时

@@ -32,3 +32,16 @@ func TestMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestValidate(t *testing.T) {
+	for _, p := range []string{"", "/a/**", "**/.ssh/id_*", "/a/{b,c}/d", "/a/{b,{c,d}}", "/a/[a-z]?", "/a/[^x]*", "/a/[{]b", `/a/\[b`, "~/x"} {
+		if err := Validate(p); err != nil {
+			t.Errorf("%q 应合法: %v", p, err)
+		}
+	}
+	for _, p := range []string{"/a/[b/**", "/a/[]", "/a/{b,c", "/a/b}", "/a/{b,[c}/d", `/a/b\`, "/a/[b/c]"} {
+		if Validate(p) == nil {
+			t.Errorf("%q 应报错", p)
+		}
+	}
+}

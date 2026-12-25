@@ -430,7 +430,7 @@ Commonly changed settings:
 | File & image tools | `tools.fs.max_read_bytes`, `tools.fs.max_output_bytes`, `tools.fs.max_image_*`, `tools.fs.image_max_edge`, `tools.fs.vision.*`, `tools.fs.image_url.*` |
 | Search & glob | `tools.search.use_ripgrep`, `tools.search.max_results`, `tools.search.max_glob_results`, `tools.search.ignore_dirs` |
 | Fleet | `fleet.expose_local`, `fleet.default_target`, `fleet.local_name`, `fleet.local_desc`, `fleet.hosts` (`ssh`, `workdir`, `approval`, `deny_paths`), `fleet.ssh_command`, `fleet.probe_timeout`, `fleet.approval_check` |
-| File access policy | `policy.write_deny_paths`, `policy.read_deny_paths`, `policy.deny_paths`, `policy.target_deny_paths` |
+| File access policy | `policy.write_deny_paths`, `policy.read_deny_paths`, `policy.deny_paths`, `policy.target_deny_paths` (an entry naming a directory also covers its contents; malformed globs and unknown target names refuse to start) |
 | Shell policy | `policy.disabled_shell_rules`, `policy.downgrade_to_confirm`, `policy.extra_shell_rules` |
 | Extensions | `extensions.skill`, `extensions.fleetherd_task` (disabled by default) |
 | Upstream passthrough | `upstreams` (disabled by default) |

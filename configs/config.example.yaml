@@ -31,7 +31,7 @@ server:
   source_url: "https://github.com/noir017/runabout"
 
   # OAuth 客户端注册信息与令牌存放处。该目录被自动加入文件工具黑名单，
-  # 免得 agent 自己去改令牌库。
+  # 免得 agent 自己去改令牌库。可以写 ~/...，相对路径按启动目录解析。
   data_dir: "/var/lib/runabout"
 
 auth:
@@ -214,6 +214,8 @@ policy:
   confirm_ttl: 5m
 
   # 文件工具（read/write/apply_patch/search/glob/list_dir）的路径黑名单。
+  # 写目录名（如 "/srv/private"）就连里面的东西一起挡；* 不跨层级，** 才跨。
+  # 通配写坏（如方括号没闭合）或 target_deny_paths 里的机器名不存在，会拒绝启动。
   # 注意 shell 工具按设计不受这里约束，它只受下面的 shell 规则约束。
   write_deny_paths:
     - "/proc/**"

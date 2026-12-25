@@ -3,6 +3,7 @@
 package globmatch
 
 import (
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,41 @@ func MatchAny(patterns []string, name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// Validate 检查通配写法是否完整。Match 遇到写坏的通配只当作不匹配，用在黑名单上
+// 就等于没写，所以配置加载时要先查一遍。
+func Validate(pattern string) error {
+	for _, p := range expandBraces(filepath.ToSlash(pattern)) {
+		for _, seg := range strings.Split(p, "/") {
+			if _, err := path.Match(seg, ""); err != nil {
+				return fmt.Errorf("方括号没闭合、为空，或末尾多了反斜杠")
+			}
+			// 成对的花括号已经展开掉了，还剩下的就是没配上对的。
+			if hasBareBrace(seg) {
+				return fmt.Errorf("花括号没有成对")
+			}
+		}
+	}
+	return nil
+}
+
+// hasBareBrace 报告段里有没有转义与字符类之外的花括号。seg 须已通过 path.Match 的语法检查。
+func hasBareBrace(seg string) bool {
+	inClass := false
+	for i := 0; i < len(seg); i++ {
+		switch c := seg[i]; {
+		case c == '\\':
+			i++
+		case c == '[':
+			inClass = true
+		case c == ']':
+			inClass = false
+		case !inClass && (c == '{' || c == '}'):
+			return true
+		}
+	}
+	return false
 }
 
 func matchSegments(pat, seg []string) bool {
