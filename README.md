@@ -149,7 +149,7 @@ upstreams:
 - Only whitelisted tools are exposed. The exposed name set is fixed by config, so `tools/list` stays stable even while the upstream is down.
 - Tool definitions are size-bounded. A single `tools/list` page is capped at 4 MiB and all pages together at 32 MiB; each tool's name, title, description, and `inputSchema` are checked as soon as the page is decoded (128 B / 1 KiB / 64 KiB / 256 KiB). A whitelisted tool that exceeds a limit is skipped for that refresh only: it keeps its previous definition (or a placeholder if there is none), other tools still update, and runabout logs one warning per tool instead of failing the whole refresh.
 - `tools/call` is forwarded verbatim, and the upstream result is returned unchanged, including content blocks and fields runabout does not model.
-- An unreachable upstream only makes its own tools return an error; runabout's built-in tools are unaffected.
+- An unreachable upstream only makes its own tools return an error; runabout's built-in tools are unaffected. When a call ends without a result, the error says whether the request was sent: unsent ones are safe to retry, sent ones may have run, so check first.
 - Passthrough calls are audited like any other tool call, under the prefixed tool name.
 
 ## Project MCP proxy

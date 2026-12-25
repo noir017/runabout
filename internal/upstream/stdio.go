@@ -47,6 +47,10 @@ type stdioClient struct {
 	failCount int
 	closed    bool
 
+	// life 在 Close 时结束，用来打断正在进行的启动。
+	life context.Context
+	stop context.CancelFunc
+
 	shutdownWait time.Duration
 }
 
@@ -58,7 +62,10 @@ func newStdioClient(cfg config.Upstream, log *slog.Logger) *stdioClient {
 	for _, name := range cfg.Tools {
 		allowed[name] = true
 	}
+	life, stop := context.WithCancel(context.Background())
 	return &stdioClient{
+		life:         life,
+		stop:         stop,
 		cfg:          cfg,
 		log:          log,
 		allowed:      allowed,
@@ -105,6 +112,7 @@ func (c *stdioClient) Instructions() string {
 
 // Close 关停子进程：先关 stdin 让它处理完在飞请求，超时再杀进程组。
 func (c *stdioClient) Close() {
+	c.stop()
 	// 与启动流程互斥，避免关停的同时又拉起一个新进程。
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
@@ -119,8 +127,34 @@ func (c *stdioClient) Close() {
 	}
 }
 
-// session 返回可用的子进程；进程不在或刚崩溃时按退避策略重启并重新 initialize。
+// session 返回可用的子进程，不在就启动。进程是大家共用的，所以启动不跟着哪个调用方走：
+// ctx 结束只是这一个不再等，启动照常进行。
 func (c *stdioClient) session(ctx context.Context) (*stdioProc, error) {
+	c.mu.Lock()
+	p, closed := c.proc, c.closed
+	c.mu.Unlock()
+	if p != nil && !closed && !p.isDead() {
+		return p, ctx.Err()
+	}
+	type result struct {
+		p   *stdioProc
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		p, err := c.ensure()
+		ch <- result{p, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.p, r.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("等上游 %s 启动时中断: %w", c.cfg.Name, ctx.Err())
+	}
+}
+
+// ensure 确保子进程在运行；进程不在或刚崩溃时按退避策略重启并重新 initialize。
+func (c *stdioClient) ensure() (*stdioProc, error) {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
 
@@ -150,6 +184,12 @@ func (c *stdioClient) session(ctx context.Context) (*stdioProc, error) {
 		return nil, fmt.Errorf("上游 %s 的进程已退出，%s 后重试", c.cfg.Name, wait.Round(time.Millisecond))
 	}
 
+	timeout := c.cfg.Timeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.life, timeout)
+	defer cancel()
 	p, err := c.start(ctx)
 	if err != nil {
 		delay := retryDelay(c.failCount, c.cfg.RefreshInterval)
@@ -376,8 +416,16 @@ func parseRPCID(raw json.RawMessage) (int64, bool) {
 
 // request 发送一条 JSON-RPC 请求并等待匹配 id 的响应。
 // limit 是单条响应的大小上限，超限按错误处理。
-func (p *stdioProc) request(ctx context.Context, method string, params any, limit int64) (json.RawMessage, int64, error) {
+func (p *stdioProc) request(ctx context.Context, method string, params any, limit int64) (_ json.RawMessage, _ int64, err error) {
 	id := p.nextID.Add(1)
+	if method == "tools/call" {
+		defer func() {
+			var ce *callError
+			if ctx.Err() != nil && errors.As(err, &ce) && ce.sent {
+				p.cancelRemote(ctx, id)
+			}
+		}()
+	}
 	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: &id, Method: method, Params: params})
 	if err != nil {
 		return nil, 0, err
@@ -398,8 +446,7 @@ func (p *stdioProc) request(ctx context.Context, method string, params any, limi
 
 	if err := p.write(ctx, payload); err != nil {
 		p.removePending(id)
-		p.fail(err)
-		return nil, 0, unsent(err) // 整行没写完，上游解析不出这条请求
+		return nil, 0, err
 	}
 
 	select {
@@ -418,9 +465,6 @@ func (p *stdioProc) request(ctx context.Context, method string, params any, limi
 		return res.raw, size, nil
 	case <-ctx.Done():
 		p.removePending(id)
-		if method == "tools/call" {
-			p.cancelRemote(ctx, id)
-		}
 		return nil, 0, sent(fmt.Errorf("等待上游 %s 响应超时: %w", method, ctx.Err()))
 	}
 }
@@ -449,10 +493,13 @@ func (p *stdioProc) removePending(id int64) {
 	p.mu.Unlock()
 }
 
-// write 把一条消息写进子进程 stdin。子进程不读 stdin 时写操作可能永久阻塞，
-// 所以放到独立 goroutine 里；ctx 结束或写入超过硬上限就判定失联并 kill，
-// 让写操作尽快返回，避免 writeMu 被永久占住。
+// write 把一条消息写进子进程 stdin。写操作放在独立 goroutine 里：调用方中途离开只是不再等，
+// 这一行照样写完，否则半行会把后面别人的请求也弄坏。只有子进程一直不读、单次写入超过
+// writeTimeout 才判定失联并 kill，免得 writeMu 被永久占住。
 func (p *stdioProc) write(ctx context.Context, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return unsent(err)
+	}
 	buf := make([]byte, 0, len(payload)+1)
 	buf = append(buf, payload...)
 	buf = append(buf, '\n')
@@ -461,28 +508,38 @@ func (p *stdioProc) write(ctx context.Context, payload []byte) error {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	wctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
+	// claimed 决定排队时离开的那条还写不写：写的一方和离开的一方谁先置位听谁的。
+	var claimed atomic.Bool
 	done := make(chan error, 1)
 	go func() {
 		p.writeMu.Lock()
 		defer p.writeMu.Unlock()
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
+		watchdog := time.AfterFunc(timeout, func() {
+			p.fail(fmt.Errorf("上游进程 %s 没有读取输入，判定失联", timeout))
+			p.kill()
+		})
 		_, err := p.stdin.Write(buf)
+		watchdog.Stop()
+		if err != nil {
+			err = fmt.Errorf("写入上游进程失败: %w", err)
+			p.fail(err)
+			err = unsent(err) // 整行没写完，上游解析不出这条请求
+		}
 		done <- err
 	}()
 
 	select {
 	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("写入上游进程失败: %w", err)
-		}
-		return nil
-	case <-wctx.Done():
-		err := fmt.Errorf("写入上游进程超时: %w", wctx.Err())
-		p.fail(err)
-		p.kill()
 		return err
+	case <-ctx.Done():
+		err := fmt.Errorf("写入上游进程超时: %w", ctx.Err())
+		if claimed.CompareAndSwap(false, true) {
+			return unsent(err)
+		}
+		return sent(err)
 	}
 }
 

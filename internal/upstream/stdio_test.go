@@ -53,6 +53,11 @@ func runStdioHelper() {
 		}
 	}
 
+	if v := os.Getenv("RB_STDIO_START_DELAY"); v != "" {
+		d, _ := time.ParseDuration(v)
+		time.Sleep(d)
+	}
+
 	var writeMu sync.Mutex
 	write := func(v any) {
 		payload, err := json.Marshal(v)
@@ -563,5 +568,81 @@ func TestManagerStdioInstructions(t *testing.T) {
 	}
 	if !strings.Contains(got, "stdio 上游说明") {
 		t.Errorf("应追加 stdio 上游说明:\n%s", got)
+	}
+}
+
+// 几个客户端一起等上游启动时，谁中途离开（包括触发启动的那个）都不能连累别人。
+func TestStdioLeavingClientDoesNotKillSharedProcess(t *testing.T) {
+	for _, leaver := range []int{0, 1} {
+		t.Run(fmt.Sprintf("第 %d 个离开", leaver+1), func(t *testing.T) {
+			starts := filepath.Join(t.TempDir(), "starts")
+			c := newStdioClient(stdioConfig(t, "echo", map[string]string{
+				"RB_STDIO_START_DELAY": "400ms", "RB_STDIO_STARTS": starts}), discardLogger())
+			defer c.Close()
+			ctx, leave := context.WithCancel(context.Background())
+			defer leave()
+			errs := [2]chan error{make(chan error, 1), make(chan error, 1)}
+			for i := range errs {
+				cctx := context.Background()
+				if i == leaver {
+					cctx = ctx
+				}
+				go func() { _, err := c.CallTool(cctx, "echo", nil); errs[i] <- err }()
+				time.Sleep(50 * time.Millisecond) // 固定先后：第一个触发启动
+			}
+			begin := time.Now()
+			leave()
+			if err := <-errs[leaver]; err == nil {
+				t.Error("离开的调用应返回错误")
+			}
+			if d := time.Since(begin); d > 200*time.Millisecond {
+				t.Errorf("离开的调用应马上返回，不等上游启动完，等了 %s", d)
+			}
+			if err := <-errs[1-leaver]; err != nil {
+				t.Errorf("留下的调用应正常拿到结果: %v", err)
+			}
+			if _, err := c.CallTool(context.Background(), "echo", nil); err != nil {
+				t.Errorf("紧接着的调用应正常: %v", err)
+			}
+			if raw, _ := os.ReadFile(starts); strings.Count(string(raw), "start") != 1 {
+				t.Errorf("上游进程不该重启: %q", raw)
+			}
+		})
+	}
+}
+
+// 上游真的不读输入时，写的人先走了也照样判定失联、杀掉进程，免得后面的人排着队等。
+func TestStdioStuckProcessKilledAfterWriterLeft(t *testing.T) {
+	cfg := stdioConfig(t, "stuck", nil)
+	cfg.Timeout = 300 * time.Millisecond
+	c := newStdioClient(cfg, discardLogger())
+	c.shutdownWait = 100 * time.Millisecond
+	defer c.Close()
+	if _, err := c.ListTools(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p := c.proc
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	go func() {
+		// 写操作占着锁不放，说明管道已经塞满、写到一半了。
+		for p.writeMu.TryLock() {
+			p.writeMu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+		leave()
+	}()
+	big := json.RawMessage(fmt.Sprintf(`{"blob":%q}`, strings.Repeat("x", 256<<10)))
+	if _, err := c.CallTool(ctx, "echo", big); err == nil {
+		t.Fatal("应报错")
+	}
+	if p.isDead() {
+		t.Error("写到一半调用方离开，还不能判定上游失联")
+	}
+	select {
+	case <-p.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("超过写入时限后应杀掉进程")
 	}
 }
