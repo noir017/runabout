@@ -2,6 +2,7 @@ package policy
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -257,11 +258,13 @@ func builtinCmdRules() []cmdRule {
 				if in(name, "pkill", "killall") {
 					targets, _ := c.Targets()
 					for _, t := range targets {
-						if in(t, "systemd", "init", "sshd", "dockerd", "containerd", "kubelet") {
+						if slices.ContainsFunc([]string{"systemd", "init", "sshd", "dockerd", "containerd", "kubelet"}, func(p string) bool {
+							return c.killsByName(t, p)
+						}) {
 							return ActionConfirm, "目标进程: " + t
 						}
 						for _, self := range g.selfNames {
-							if self != "" && strings.Contains(t, self) {
+							if self != "" && (strings.Contains(t, self) || c.killsByName(t, self)) {
 								return ActionConfirm, "目标进程是本 MCP 服务自身: " + t
 							}
 						}
@@ -298,7 +301,8 @@ func builtinCmdRules() []cmdRule {
 							return ActionConfirm, name + " " + verb + " " + a
 						}
 					}
-					if in(a, "sshd", "ssh", "docker", "containerd", "nginx", "cloudflared", "frpc", "frps") {
+					unit := strings.TrimSuffix(strings.TrimSuffix(a, ".service"), ".socket")
+					if in(unit, "sshd", "ssh", "docker", "containerd", "nginx", "cloudflared", "frpc", "frps") {
 						return ActionConfirm, name + " " + verb + " " + a
 					}
 				}
@@ -586,6 +590,22 @@ func builtinCmdRules() []cmdRule {
 			},
 		},
 	}
+}
+
+// killsByName 报告 pkill / killall 的参数 pattern 会不会选中名叫 proc 的进程：
+// pkill 按正则匹配名字的一部分，pkill ssh 会连 sshd 一起杀；killall 要全名相同。
+func (c *Cmd) killsByName(pattern, proc string) bool {
+	if pattern == proc {
+		return true
+	}
+	if c.Name() != "pkill" && !c.HasFlag('r', "regexp") {
+		return false
+	}
+	if c.HasFlag('x', "exact") {
+		pattern = "^(" + pattern + ")$"
+	}
+	re, err := regexp.Compile(pattern)
+	return err == nil && re.MatchString(proc)
 }
 
 // copySourcesReadOnly 对 cp/rsync/scp 把源操作数（除最后一个目标外的操作数）的
