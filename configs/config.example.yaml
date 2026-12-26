@@ -324,6 +324,8 @@ upstreams: []
 #        idempotent: true               # 标了 idempotent: true 的，遇连接重置/EOF/SSE 超时自动重发一次
 #    refresh_interval: 10m              # 工具列表刷新间隔，默认 10m
 #    timeout: 60s                       # 单次上游请求超时，默认 60s
+#    max_output_bytes: 100000           # 单次返回的上限（图片、音频不算），默认 100000；超过的落盘，只返回头尾和路径。
+#                                       # v0.2.9 及更早的版本不认识这个字段，会启动失败：先换新版再加，回退前先删掉
 #    instructions: false                # 是否把上游 initialize 的说明追加到 runabout 说明里
 #
 #  - name: local                        # stdio 上游：启动时拉起子进程
@@ -344,3 +346,4 @@ project_mcp:
   allow_stdio: false                   # 是否允许启动 .mcp.json 里的 stdio 服务
   idle_ttl: 15m                        # 空闲连接回收时间
   timeout: 60s                         # 单次请求超时
+  # max_output_bytes: 100000           # 同 upstreams 的同名项，也是先换新版再加、回退前先删掉

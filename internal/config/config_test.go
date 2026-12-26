@@ -697,3 +697,21 @@ func TestAuditFileSpellings(t *testing.T) {
 		t.Errorf("应提醒旧文件在 %s: %q", legacy, cfg.Warnings())
 	}
 }
+
+// 上游返回的上限在两处都能写，字段名一样。
+func TestUpstreamMaxOutputBytesField(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	conf := "server: {base_url: \"http://127.0.0.1:1\"}\nauth: {enabled: false}\n" +
+		"upstreams:\n  - {name: a, url: \"http://127.0.0.1:2/mcp\", prefix: a, tools: [x], max_output_bytes: 5000}\n" +
+		"project_mcp: {enabled: true, allowed_roots: [/srv], max_output_bytes: 6000}\n"
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Upstreams[0].MaxOutputBytes != 5000 || cfg.ProjectMCP.MaxOutputBytes != 6000 {
+		t.Errorf("没读到上限: %d, %d", cfg.Upstreams[0].MaxOutputBytes, cfg.ProjectMCP.MaxOutputBytes)
+	}
+}

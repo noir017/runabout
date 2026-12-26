@@ -208,7 +208,7 @@ func (t *projectMCPTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 		if err != nil {
 			return upstreamFailure(cc, "调用 %s.%s 失败: %v", a.Server, toolName, err), nil
 		}
-		return res, nil
+		return t.d.capUpstream(cc.Principal, res, t.d.Cfg.ProjectMCP.MaxOutputBytes), nil
 
 	default:
 		return mcp.ToolError("未知 action %q，仅支持 servers / list / schema / call", a.Action), nil

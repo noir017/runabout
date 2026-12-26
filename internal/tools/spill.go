@@ -35,6 +35,18 @@ func (d *Deps) previewBytes(p mcp.Principal, remote bool) int {
 // （后台任务可能是别的凭据起的，它读得到不等于 p 也读得到）。remote 表示命令在远端执行，
 // 要提醒文件在本机。
 func (d *Deps) spillNotice(p mcp.Principal, stream string, info fleet.SpillInfo, remote, running bool) string {
+	where := d.spillWhere(p, info, remote, running)
+	if where == "" {
+		return ""
+	}
+	if stream != "" {
+		stream += " "
+	}
+	return "⚠️ " + stream + "输出过长，已省略中间部分；" + where
+}
+
+// spillWhere 说明落盘文件在哪、怎么查，条件和参数同 spillNotice。
+func (d *Deps) spillWhere(p mcp.Principal, info fleet.SpillInfo, remote, running bool) string {
 	if info.Path == "" || !d.localUsableFor(p) {
 		return ""
 	}
@@ -42,17 +54,10 @@ func (d *Deps) spillNotice(p mcp.Principal, stream string, info fleet.SpillInfo,
 	if remote && d.fleetEnabled() {
 		localTarget = d.fleetOrLocal().LocalName()
 	}
-	var sb strings.Builder
-	sb.WriteString("⚠️ ")
-	if stream != "" {
-		sb.WriteString(stream)
-		sb.WriteByte(' ')
-	}
-	sb.WriteString("输出过长，已省略中间部分；")
 	if _, err := os.Stat(info.Path); err != nil {
-		sb.WriteString("落盘的完整输出已经被清理，找不回来了。")
-		return sb.String()
+		return "落盘的完整输出已经被清理，找不回来了。"
 	}
+	var sb strings.Builder
 	loc := info.Path
 	if localTarget != "" {
 		loc = fmt.Sprintf("本机（target=%s） %s", localTarget, info.Path)

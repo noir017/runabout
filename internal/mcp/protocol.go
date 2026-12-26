@@ -186,6 +186,9 @@ func RawResult(raw json.RawMessage) *CallToolResult {
 	return &CallToolResult{raw: raw}
 }
 
+// Raw 返回 RawResult 收下的原始 JSON，别的结果返回空。
+func (r *CallToolResult) Raw() json.RawMessage { return r.raw }
+
 // MarshalJSON 在设置了 raw 时直接输出上游原文。
 func (r *CallToolResult) MarshalJSON() ([]byte, error) {
 	if len(r.raw) > 0 {

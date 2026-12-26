@@ -131,6 +131,7 @@ upstreams:
         open_world: false
     refresh_interval: 10m              # default 10m
     timeout: 60s                       # default 60s
+    max_output_bytes: 100000           # cap on one result, default 100000 (see below)
     instructions: false                # append the upstream's initialize instructions
 
   - name: local                        # stdio upstream
@@ -151,6 +152,8 @@ upstreams:
 - Only whitelisted tools are exposed. The exposed name set is fixed by config, so `tools/list` stays stable even while the upstream is down.
 - Tool definitions are size-bounded. A single `tools/list` page is capped at 4 MiB and all pages together at 32 MiB; each tool's name, title, description, and `inputSchema` are checked as soon as the page is decoded (128 B / 1 KiB / 64 KiB / 256 KiB). A whitelisted tool that exceeds a limit is skipped for that refresh only: it keeps its previous definition (or a placeholder if there is none), other tools still update, and runabout logs one warning per tool instead of failing the whole refresh.
 - `tools/call` is forwarded verbatim, and the upstream result is returned unchanged, including content blocks and fields runabout does not model.
+- A result larger than `max_output_bytes` (default 100000 bytes, not counting images and audio) is written to disk under the same rules as `shell` output; the client gets the head and tail (`tools.shell.preview_bytes` in total) plus the file path. Fields that no longer fit, such as `structuredContent`, are removed, saved to their own file, and mentioned in the text. If the caller cannot read local files, or spilling is off, the head and tail fill the whole limit instead.
+- `max_output_bytes` is a new field, and older versions refuse to start when they see it: upgrade first, then add it, and remove it before rolling back. Leave it out to use the default.
 - An unreachable upstream only makes its own tools return an error; runabout's built-in tools are unaffected. When a call ends without a result, the error says whether the request was sent: unsent ones are safe to retry, sent ones may have run, so check first.
 - Passthrough calls are audited like any other tool call, under the prefixed tool name.
 
@@ -165,6 +168,7 @@ project_mcp:
   allow_stdio: false                 # allow starting stdio servers from .mcp.json
   idle_ttl: 15m                      # idle connections are closed after this
   timeout: 60s                       # per-request timeout
+  max_output_bytes: 100000           # cap on one result, same rules as upstreams; also upgrade first, then add
 ```
 
 - `.mcp.json` is looked up from `workdir` upwards, stopping at the git root or the allowed root; symlinks must still resolve inside an allowed root. Only files on runabout's own machine are read, so the tool refuses callers that may not use the local target (`expose_local: false` or a target allowlist without it).

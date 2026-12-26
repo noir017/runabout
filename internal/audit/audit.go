@@ -49,7 +49,7 @@ type Record struct {
 	CommandSHA256 string `json:"command_sha256,omitempty"`
 	Workdir       string `json:"workdir,omitempty"`
 	ExitCode      *int   `json:"exit_code,omitempty"`
-	// 以下几项只有执行类工具（shell、query）会填。
+	// 以下几项只有执行类工具（shell、query）会填；上游的返回超限被截断时也标 truncated。
 	TimedOut     *bool  `json:"timed_out,omitempty"`
 	Truncated    *bool  `json:"truncated,omitempty"`
 	Backgrounded bool   `json:"backgrounded,omitempty"`

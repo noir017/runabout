@@ -136,6 +136,7 @@ upstreams:
         open_world: false
     refresh_interval: 10m              # 默认 10m
     timeout: 60s                       # 默认 60s
+    max_output_bytes: 100000           # 单次返回的上限，默认 100000（见下文）
     instructions: false                # 是否把上游 initialize 的说明追加到 runabout 的说明里
 
   - name: local                        # stdio 上游
@@ -156,6 +157,8 @@ upstreams:
 - 只暴露白名单内的工具。对外工具集合由配置固定，上游宕机时 `tools/list` 仍然稳定。
 - 工具定义有体积上限：`tools/list` 单页 4 MiB、所有分页累计 32 MiB；每个工具的 name、title、description 和 `inputSchema` 在解码时立即检查（128 B / 1 KiB / 64 KiB / 256 KiB）。白名单内的工具超限时只跳过本次刷新：沿用上一版定义（没有上一版则用占位定义），其余工具照常更新，每个坏工具只记一条 warn，不会让整次刷新失败。
 - `tools/call` 原样转发，上游结果原样返回，包括 runabout 不认识的内容块与字段。
+- 单次返回超过 `max_output_bytes`（默认 100000 字节，图片和音频不算）时，完整内容按 `shell` 的同一套规则落盘，只返回头尾共 `tools.shell.preview_bytes` 字节和文件路径；`structuredContent` 之类放不下的字段整个去掉，另存一份并说明。调用方读不到本机文件、或关了落盘时，头尾给足上限。
+- `max_output_bytes` 是新字段，旧版本遇到会启动失败：先换新版再加，回退前先删掉它。不写就用默认值。
 - 上游不可达只让对应工具返回错误，不影响 runabout 自身的工具。没拿到结果时，报错会写明请求有没有发出去：没发出的可以重试，已发出的可能已经执行，要先查结果。
 - 透传调用和其他工具一样进审计日志，工具名为加了前缀后的名字。
 
@@ -170,6 +173,7 @@ project_mcp:
   allow_stdio: false                 # 是否允许启动 .mcp.json 里的 stdio 服务
   idle_ttl: 15m                      # 空闲连接回收时间
   timeout: 60s                       # 单次请求超时
+  max_output_bytes: 100000           # 单次返回的上限，规则同 upstreams；也是先换新版再加
 ```
 
 - 从 `workdir` 往上找 `.mcp.json`，到 git 根目录或白名单根目录为止；符号链接解析后仍须落在白名单内。只读 runabout 所在机器上的文件，凭据不能使用本机（`expose_local: false` 或不在 target 白名单）时整个工具拒绝调用。

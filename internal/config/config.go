@@ -53,7 +53,12 @@ type ProjectMCP struct {
 	IdleTTL time.Duration `yaml:"idle_ttl,omitempty"`
 	// Timeout 单次请求（含 list/call）的超时，默认 60s。
 	Timeout time.Duration `yaml:"timeout,omitempty"`
+	// MaxOutputBytes 同 Upstream.MaxOutputBytes。
+	MaxOutputBytes int `yaml:"max_output_bytes,omitempty"`
 }
+
+// DefaultUpstreamOutputBytes 是上游单次返回的默认上限。
+const DefaultUpstreamOutputBytes = 100_000
 
 // Upstream 是一个上游 MCP 服务（Streamable HTTP 或 stdio 子进程）。启用后，
 // 白名单里的工具以 <prefix>_<工具名> 出现在 tools/list，调用原样转发给上游。
@@ -89,6 +94,10 @@ type Upstream struct {
 	RefreshInterval time.Duration `yaml:"refresh_interval,omitempty"`
 	// Timeout 是单次上游请求（含 tools/call）的超时，默认 60s。
 	Timeout time.Duration `yaml:"timeout,omitempty"`
+	// MaxOutputBytes 以内的 tools/call 结果原样返回，超过的落盘、只返回头尾预览。
+	// 0 表示用默认值 DefaultUpstreamOutputBytes。
+	// 图片和音频不算在内：它们没法截头尾，也不占模型的文字上下文。
+	MaxOutputBytes int `yaml:"max_output_bytes,omitempty"`
 	// Instructions 为 true 时，把上游 initialize 返回的 instructions
 	// 追加到 runabout 回复客户端的说明里。默认 false。
 	Instructions bool `yaml:"instructions,omitempty"`
