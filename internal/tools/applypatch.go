@@ -195,6 +195,10 @@ func (t *applyPatchTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 	written := make([]string, 0, len(changes))
 	for i, c := range changes {
 		if err := t.commit(cc.Ctx, fsys, c); err != nil {
+			var half *halfMovedError
+			if errors.As(err, &half) {
+				written = append(written, c.path())
+			}
 			var sb strings.Builder
 			what := "写入失败"
 			if len(written) > 0 {
@@ -449,6 +453,18 @@ func fileChanges(plans []plannedOp) []fileChange {
 	return out
 }
 
+// halfMovedError 表示改名盖掉已有文件时，新内容已经写成，旧文件却没删掉。
+type halfMovedError struct {
+	old string
+	err error
+}
+
+func (e *halfMovedError) Error() string {
+	return fmt.Sprintf("新内容已写成，但旧文件 %s 没删掉：%v", e.old, e.err)
+}
+
+func (e *halfMovedError) Unwrap() error { return e.err }
+
 func (t *applyPatchTool) commit(ctx context.Context, fsys fleet.FS, c fileChange) error {
 	w, r := c.write, c.remove
 	if w == nil {
@@ -462,7 +478,7 @@ func (t *applyPatchTool) commit(ctx context.Context, fsys fleet.FS, c fileChange
 			return err
 		}
 		if err := t.commit(ctx, fsys, fileChange{remove: r}); err != nil {
-			return fmt.Errorf("新内容已写成，但旧文件 %s 没删掉: %w", r.path, err)
+			return &halfMovedError{old: r.path, err: err}
 		}
 		return nil
 	}

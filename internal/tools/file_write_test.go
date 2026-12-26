@@ -748,3 +748,27 @@ func TestLocalReadNeverBlocksOnPipe(t *testing.T) {
 		}
 	}
 }
+
+// 改名盖掉已有文件时，新内容写成了、旧文件却删不掉：要照实说，不能说"文件没有改动"。
+func TestApplyPatchMoveOverSaysWhatHappened(t *testing.T) {
+	skipIfRoot(t)
+	d, dir := newFleetDeps(t, config.Fleet{})
+	for _, target := range []string{"local", "web1"} {
+		locked := filepath.Join(dir, target+"-locked")
+		src, dst := filepath.Join(locked, "a.txt"), filepath.Join(dir, target+"-b.txt")
+		mustWrite(t, src, "A\n")
+		mustWrite(t, dst, "B\n")
+		if err := os.Chmod(locked, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		out, isErr := call(t, &applyPatchTool{d: d}, map[string]any{"target": target, "patch": "*** Begin Patch\n" +
+			"*** Delete File: " + dst + "\n*** Update File: " + src + "\n*** Move to: " + dst + "\n*** End Patch"})
+		if !isErr || readFile(t, dst) != "A\n" || readFile(t, src) != "A\n" {
+			t.Fatalf("[%s] 前提不成立：%s", target, out)
+		}
+		if strings.Contains(out, "没有改动") || !strings.Contains(out, "已写成") || !strings.Contains(out, src) {
+			t.Errorf("[%s] 应说明新内容已写成、旧文件还在，实际：%s", target, out)
+		}
+	}
+}

@@ -188,7 +188,10 @@ func editable(st fleet.FileInfo) error {
 func writeFailure(err error) string {
 	var unsure *fleet.UncertainError
 	var refused *fleet.RefusedError
+	var half *halfMovedError
 	switch {
+	case errors.As(err, &half):
+		return err.Error() + "\n请确认旧文件还在不在，不需要就用 shell 删掉。"
 	case errors.As(err, &refused):
 		return err.Error() + "\n文件没有改动。确定要改的话，可以用 shell 原地写（cat > 文件），但写到一半失败会损坏它，先留好备份。"
 	case errors.As(err, &unsure):
