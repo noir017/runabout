@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/noir017/runabout/internal/app"
+	"github.com/noir017/runabout/internal/fleettest"
 )
 
 // 测试二进制自己扮演 runabout：停机、强杀要对着一个真进程发信号才测得出来。
@@ -486,6 +487,67 @@ func TestAuditRecordsWhatActuallyHappened(t *testing.T) {
 		if ends[0][k] != v {
 			t.Errorf("process_end 的 %s 应为 %v: %v", k, v, ends[0])
 		}
+	}
+}
+
+// 远端命令不管怎么收场，每次调用恰好一条审计，返回和审计都照实说远端停没停。
+func TestRemoteCallsAuditedOnce(t *testing.T) {
+	ssh := fleettest.New(t)
+	s := newService(t, fmt.Sprintf("fleet:\n  ssh_command: [%q]\n  default_target: web1\n  hosts:\n    - {name: web1, ssh: web1}\n", ssh.Path))
+	run := func(name string, id int, args map[string]any) (<-chan reply, func() bool) {
+		cmd, started, alive, _ := s.job(name, 60)
+		if args == nil {
+			args = map[string]any{}
+		}
+		args["command"] = cmd
+		ch := s.callAsync("sess", id, "shell", args)
+		started()
+		return ch, alive
+	}
+
+	canceled, canceledAlive := run("canceled", 1, nil)
+	s.cancel("sess", "1")
+	<-canceled
+	if !dead(canceledAlive) {
+		t.Error("取消后远端命令应已停掉")
+	}
+	lost, lostAlive := run("lost", 2, nil)
+	ssh.Cut(t)
+	if r := <-lost; !strings.Contains(r.body, "命令还在 [web1] 上运行") || !lostAlive() {
+		t.Errorf("断线后命令还在跑，应照实说: %q", r.body)
+	}
+	handed, handedAlive := run("handed", 3, map[string]any{"timeout_ms": 1000})
+	if r := <-handed; !strings.Contains(r.body, "已转为后台进程") {
+		t.Errorf("超时应转后台: %q", r.body)
+	}
+	last, lastAlive := run("last", 4, nil)
+	if code, took := s.stop(syscall.SIGTERM); code != 0 || took > 8*time.Second {
+		t.Errorf("应以 0 退出，实际退出码 %d，用时 %s", code, took)
+	}
+	if r := <-last; !strings.Contains(r.body, "停机或重启") || !strings.Contains(r.body, "已被终止") {
+		t.Errorf("停机时应说明命令已停掉: %q", r.body)
+	}
+	if !dead(lastAlive) || !dead(handedAlive) {
+		t.Error("停机后远端不该留下命令")
+	}
+
+	recs, ids := s.audit("tool_call"), map[any]bool{}
+	if len(recs) != 4 {
+		t.Fatalf("四次调用应各有一条审计，得到 %d 条: %v", len(recs), recs)
+	}
+	for i, key := range []string{"canceled", "exit_code", "backgrounded", "shutdown"} {
+		ids[recs[i]["call_id"]] = true
+		if recs[i][key] == nil || recs[i]["target"] != "web1" {
+			t.Errorf("第 %d 条应有 %s: %v", i+1, key, recs[i])
+		}
+	}
+	if len(ids) != 4 {
+		t.Errorf("编号应各不相同: %v", ids)
+	}
+	ends := s.audit("process_end")
+	if len(ends) != 1 || ends[0]["shutdown"] != true || ends[0]["call_id"] != recs[2]["call_id"] ||
+		strings.Contains(fmt.Sprint(ends[0]["message"]), "可能还在") {
+		t.Errorf("转后台的任务应有一条 process_end，且已确认停掉: %v", ends)
 	}
 }
 

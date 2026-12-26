@@ -73,6 +73,9 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return mcp.ToolError("%s", err.Error()), nil
 	}
 	st, statErr := fsys.Stat(cc.Ctx, abs)
+	if res := stoppedUntouched(cc, target); res != nil {
+		return res, nil
+	}
 	if statErr != nil && isConnectError(statErr) {
 		return mcp.ToolError("%s", targetError(target.name, statErr)), nil
 	}
@@ -97,12 +100,15 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 			label(target), abs, humanBytes(st.Size), humanBytes(limit)), nil
 	}
 	// 从这里到写完都在同一把锁里：同时改这个文件的其它调用排在后面，读到的是改过的内容。
-	unlock, err := t.d.files.lock(cc.Ctx, target.name, st.RealPath)
-	if err != nil {
-		return mcp.ToolError("%s等待 %s 的其它改动时调用已结束，没有改动", label(target), abs), nil
+	unlock, res := t.d.lockFiles(cc, target, st.RealPath)
+	if res != nil {
+		return res, nil
 	}
 	defer unlock()
 	data, err := fsys.ReadFile(cc.Ctx, st.RealPath)
+	if res := stoppedUntouched(cc, target); res != nil {
+		return res, nil
+	}
 	if err != nil {
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil
@@ -113,27 +119,27 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return mcp.ToolError("%s%s 是二进制文件，无法按文本替换", label(target), abs), nil
 	}
 
-	res, err := replaceText(string(data), a.OldString, a.NewString, a.ReplaceAll)
+	edited, err := replaceText(string(data), a.OldString, a.NewString, a.ReplaceAll)
 	if err != nil {
 		return mcp.ToolError("%s%s：%s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
 	}
-	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(res.content)); err != nil {
+	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(edited.content)); err != nil {
 		return mcp.ToolError("%s写入 %s 失败：%s", label(target), abs, writeFailure(err)), nil
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s已修改 %s：替换 %d 处", label(target), abs, res.count)
-	if res.count > 1 {
-		fmt.Fprintf(&sb, "（原文件%s）", lineList(res.lines))
+	fmt.Fprintf(&sb, "%s已修改 %s：替换 %d 处", label(target), abs, edited.count)
+	if edited.count > 1 {
+		fmt.Fprintf(&sb, "（原文件%s）", lineList(edited.lines))
 	}
-	if res.how != "exact" {
-		fmt.Fprintf(&sb, "\n提示：按%s匹配（文件里的空白与 old_string 不完全一致），new_string 原样写入，请核对下面的缩进", res.how)
+	if edited.how != "exact" {
+		fmt.Fprintf(&sb, "\n提示：按%s匹配（文件里的空白与 old_string 不完全一致），new_string 原样写入，请核对下面的缩进", edited.how)
 	}
-	sb.WriteString("\n\n" + editSnippet(res.content, res.start, res.end, t.d.Cfg.Tools.FS.MaxLineChars))
+	sb.WriteString("\n\n" + editSnippet(edited.content, edited.start, edited.end, t.d.Cfg.Tools.FS.MaxLineChars))
 
 	meta := map[string]any{
-		"path": abs, "replacements": res.count, "match": res.how,
-		"start_line": res.start, "end_line": res.end,
+		"path": abs, "replacements": edited.count, "match": edited.how,
+		"start_line": edited.start, "end_line": edited.end,
 	}
 	if target.labeled {
 		meta["target"] = target.name

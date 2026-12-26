@@ -87,6 +87,9 @@ func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
 		if !sleepContext(ctx, s.keyRaceBackoffs[attempt]) {
 			res.Duration = time.Since(totalStart)
 			res.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+			if res.Canceled = !res.TimedOut; res.Canceled {
+				return res, nil // 是调用方不等了，不是连不上
+			}
 			return res, err
 		}
 	}
@@ -104,7 +107,7 @@ func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
 	switch {
 	case res.TimedOut:
 		return res, &ConnectError{Host: spec.SSH, Detail: notStartedDetail(res, r.ask)}
-	case res.ExitCode == 255 && looksLikeConnectError(res.Stderr):
+	case res.ExitCode == 255 && !res.Canceled && looksLikeConnectError(res.Stderr):
 		return res, &ConnectError{Host: spec.SSH, Detail: strings.TrimSpace(res.Stderr)}
 	}
 	return res, nil

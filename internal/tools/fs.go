@@ -413,9 +413,9 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		}
 	}
 
-	unlock, err := t.d.files.lock(cc.Ctx, t.d.fleetOrLocal().LocalName(), abs)
-	if err != nil {
-		return mcp.ToolError("等待 %s 的其它改动时调用已结束，没有改动", abs), nil
+	unlock, res := t.d.lockFiles(cc, targetInfo{name: t.d.fleetOrLocal().LocalName()}, abs)
+	if res != nil {
+		return res, nil
 	}
 	defer unlock()
 	fsys := fleet.LocalFS{NewFileMode: mode, MaxBytes: max(t.d.Cfg.Tools.FS.MaxReadBytes, t.d.Cfg.Tools.FS.MaxWriteBytes)}

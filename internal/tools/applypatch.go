@@ -162,15 +162,21 @@ func (t *applyPatchTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Ca
 		plans = append(plans, plannedOp{op: op})
 	}
 	plans, err = each(plans, func(p *plannedOp) error { return t.locate(cc, target, fsys, guard, files, p) })
+	if res := stoppedUntouched(cc, target); res != nil {
+		return res, nil
+	}
 	if err != nil {
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
 	}
-	unlock, err := t.d.files.lock(cc.Ctx, target.name, slices.Collect(maps.Keys(files))...)
-	if err != nil {
-		return mcp.ToolError("%s等待这些文件的其它改动时调用已结束，没有任何文件被改动", label(target)), nil
+	unlock, res := t.d.lockFiles(cc, target, slices.Collect(maps.Keys(files))...)
+	if res != nil {
+		return res, nil
 	}
 	defer unlock()
 	plans, err = each(plans, func(p *plannedOp) error { return t.compute(cc.Ctx, fsys, p) })
+	if res := stoppedUntouched(cc, target); res != nil {
+		return res, nil
+	}
 	if err != nil {
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
 	}

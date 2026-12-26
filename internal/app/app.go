@@ -79,9 +79,11 @@ type Built struct {
 }
 
 const (
-	// shutdownTimeout 是停机时等 HTTP 请求结束的上限。命令收到终止信号后最多 3 秒就会返回。
+	// shutdownTimeout 是停机时等 HTTP 请求结束的上限。本机命令最多约 3 秒就停；远端命令要另开
+	// ssh 去停，机器连不上时最多 12 秒，超出这里的部分由 drainTimeout 接着等。
 	shutdownTimeout = 10 * time.Second
-	// drainTimeout 是 HTTP 请求都结束后，等还没写完审计的调用的上限（客户端先断开的那些）。
+	// drainTimeout 是之后等还没写完审计的调用的上限。
+	// 两个加上后台任务的 5 秒，要小于部署文件里给的 20 秒停机时限。
 	drainTimeout = 4 * time.Second
 )
 

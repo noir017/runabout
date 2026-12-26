@@ -1,9 +1,13 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
+	"time"
+
+	"github.com/noir017/runabout/internal/mcp"
 )
 
 // fileLocks 让同一台机器上同一个文件的改动排队：从读内容到写回都在同一把锁里，
@@ -19,6 +23,36 @@ type fileKey struct{ target, path string }
 type fileLock struct {
 	held chan struct{} // 容量 1，放得进去就是拿到了锁
 	refs int           // 持有和等待的总数，归零就从表里删掉
+}
+
+// lockFiles 在读内容、写回之前排队。最多等 tools.shell.default_timeout，和远端每一步的时限一样：
+// 机器卡住时排在前面的要到点才放开，后面的不能一个接一个地等下去。没排到时返回给调用方的说明。
+func (d *Deps) lockFiles(cc *mcp.CallContext, target targetInfo, paths ...string) (func(), *mcp.CallToolResult) {
+	limit := cmp.Or(d.Cfg.Tools.Shell.DefaultTimeout, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(cc.Ctx, limit)
+	defer cancel()
+	unlock, err := d.files.lock(ctx, target.name, paths...)
+	if err == nil {
+		return unlock, nil
+	}
+	if res := stoppedUntouched(cc, target); res != nil {
+		return nil, res
+	}
+	return nil, mcp.ToolError("%s等了 %s，前一个改同一文件的调用还没做完，这次没有改动任何文件。先看看机器或磁盘是不是卡住了，再重试。",
+		label(target), limit)
+}
+
+// stoppedUntouched 在调用还没动手写就被叫停时返回给调用方的说明，没被叫停返回 nil。
+// 不自己说明的话，分发层会按最坏情况写"可能已经生效"。
+func stoppedUntouched(cc *mcp.CallContext, target targetInfo) *mcp.CallToolResult {
+	cause := mcp.StopCause(cc.Ctx)
+	if cause == nil {
+		return nil
+	}
+	res := mcp.ToolError("%s%s，没有改动任何文件。", label(target), cause)
+	res.Audit = &mcp.CallAudit{}
+	res.Audit.MarkStopped(cause)
+	return res
 }
 
 // lock 锁住 target 上的全部 paths，返回解锁函数。多个文件按路径排序后依次加锁，
