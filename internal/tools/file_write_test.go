@@ -15,6 +15,7 @@ import (
 
 	"github.com/noir017/runabout/internal/config"
 	"github.com/noir017/runabout/internal/fleet"
+	"github.com/noir017/runabout/internal/mcp"
 )
 
 // 本文件守住改文件的底线：要么整份写成，要么原文件一个字节不变；说成功就真的成功。
@@ -770,5 +771,45 @@ func TestApplyPatchMoveOverSaysWhatHappened(t *testing.T) {
 		if strings.Contains(out, "没有改动") || !strings.Contains(out, "已写成") || !strings.Contains(out, src) {
 			t.Errorf("[%s] 应说明新内容已写成、旧文件还在，实际：%s", target, out)
 		}
+	}
+}
+
+// 不是 UTF-8 的文件：改 ASCII 部分可以，写进中文会和原来的编码混在一起，谁都解不开，要拒绝。
+func TestNonUTF8FileRefusesNonASCIIText(t *testing.T) {
+	d, dir := newFleetDeps(t, config.Fleet{})
+	gbk := strings.Repeat("name = x\npath = /srv\n", 40) + "# \xd6\xd0\xce\xc4\n" + "last = 1\n" // "中文"
+	for _, target := range []string{"local", "web1"} {
+		f := filepath.Join(dir, target+".conf")
+		mustWrite(t, f, gbk)
+		for tool, args := range map[string]map[string]any{
+			"edit":        {"path": f, "old_string": "last = 1", "new_string": "last = 数据"},
+			"apply_patch": {"patch": "*** Begin Patch\n*** Update File: " + f + "\n@@\n-last = 1\n+last = 数据\n*** End Patch"},
+		} {
+			args["target"] = target
+			h := mcp.Handler(&editTool{d: d})
+			if tool == "apply_patch" {
+				h = &applyPatchTool{d: d}
+			}
+			out, isErr := call(t, h, args)
+			if !isErr || !strings.Contains(out, "UTF-8") || !strings.Contains(out, "iconv") {
+				t.Errorf("[%s] %s 应拒绝并说明编码，实际：%s", target, tool, out)
+			}
+			if readFile(t, f) != gbk {
+				t.Fatalf("[%s] %s 动了文件", target, tool)
+			}
+		}
+		if out, isErr := call(t, &editTool{d: d}, map[string]any{
+			"target": target, "path": f, "old_string": "last = 1", "new_string": "last = 2"}); isErr {
+			t.Errorf("[%s] 只改 ASCII 应照常：%s", target, out)
+		}
+		if got := readFile(t, f); got != strings.Replace(gbk, "last = 1", "last = 2", 1) {
+			t.Errorf("[%s] 别的字节也变了", target)
+		}
+	}
+	// 本来就是 UTF-8 的不受影响。
+	f := filepath.Join(dir, "utf8.txt")
+	mustWrite(t, f, "名字 = 一\n")
+	if out, isErr := call(t, &editTool{d: d}, map[string]any{"path": f, "old_string": "一", "new_string": "二"}); isErr {
+		t.Errorf("UTF-8 文件应照常：%s", out)
 	}
 }

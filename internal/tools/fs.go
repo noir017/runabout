@@ -317,6 +317,38 @@ func looksLikeGBK(data []byte) bool {
 	return pairs > 0
 }
 
+// encodingClash 在文件不是 UTF-8、改动又写进了新的非 ASCII 字符时返回错误：调用方给的文本总是 UTF-8，
+// 混进 GBK 之类的文件里，结果哪种编码都解不开。只夹着个别坏字节的 UTF-8 文件不算。
+func encodingClash(before, after string) error {
+	chars, broken := nonASCII(before)
+	if broken <= chars {
+		return nil
+	}
+	if now, _ := nonASCII(after); now <= chars {
+		return nil
+	}
+	enc := ""
+	if looksLikeGBK([]byte(before)) {
+		enc = "（像是 GBK）"
+	}
+	return fmt.Errorf("不是 UTF-8 编码%s，写进去的中文等字符会和原来的编码混在一起，变成乱码。"+
+		"请用 shell 转码后再改，例如 iconv -f GB18030 -t UTF-8；只改 ASCII 部分不受影响", enc)
+}
+
+// nonASCII 数出 s 里 UTF-8 编码的非 ASCII 字符，和不成 UTF-8 的字节。
+func nonASCII(s string) (chars, broken int) {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size <= 1 {
+			broken++
+		} else if size > 1 {
+			chars++
+		}
+		i += size
+	}
+	return chars, broken
+}
+
 // isBinary 用"含 NUL 字节或大量非法 UTF-8"来判断二进制。
 func isBinary(data []byte) bool {
 	probe := data

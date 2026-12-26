@@ -385,6 +385,9 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 		if err != nil {
 			return err
 		}
+		if err := encodingClash(f.content, updated); err != nil {
+			return fmt.Errorf("%s %w", abs, err)
+		}
 		if updated == f.content && p.dst == nil {
 			notes = append(notes, "套用后内容与原文件完全相同（补丁可能已经生效过一次）")
 		}

@@ -127,6 +127,9 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if err != nil {
 		return mcp.ToolError("%s%s：%s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
 	}
+	if err := encodingClash(string(data), edited.content); err != nil {
+		return mcp.ToolError("%s%s %s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
+	}
 	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(edited.content)); err != nil {
 		return mcp.ToolError("%s写入 %s 失败：%s", label(target), abs, writeFailure(err)), nil
 	}
