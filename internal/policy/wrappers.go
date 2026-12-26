@@ -356,7 +356,7 @@ func (c *Cmd) sub(from, to int) *Cmd {
 		Unresolved: slices.Clone(c.effUnres[from:to]),
 		Globs:      slices.Clone(c.effGlobs[from:to]),
 		embeds:     slices.Clone(c.effEmbeds()[from:to]),
-		unknown:    c.unknown, Depth: c.Depth + 1, Foreign: c.Foreign, local: c.local, dirs: c.dirs,
+		unknown:    c.unknown, Depth: c.Depth + 1, Foreign: c.Foreign, local: c.local, dirs: c.dirs, env: c.env,
 	}
 	k.Text = strings.Join(k.Argv, " ")
 	return newCmd(k)

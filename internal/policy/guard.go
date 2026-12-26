@@ -189,13 +189,15 @@ type ShellRequest struct {
 	Workdir string
 	// Stdin 是喂给命令的标准输入。命令把它当脚本执行时（bash、sh -s），内容一样要过规则。
 	Stdin string
+	// Env 是随这次调用传给命令的环境变量，命令里引用到时按真实取值再判一遍。
+	Env map[string]string
 	// Local 表示在本机执行，路径可以解开软链接再比对。
 	Local bool
 }
 
 // parse 解析命令，并带上它开始执行时的环境。
 func (r ShellRequest) parse(home string) *Script {
-	ctx := scope{local: r.Local}
+	ctx := scope{local: r.Local, env: r.Env}
 	if r.Workdir != "" {
 		ctx.dirs = []pathWord{{text: r.Workdir}}
 	}
@@ -206,9 +208,24 @@ func (r ShellRequest) parse(home string) *Script {
 	return sc
 }
 
-// InspectRequest 审查一次命令执行。
+// InspectRequest 审查一次命令执行。带了 Env 时，不看取值和代入取值各判一遍，取更严的：
+// 取值只用来多发现问题，不用来放行原本说不准的命令。
 func (g *ShellGuard) InspectRequest(req ShellRequest) Verdict {
 	g = g.forTarget(req.Target)
+	env := req.Env
+	req.Env = nil
+	v := g.inspect(req)
+	if len(env) == 0 {
+		return v
+	}
+	req.Env = env
+	if known := g.inspect(req); known.Action.severity() > v.Action.severity() {
+		return known
+	}
+	return v
+}
+
+func (g *ShellGuard) inspect(req ShellRequest) Verdict {
 	v := Verdict{Action: ActionAllow}
 	script := req.parse(g.home)
 	command := req.Command

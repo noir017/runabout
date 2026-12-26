@@ -189,7 +189,7 @@ func (t *shellTool) gate(cc *mcp.CallContext, target targetInfo, a shellArgs, wo
 		env = string(b)
 	}
 	return t.d.policyGate(cc, gateRequest{
-		tool: "shell", target: target, command: a.Command, workdir: workdir, stdin: a.Stdin, env: env,
+		tool: "shell", target: target, command: a.Command, workdir: workdir, stdin: a.Stdin, env: env, envVars: a.Env,
 		note: referencedEnv(a.Command+"\n"+a.Stdin, a.Env), token: a.ConfirmToken,
 		retry: "请用【完全相同的 command、workdir、target、env 和 stdin】再调用一次 shell",
 	})
@@ -217,6 +217,7 @@ type gateRequest struct {
 	workdir string
 	stdin   string
 	env     string // env 的规范形式或摘要，只进令牌指纹
+	envVars map[string]string
 	note    string // 附在确认提示里的补充说明
 	token   string
 	retry   string // 告诉 agent 拿到令牌后怎么重发
@@ -227,7 +228,7 @@ type gateRequest struct {
 func (d *Deps) policyGate(cc *mcp.CallContext, r gateRequest) *mcp.CallToolResult {
 	tool, target, command, workdir, token := r.tool, r.target, r.command, r.workdir, r.token
 	verdict := d.Shell.InspectRequest(policy.ShellRequest{
-		Target: target.name, Command: command, Workdir: workdir, Stdin: r.stdin, Local: !target.remote,
+		Target: target.name, Command: command, Workdir: workdir, Stdin: r.stdin, Env: r.envVars, Local: !target.remote,
 	})
 	fp := policy.Fingerprint(tool, target.name, command, workdir, r.stdin, r.env)
 

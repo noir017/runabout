@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"maps"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -19,7 +20,9 @@ import (
 //   - 脚本里出现 eval / source / . 时整体放弃（它们能改任何变量）；
 //   - 不加引号的引用，值里含空白（会被分词）或脚本改过 IFS 时不代入。
 type varScope struct {
-	home     string
+	home string
+	// env 是从外面传进来的环境变量，脚本里没有改过的才用它。
+	env      map[string]string
 	disabled bool
 	// ifs 为 true 表示脚本改过 IFS，不加引号的引用不再可预测。
 	ifs      bool
@@ -44,8 +47,8 @@ type varEvent struct {
 }
 
 // newVarScope 分析整段脚本里的变量写入，算出每个变量在哪些位置有确定取值。
-func newVarScope(file *syntax.File, home string) *varScope {
-	s := &varScope{home: home}
+func newVarScope(file *syntax.File, home string, env map[string]string) *varScope {
+	s := &varScope{home: home, env: maps.Clone(env)}
 	if file == nil {
 		return s
 	}
@@ -195,6 +198,13 @@ func newVarScope(file *syntax.File, home string) *varScope {
 		}
 	}
 
+	for name := range dynamic {
+		delete(s.env, name)
+	}
+	for _, e := range events {
+		delete(s.env, e.name)
+	}
+
 	// 按出现顺序算每次赋值的生效区间和取值；值里引用的变量只看更早的赋值。
 	s.bindings = map[string][]varBinding{}
 	for i, e := range events {
@@ -247,7 +257,11 @@ func (s *varScope) param(p *syntax.ParamExp, quoted bool) (string, bool) {
 		return "", false
 	}
 	name := p.Param.Value
-	if v, ok := s.lookup(name, p.Pos().Offset()); ok {
+	v, ok := s.lookup(name, p.Pos().Offset())
+	if !ok {
+		v, ok = s.env[name]
+	}
+	if ok {
 		if !quoted && (s.ifs || strings.ContainsAny(v, " \t\n")) {
 			return "", false
 		}

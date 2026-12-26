@@ -770,6 +770,18 @@ func TestShellCredentialsUseWorkdir(t *testing.T) {
 	}
 }
 
+// 要读哪个文件写在 env 里时，规则也看得到。
+func TestShellCredentialsNamedInEnv(t *testing.T) {
+	d, dir := newTestDeps(t)
+	mustWrite(t, filepath.Join(dir, ".ssh", "id_rsa"), "KEY-MATERIAL")
+	out, isErr := call(t, &shellTool{d: d}, map[string]any{
+		"command": `cat "$F"`, "env": map[string]any{"F": filepath.Join(dir, ".ssh", "id_rsa")},
+	})
+	if !isErr || strings.Contains(out, "KEY-MATERIAL") || !strings.Contains(out, "confirm_token") {
+		t.Fatalf("读私钥应当要求确认，实际：%s", out)
+	}
+}
+
 // 确认令牌绑定 env 和 stdin：确认的是哪一次，执行的就只能是哪一次。
 func TestConfirmTokenBindsEnvAndStdin(t *testing.T) {
 	d, dir := newTestDeps(t)

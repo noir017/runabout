@@ -55,6 +55,7 @@ type Cmd struct {
 	// dirs 是执行到这条命令时可能所在的目录，local 表示它确实在本机执行。
 	dirs  []pathWord
 	local bool
+	env   map[string]string // 从外面传进来、取值已知的环境变量
 }
 
 // unknownOutput 代表脚本里命令替换之类没有名字的未知部分。
@@ -112,6 +113,7 @@ type scope struct {
 	foreign bool
 	local   bool       // 在本机执行，路径可以拿本机文件系统核对
 	dirs    []pathWord // 开始执行时可能所在的目录
+	env     map[string]string
 }
 
 // maxDirs 限制同时跟踪的目录个数。
@@ -181,7 +183,7 @@ func (c *Cmd) runs(home string, names ...string) bool {
 func (c *Cmd) innerScope() scope {
 	s := scope{depth: c.Depth + 1, foreign: c.Foreign}
 	if c.Name() != "ssh" && !c.Foreign {
-		s.local, s.dirs = c.local, slices.Clone(c.dirs)
+		s.local, s.dirs, s.env = c.local, slices.Clone(c.dirs), c.env
 	}
 	return s
 }
@@ -236,7 +238,7 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 		sc.ParseErr = err
 	}
 	// 每段脚本（含 bash -c 的内层）各有自己的变量作用域。
-	vars := newVarScope(file, home)
+	vars := newVarScope(file, home, ctx.env)
 
 	// 只从最外层的管道节点开始展开，避免嵌套管道被重复登记。
 	innerPipes := map[*syntax.BinaryCmd]bool{}
@@ -431,7 +433,7 @@ func flattenPipe(b *syntax.BinaryCmd, inner map[*syntax.BinaryCmd]bool) []*synta
 
 func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 	c := &Cmd{Depth: ctx.depth, Foreign: ctx.foreign, Text: nodeText(st, src),
-		local: ctx.local, dirs: slices.Clone(ctx.dirs), unknown: map[string]bool{}}
+		local: ctx.local, dirs: slices.Clone(ctx.dirs), env: ctx.env, unknown: map[string]bool{}}
 	if ce, ok := st.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range ce.Assigns {
 			if a.Name != nil {
