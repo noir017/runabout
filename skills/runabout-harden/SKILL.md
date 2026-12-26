@@ -89,7 +89,7 @@ agent ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp, /usr/bin/journalctl
 - `approval: true` 不是权限控制，只是 `servers` 的探测开关；真正的拦截在 ssh 层。
 - `approval_check` 必须是只查询本地状态的命令。不要让它触发审批申请，否则 `servers` 总览会替用户发申请。
 - 远端路径黑名单按字面匹配，不解析符号链接：`/tmp/x -> /etc/shadow` 这类路径在远端挡不住。
-- 远端 `shell_kill` 只断开本地 ssh，远端进程可能继续跑；要确保停止，命令里自己写 pidfile 或交给 systemd。
+- 远端命令的终止要另开一条 ssh；连不回去时远端进程可能继续跑，返回里会写明。必须能停的，命令里自己写 pidfile 或交给 systemd。
 - 确认令牌绑定 `target`，换机器必须重新确认。
 
 ## 策略规则

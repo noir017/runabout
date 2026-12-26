@@ -248,7 +248,7 @@ func (t *globTool) globRemote(ctx context.Context, target targetInfo, guard *pol
 
 	script := t.remoteGlobScript(a, root, max)
 	res, err := t.d.fleetOrLocal().Run(ctx, fleet.Spec{
-		Target: target.name, Command: script, MaxOutputBytes: 4 << 20,
+		Target: target.name, Command: script, MaxOutputBytes: 4 << 20, Repeatable: true,
 	})
 	if err != nil {
 		return mcp.ToolError("%s", targetError(target.name, err)), nil

@@ -388,7 +388,8 @@ if [ "$n" -eq 1 ]; then
   echo 'user@web1: Permission denied (publickey).' >&2
   exit 255
 fi
-cat
+for last; do :; done
+exec sh -c "$last"
 `)
 	s := NewSSH([]string{script}, nil, nil)
 	s.keyRaceBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}

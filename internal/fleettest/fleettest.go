@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,8 +103,14 @@ func (s *SSH) Hang(t testing.TB, on bool) { s.toggle(t, "hang", on) }
 // Down 让之后的连接立刻失败。
 func (s *SSH) Down(t testing.TB, on bool) { s.toggle(t, "down", on) }
 
-// Cut 断开正在进行的连接：假 ssh 报连接中断并以 255 退出，远端命令照跑。
-func (s *SSH) Cut(t testing.TB, on bool) { s.toggle(t, "cut", on) }
+// Cut 断开正在进行的连接：假 ssh 报连接中断并以 255 退出，远端命令照跑。之后新建的连接不受影响。
+func (s *SSH) Cut(t testing.TB) { s.set(t, "cut", strconv.FormatInt(time.Now().UnixNano(), 10)) }
+
+// DropStderr 让远端的标准错误到不了这边，像是还在路上。
+func (s *SSH) DropStderr(t testing.TB) { s.set(t, "drop", "1") }
+
+// SharedGroup 让远端命令像在 dropbear 上那样，不是自己进程组的组长，和整条连接同组。
+func (s *SSH) SharedGroup(t testing.TB) { s.set(t, "shared", "1") }
 
 func (s *SSH) toggle(t testing.TB, name string, on bool) {
 	t.Helper()
@@ -125,6 +132,7 @@ func (s *SSH) Connections(t testing.TB) int {
 }
 
 func fakeSSH(dir string, args []string) int {
+	began := time.Now().UnixNano()
 	has := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
 	read := func(name string) string { b, _ := os.ReadFile(filepath.Join(dir, name)); return string(b) }
 
@@ -143,8 +151,11 @@ func fakeSSH(dir string, args []string) int {
 		time.Sleep(d)
 	}
 
-	shell := strings.Split(read("shell"), "\n")
-	cmd := exec.Command(shell[0], append(shell[1:], "-c", args[len(args)-1])...)
+	argv := append(strings.Split(read("shell"), "\n"), "-c", args[len(args)-1])
+	if has("shared") {
+		argv = append([]string{"/bin/sh", "-c", `"$@"; exit $?`, "session"}, argv...)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, envDir+"=") && !(strings.HasPrefix(kv, "PATH=") && read("path") != "") {
@@ -169,7 +180,14 @@ func fakeSSH(dir string, args []string) int {
 	go func() {
 		// 和真 ssh 一样，输出管道都关了才算结束。
 		errDone := make(chan struct{})
-		go func() { _, _ = io.Copy(os.Stderr, stderr); close(errDone) }()
+		go func() {
+			to := io.Writer(os.Stderr)
+			if has("drop") {
+				to = io.Discard
+			}
+			_, _ = io.Copy(to, stderr)
+			close(errDone)
+		}()
 		_, _ = io.Copy(os.Stdout, stdout)
 		<-errDone
 		_ = cmd.Wait()
@@ -186,7 +204,7 @@ func fakeSSH(dir string, args []string) int {
 		case code := <-done:
 			return code
 		case <-tick.C:
-			if has("cut") {
+			if at, err := strconv.ParseInt(read("cut"), 10, 64); err == nil && at > began {
 				fmt.Fprintln(os.Stderr, "Connection to remote closed by remote host.")
 				return 255
 			}

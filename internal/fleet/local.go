@@ -57,11 +57,11 @@ func (l *Local) command(spec Spec) *exec.Cmd {
 }
 
 func (l *Local) Run(ctx context.Context, spec Spec) (Result, error) {
-	return runProcess(ctx, spec, l.command(spec), newOutputs(spec, false), false)
+	return runProcess(ctx, spec, l.command(spec), newOutputs(spec, false), nil)
 }
 
 func (l *Local) Start(ctx context.Context, spec Spec) (Process, error) {
-	p, err := startProcess(l.command(spec), newOutputs(spec, spec.MergeStderr), false)
+	p, err := startProcess(l.command(spec), newOutputs(spec, spec.MergeStderr), nil)
 	if err != nil {
 		return nil, err
 	}

@@ -340,7 +340,11 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		if !target.labeled {
 			return mcp.ToolError("启动命令失败: %v", err), nil
 		}
-		return mcp.ToolError("%s", targetError(target.name, err)), nil
+		r := mcp.ToolError("%s", targetError(target.name, err))
+		if res.TimedOut {
+			r.Audit = &mcp.CallAudit{TimedOut: mcp.Ptr(true)}
+		}
+		return r, nil
 	}
 	if res.Detached {
 		return t.handedOffResult(cc.Principal, handed, shown, res, target, workdir, timeout), nil
@@ -348,15 +352,21 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	if res.Canceled {
 		// 不是自己的超时，而是调用方断开了（cc.Ctx 被取消）：命令没跑完，退出码没有意义。
 		t.d.Log.Warn("客户端断开，前台命令已终止", "target", target.name, "user", cc.Principal.Subject,
-			"dur", res.Duration.Round(time.Millisecond), "command", truncate(a.Command, 200))
+			"remote", remoteStateNames[res.Remote.State], "remote_pid", res.Remote.PID, "dur", res.Duration.Round(time.Millisecond), "command", truncate(a.Command, 200))
 		hint := ""
 		if h := strings.TrimSpace(t.d.Cfg.Tools.Shell.LongJobHint); h != "" {
 			hint = "预计超过 4 分钟的命令：" + h
 		} else if opt.background {
 			hint = "预计超过 4 分钟的命令请用 run_in_background=true。"
 		}
-		r := mcp.ToolError("%s调用方在命令结束前断开了连接，命令运行 %s 后已被终止。%s",
-			label(target), res.Duration.Round(time.Millisecond), hint)
+		end := "命令运行 " + res.Duration.Round(time.Millisecond).String() + " 后已被终止。"
+		switch {
+		case res.Remote.State == fleet.RemoteNotStarted:
+			end = "命令还没有在远端开始，没有执行。"
+		case res.Remote.MaybeRunning():
+			end = stillRunning(target.name, res.Remote)
+		}
+		r := mcp.ToolError("%s调用方在命令结束前断开了连接，%s%s", label(target), end, hint)
 		r.Audit = &mcp.CallAudit{ClientGone: true, Truncated: mcp.Ptr(res.Truncated)}
 		return r, nil
 	}
@@ -370,14 +380,22 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	} else {
 		fmt.Fprintf(&sb, "exit_code: %d\n工作目录: %s\n耗时: %s", res.ExitCode, workdir, res.Duration.Round(time.Millisecond))
 	}
+	stopped := "已被终止"
+	if res.Remote.MaybeRunning() {
+		stopped = "已断开连接，但" + stillRunning(target.name, res.Remote)
+	}
 	switch {
 	case res.TimedOut && triedHandoff:
-		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s），后台进程已满没能转后台，已被终止；"+
-			"可先用 shell_kill 结束不再需要的后台进程", timeout)
+		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s），后台进程已满没能转后台，%s；"+
+			"可先用 shell_kill 结束不再需要的后台进程", timeout, strings.TrimSuffix(stopped, "。"))
 	case res.TimedOut && opt.background:
-		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）已被终止；下次可调大 timeout_ms 或改用 run_in_background=true", timeout)
+		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）%s；下次可调大 timeout_ms 或改用 run_in_background=true", timeout, strings.TrimSuffix(stopped, "。"))
 	case res.TimedOut:
-		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）已被终止；下次可调大 timeout_ms", timeout)
+		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）%s；下次可调大 timeout_ms", timeout, strings.TrimSuffix(stopped, "。"))
+	default:
+		if s := lostNote(target.name, res.Remote); s != "" {
+			sb.WriteString("\n⚠️ " + s)
+		}
 	}
 	if res.Lingering {
 		sb.WriteString("\n⚠️ 命令本身已经结束，它用 & 留下的后台子进程还在运行，之后的输出不再收集。" +
@@ -419,6 +437,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	if res.Lingering {
 		meta["background_children"] = true
 	}
+	fateMeta(meta, res.Remote)
 	if target.labeled {
 		meta["target"] = target.name
 	}
@@ -441,6 +460,20 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 			ExitCode: mcp.Ptr(res.ExitCode), TimedOut: mcp.Ptr(res.TimedOut), Truncated: mcp.Ptr(res.Truncated),
 		},
 	}).WithStructured(meta), nil
+}
+
+// lostNote 说明 ssh 自己以 255 结束时远端命令的下落；没什么可说的返回空串。
+func lostNote(target string, f fleet.Fate) string {
+	switch {
+	case f.State == fleet.RemoteNotStarted:
+		return "255 是 ssh 自己的退出码：命令没有在远端开始，没有执行。"
+	case !f.Lost:
+	case f.State == fleet.RemoteStopped:
+		return "255 可能是命令自己的退出码，也可能是连接中途断了（那样输出不全，真正的退出码不得而知）。命令现在已经不在运行。"
+	default:
+		return "连接中途断了，输出不全，255 不是命令的退出码。" + stillRunning(target, f)
+	}
+	return ""
 }
 
 // exitHint 是按退出码追加在命令输出末尾的提示，没有可说的返回空串。

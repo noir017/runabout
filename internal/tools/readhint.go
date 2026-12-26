@@ -117,7 +117,7 @@ func listRemoteDir(ctx context.Context, d *Deps, target targetInfo, dir string) 
 	defer cancel()
 	script := fmt.Sprintf("cd -- %s 2>/dev/null || exit 3; ls -1Ap 2>/dev/null | head -n %d",
 		fleet.QuotePath(dir), maxHintEntries)
-	res, err := d.fleetOrLocal().Run(ctx, fleet.Spec{Target: target.name, Command: script, MaxOutputBytes: 512 << 10})
+	res, err := d.fleetOrLocal().Run(ctx, fleet.Spec{Target: target.name, Command: script, MaxOutputBytes: 512 << 10, Repeatable: true})
 	if err != nil || res.TimedOut {
 		return nil, false
 	}

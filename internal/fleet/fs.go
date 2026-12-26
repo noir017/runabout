@@ -194,6 +194,7 @@ func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, ma
 		Stdin:          stdin,
 		MaxOutputBytes: maxOut,
 		Binary:         binary,
+		Repeatable:     true, // 写的脚本动手前都会核对
 	})
 }
 

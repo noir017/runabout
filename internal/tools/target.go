@@ -257,6 +257,39 @@ func targetError(target string, err error) string {
 	return fmt.Sprintf("[%s] %v", target, err)
 }
 
+// remoteStateNames 是下落在 structuredContent 里的写法。
+var remoteStateNames = map[fleet.RemoteState]string{
+	fleet.RemoteNotStarted: "not_started", fleet.RemoteStopped: "stopped",
+	fleet.RemoteRunning: "running", fleet.RemoteUnknown: "unknown",
+}
+
+// fateMeta 把远端命令的下落写进 structuredContent，没什么可说的就不写。
+func fateMeta(meta map[string]any, f fleet.Fate) {
+	if name := remoteStateNames[f.State]; name != "" {
+		meta["remote_state"] = name
+		if f.PID > 0 {
+			meta["remote_pid"] = f.PID
+		}
+	}
+}
+
+// stillRunning 说明远端命令还在跑或可能还在跑，以及重试之前怎么确认。
+func stillRunning(target string, f fleet.Fate) string {
+	pid := ""
+	if f.PID > 0 {
+		pid = fmt.Sprintf("（远端进程号 %d）", f.PID)
+	}
+	msg := fmt.Sprintf("命令还在 [%s] 上运行%s", target, pid)
+	if f.State != fleet.RemoteRunning {
+		msg = fmt.Sprintf("命令可能还在 [%s] 上运行%s，没能确认：%s", target, pid, f.Detail)
+	}
+	msg += "。别急着重跑，那样可能执行两遍；先在那台机器上确认"
+	if f.PID > 0 {
+		msg += fmt.Sprintf("，例如 ps -p %d", f.PID)
+	}
+	return msg + "。"
+}
+
 func connectHint() string {
 	return "先用 servers 看它在不在线。"
 }

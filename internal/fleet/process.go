@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -128,9 +129,9 @@ func (t teeWriter) Write(p []byte) (int, error) {
 type process struct {
 	cmd *exec.Cmd
 	out outputs
-	// overSSH 为 true 时 cmd 是本地的 ssh：它一退出就不会再有输出，还占着管道的只能是
-	// 常驻的共享连接，不用等。
-	overSSH bool
+	// remote 非 nil 时 cmd 是本地的 ssh，真正的命令在远端：结束 ssh 只是断开连接。
+	remote  *remoteProc
+	lostWhy sync.Once
 
 	exited  chan struct{} // 主进程结束时关闭
 	waitErr error         // exited 关闭后只读
@@ -142,9 +143,9 @@ type process struct {
 }
 
 // startProcess 启动 cmd，输出收进 out。
-func startProcess(cmd *exec.Cmd, out outputs, overSSH bool) (*process, error) {
+func startProcess(cmd *exec.Cmd, out outputs, remote *remoteProc) (*process, error) {
 	p := &process{
-		cmd: cmd, out: out, overSSH: overSSH,
+		cmd: cmd, out: out, remote: remote,
 		exited: make(chan struct{}), done: make(chan struct{}), giveUp: make(chan struct{}),
 	}
 	// 只管 stdin：主进程结束后，还有子进程占着它不读时，不再等。
@@ -169,18 +170,35 @@ func startProcess(cmd *exec.Cmd, out outputs, overSSH bool) (*process, error) {
 		w, err = pipe()
 		cmd.Stderr = w
 	}
+	sinks := []io.Writer{out.outTo, out.errTo}[:len(readEnds)]
+	var feed *os.File
+	if remote != nil && err == nil {
+		var stdin *os.File
+		if stdin, feed, err = os.Pipe(); err == nil {
+			cmd.Stdin, writeEnds = stdin, append(writeEnds, stdin)
+		}
+		for i := range sinks {
+			sinks[i] = &markFilter{r: remote, next: sinks[i]}
+		}
+	}
 	if err == nil {
 		err = cmd.Start()
 	}
 	closeAll(writeEnds)
 	if err != nil {
+		if feed != nil {
+			_ = feed.Close()
+		}
 		closeAll(readEnds)
 		out.close()
 		return nil, err
 	}
+	if remote != nil {
+		go remote.feed(feed, p.exited)
+	}
 
 	var readers sync.WaitGroup
-	for i, to := range []io.Writer{out.outTo, out.errTo}[:len(readEnds)] {
+	for i, to := range sinks {
 		readers.Go(func() { p.pump(readEnds[i], to) })
 	}
 	drained := make(chan struct{})
@@ -189,7 +207,8 @@ func startProcess(cmd *exec.Cmd, out outputs, overSSH bool) (*process, error) {
 		p.waitErr = cmd.Wait()
 		close(p.exited)
 		var enough <-chan time.Time
-		if overSSH {
+		if remote != nil {
+			// ssh 一退出就不会再有输出，还占着管道的只能是常驻的共享连接。
 			enough = time.After(outputGrace)
 		}
 		select {
@@ -215,6 +234,9 @@ func (p *process) pump(r *os.File, to io.Writer) {
 			_, _ = to.Write(buf[:n])
 		}
 		if err != nil {
+			if m, ok := to.(*markFilter); ok && !p.dropped.Load() {
+				m.flush()
+			}
 			return
 		}
 	}
@@ -229,7 +251,7 @@ func (p *process) lingering() bool {
 	case <-p.done:
 		return false
 	case <-p.exited:
-		return !p.overSSH
+		return p.remote == nil
 	default:
 		return false
 	}
@@ -246,7 +268,50 @@ func (p *process) Out() *CapWriter {
 
 func (p *process) Wait() (int, error) {
 	<-p.done
+	if p.remote != nil {
+		p.lostWhy.Do(func() { p.traceLost(p.Out()) })
+	}
 	return p.exit()
+}
+
+func (p *process) Fate() Fate {
+	if p.remote == nil {
+		return Fate{}
+	}
+	return p.remote.getFate()
+}
+
+func (p *process) Recheck() Fate {
+	if f := p.Fate(); !f.MaybeRunning() {
+		return f
+	}
+	f, _ := p.remote.control("query")
+	return f
+}
+
+func (p *process) Begun() bool { return p.remote == nil || p.remote.started() }
+
+// traceLost 在 ssh 自己结束之后判断：命令是正常结束的，还是连接断了、命令也许还在跑。
+// ssh 用 255 表示自己出错，但远端命令也可能返回 255，所以拿不准时连回去看一眼。
+// msgs 是 ssh 的报错所在的输出。
+func (p *process) traceLost(msgs *CapWriter) {
+	r := p.remote
+	if code, _ := p.exit(); code != 255 || r.getFate().State != RemoteUntracked {
+		return
+	}
+	if !r.started() {
+		r.setFate(Fate{State: RemoteNotStarted})
+		return
+	}
+	looksLost := looksLikeConnectError(msgs.Clip(4 << 10))
+	switch f, _ := r.control("query"); {
+	case f.State == RemoteRunning, looksLost:
+		f.Lost = true
+		r.setFate(f)
+	default:
+		// 没有断线的迹象，也没查到它还在跑：255 就是命令自己的退出码。
+		r.setFate(Fate{})
+	}
 }
 
 func (p *process) Lingering() (int, bool) {
@@ -269,8 +334,12 @@ func (p *process) exit() (int, error) {
 	return -1, p.waitErr
 }
 
-// Signal 给整个进程组发信号。
+// Signal 给整个进程组发信号。远端命令的信号发到远端；要结束它却送不到时断开连接，
+// 下落见 Fate。
 func (p *process) Signal(sig syscall.Signal) error {
+	if p.remote != nil {
+		return p.signalRemote(sig)
+	}
 	select {
 	case <-p.done:
 		return os.ErrProcessDone
@@ -291,6 +360,53 @@ func (p *process) Signal(sig syscall.Signal) error {
 	return nil
 }
 
+func (p *process) signalRemote(sig syscall.Signal) error {
+	name, ok := signalNames[sig]
+	if !ok {
+		return fmt.Errorf("不支持向远端发送信号 %v", sig)
+	}
+	fatal := sig == syscall.SIGTERM || sig == syscall.SIGKILL || sig == syscall.SIGINT || sig == syscall.SIGQUIT
+	select {
+	case <-p.done:
+		// 连接早就断了，但命令可能还在远端跑：连回去发。
+		if !p.remote.getFate().MaybeRunning() {
+			return os.ErrProcessDone
+		}
+		if f, sent := p.remote.control(name); !sent && f.State == RemoteUnknown {
+			return fmt.Errorf("信号没有送到远端：%s", f.Detail)
+		}
+		return nil
+	default:
+	}
+	if !p.remote.started() {
+		if !fatal {
+			return errors.New("命令还没有在远端开始执行，收不到信号")
+		}
+		p.terminate()
+		return nil
+	}
+	f, sent := p.remote.control(name)
+	switch {
+	case sent:
+		return nil
+	case f.State == RemoteRunning:
+		p.remote.setFate(Fate{}) // 连接还在，它的下落以后自然知道
+		return nil
+	case f.State == RemoteStopped:
+		// 远端已经停了，ssh 随后自己退出；还不退就断开它。
+		select {
+		case <-p.done:
+		case <-time.After(outputGrace):
+			p.hangUp()
+		}
+		return nil
+	case fatal:
+		p.hangUp()
+		return nil
+	}
+	return fmt.Errorf("信号没有送到远端：%s", f.Detail)
+}
+
 // stopWith 让 ctx 结束时进程也结束。
 func (p *process) stopWith(ctx context.Context) {
 	go func() {
@@ -302,9 +418,36 @@ func (p *process) stopWith(ctx context.Context) {
 	}()
 }
 
-// terminate 结束进程并等它退出：先 TERM，killGrace 后还没退出就 KILL。
+// terminate 结束命令并等它退出。远端命令先到远端去停，再断开连接。
 func (p *process) terminate() {
-	_ = p.Signal(syscall.SIGTERM)
+	switch r := p.remote; {
+	case r == nil:
+	case r.refuse():
+		r.setFate(Fate{State: RemoteNotStarted})
+	default:
+		if f, _ := r.control("stop"); f.State == RemoteStopped {
+			select { // 让 ssh 把最后的输出送完，自己退出
+			case <-p.done:
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	p.hangUp()
+}
+
+// hangUp 结束本机的进程（远端命令则是断开它的 ssh）并等它退出：先 TERM，
+// killGrace 后还没退出就 KILL。
+func (p *process) hangUp() {
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	if p.remote != nil || !p.lingering() {
+		_ = syscall.Kill(-p.Pid(), syscall.SIGTERM)
+	} else {
+		_ = p.Signal(syscall.SIGTERM)
+	}
 	select {
 	case <-p.exited:
 	case <-time.After(killGrace):
@@ -323,9 +466,9 @@ func (p *process) terminate() {
 //
 // ctx 结束时：如果是超时且 spec.Detach 接手了进程，立即返回 Detached 结果，
 // 进程继续运行；否则杀掉进程组并等它退出。
-func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, overSSH bool) (Result, error) {
+func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, remote *remoteProc) (Result, error) {
 	start := time.Now()
-	p, err := startProcess(cmd, out, overSSH)
+	p, err := startProcess(cmd, out, remote)
 	if err != nil {
 		return Result{}, err
 	}
@@ -337,7 +480,7 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, over
 		select {
 		case <-p.done:
 		case <-time.After(outputGrace):
-			lingering = !overSSH
+			lingering = remote == nil
 			p.stopWaiting()
 			<-p.done
 		}
@@ -352,7 +495,9 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, over
 		case <-p.done:
 		// 恰好在同一时刻结束，按正常结束算。
 		default:
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) && spec.Detach != nil && spec.Detach(p) {
+			// 还没在远端开始的命令不转后台：那会变成"正在运行"，过一阵连上了才突然执行。
+			begun := remote == nil || !remote.refuse()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && spec.Detach != nil && begun && spec.Detach(p) {
 				// 转交后台后，后续只读 combined；立即清理并关闭 stdout/stderr 的落盘分支。
 				if out.stdout != nil && out.stdout != out.combined {
 					out.stdout.DiscardSpill()
@@ -387,6 +532,12 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, over
 		}
 	}
 	out.collect(&res, spec)
+	if remote != nil {
+		if !killed {
+			p.lostWhy.Do(func() { p.traceLost(out.stderr) })
+		}
+		res.Remote = remote.getFate()
+	}
 	code, err := p.exit()
 	var ee *exec.ExitError
 	if err != nil && !errors.As(err, &ee) {

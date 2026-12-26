@@ -42,7 +42,15 @@ func readPid(t *testing.T, file string) int {
 	return pid
 }
 
-func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// alive 报告进程是否还在跑；已经死了、只是还没被收尸的不算。
+func alive(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return syscall.Kill(pid, 0) == nil
+	}
+	_, after, _ := strings.Cut(string(stat), ") ")
+	return !strings.HasPrefix(after, "Z")
+}
 
 // `命令 &` 没重定向输出：主进程一结束就返回它的退出码和已有输出，留在后台的程序
 // 之后继续输出也不会因为管道关了而死掉。

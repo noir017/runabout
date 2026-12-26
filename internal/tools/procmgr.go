@@ -185,10 +185,22 @@ func (m *ProcManager) Remove(id string) {
 	delete(m.procs, id)
 }
 
+// killAllWait 是服务退出时最多等多久：结束远端进程要另开 ssh，机器连不上时不能一直等。
+const killAllWait = 5 * time.Second
+
 // KillAll 在服务退出时结束所有后台进程。
 func (m *ProcManager) KillAll() {
+	var wg sync.WaitGroup
 	for _, p := range m.List() {
-		_ = p.Signal(syscall.SIGTERM)
+		if p.Running() {
+			wg.Go(func() { _ = p.Signal(syscall.SIGTERM) })
+		}
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(killAllWait):
 	}
 }
 
@@ -266,6 +278,25 @@ func (p *Proc) Signal(sig syscall.Signal) error {
 	}
 	return p.proc.Signal(sig)
 }
+
+// Fate 是远端命令的下落，见 fleet.Fate。
+func (p *Proc) Fate() fleet.Fate {
+	if p.proc == nil {
+		return fleet.Fate{}
+	}
+	return p.proc.Fate()
+}
+
+// Recheck 在远端命令可能还在跑时连回去再看一眼。
+func (p *Proc) Recheck() fleet.Fate {
+	if p.proc == nil {
+		return fleet.Fate{}
+	}
+	return p.proc.Recheck()
+}
+
+// Connecting 报告命令是不是还没有在远端开始执行。
+func (p *Proc) Connecting() bool { return p.proc != nil && p.Running() && !p.proc.Begun() }
 
 // Lingering 在主进程已经结束、它留下的子进程还占着输出时返回主进程的退出码和 true。
 // 这时进程仍算在运行：输出继续收集，shell_kill 也还能结束那些子进程。

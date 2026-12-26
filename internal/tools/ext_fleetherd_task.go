@@ -148,7 +148,11 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		return mcp.ToolError("%s", scrubSecret(err.Error(), secretToken)), nil
 	}
 	if res.TimedOut {
-		return mcp.ToolError("%sfleetherd_task %s 执行超时（%s）", label(target), action, cfg.Timeout), nil
+		msg := fmt.Sprintf("%sfleetherd_task %s 执行超时（%s）", label(target), action, cfg.Timeout)
+		if res.Remote.MaybeRunning() {
+			msg += "。" + stillRunning(target.name, res.Remote)
+		}
+		return mcp.ToolError("%s", msg), nil
 	}
 	stdout := scrubSecret(strings.TrimRight(res.Stdout, "\n"), secretToken)
 	stderr := scrubSecret(strings.TrimRight(res.Stderr, "\n"), secretToken)

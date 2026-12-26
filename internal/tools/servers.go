@@ -235,7 +235,7 @@ func (t *serversTool) probeHost(ctx context.Context, h fleet.Host) hostStatus {
 	}
 	start := time.Now()
 	res, err := t.d.fleetOrLocal().Run(ctx, fleet.Spec{
-		Target: h.Name, Command: probeScript, Workdir: workdir, MaxOutputBytes: 16 << 10,
+		Target: h.Name, Command: probeScript, Workdir: workdir, MaxOutputBytes: 16 << 10, Repeatable: true,
 	})
 	st.Dur = time.Since(start)
 	if err != nil {
@@ -351,7 +351,7 @@ func (t *serversTool) detail(cc *mcp.CallContext, target targetInfo) (*mcp.CallT
 	}
 	start := time.Now()
 	res, err := t.d.fleetOrLocal().Run(ctx, fleet.Spec{
-		Target: target.name, Command: detailScript, Workdir: workdir, MaxOutputBytes: 128 << 10,
+		Target: target.name, Command: detailScript, Workdir: workdir, MaxOutputBytes: 128 << 10, Repeatable: true,
 	})
 	if err != nil {
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
