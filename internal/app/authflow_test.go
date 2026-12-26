@@ -460,7 +460,9 @@ func TestLoginThrottled(t *testing.T) {
 				}
 				return status
 			}
-			attacker := from("203.0.113.7")
+			// 两个客户端都先注册好：第一次等待只有 1 秒，注册要算一次密钥哈希，
+			// 开着竞态检测时就把这 1 秒占完了。
+			attacker, other := from("203.0.113.7"), from("203.0.113.8")
 			for i := range 5 {
 				if got := login(attacker, "wrong"); got != http.StatusUnauthorized {
 					t.Fatalf("第 %d 次输错应 401，实际 %d", i+1, got)
@@ -473,7 +475,7 @@ func TestLoginThrottled(t *testing.T) {
 			if !trust {
 				want = http.StatusTooManyRequests // 头是客户端自己写的，不能靠换它绕开
 			}
-			if got := login(from("203.0.113.8"), "alice-password"); got != want {
+			if got := login(other, "alice-password"); got != want {
 				t.Errorf("换一个来源头登录应 %d，实际 %d", want, got)
 			}
 			time.Sleep(1100 * time.Millisecond)
