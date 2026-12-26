@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -74,13 +75,14 @@ type Script struct {
 	Pipelines []*Pipeline
 	// StdinScript 是会被当脚本执行的标准输入，没有就是空。
 	StdinScript string
-	// ParseErr 非空表示语法没解析成功，此时只能退化到文本规则。
+	// ParseErr 非空表示有一段（可能是内层脚本）语法没解析成功：出错之前的语句在 Cmds 里，
+	// 之后的只能靠文本规则。
 	ParseErr error
 }
 
 const maxNestedParse = 3
 
-// ParseShell 解析一段 bash 脚本。解析失败时仍返回 Script（Cmds 为空、
+// ParseShell 解析一段 bash 脚本。解析失败时仍返回 Script（Cmds 只有出错之前的那些、
 // ParseErr 非空），由调用方决定如何降级处理。home 用于展开 ~ 与 $HOME，
 // 这两者直接影响"是不是在删整个家目录"的判定。
 func ParseShell(src, home string) *Script {
@@ -192,9 +194,7 @@ func (sc *Script) runStdin(cmds []*Cmd, stdin, home string, owner *Cmd) bool {
 		ctx := c.innerScope()
 		ctx.depth = min(c.Depth, maxNestedParse-1) // 套得再深也要看一眼
 		at := len(sc.Cmds)
-		if err := parseInto(sc, stdin, home, ctx); err != nil && sc.ParseErr == nil {
-			sc.ParseErr = err // bash 边读边执行，语法不全也会先跑前面几行
-		}
+		parseInto(sc, stdin, home, ctx)
 		if owner != nil {
 			owner.noteDynamic(sc.Cmds[at:], ctx.depth)
 		}
@@ -210,14 +210,11 @@ func (sc *Script) addStdin(stdin, home string) {
 	}
 }
 
-func parseInto(sc *Script, src, home string, ctx scope) error {
-	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
-	file, err := parser.Parse(strings.NewReader(src), "cmd")
-	if err != nil {
-		if ctx.depth == 0 {
-			sc.ParseErr = err
-		}
-		return err
+// parseInto 把一段脚本里的命令登记进 sc。语法不全也照样登记能解析的部分，并在 sc.ParseErr 记下原因。
+func parseInto(sc *Script, src, home string, ctx scope) {
+	file, src, err := parseBash(src)
+	if err != nil && sc.ParseErr == nil {
+		sc.ParseErr = err
 	}
 	// 每段脚本（含 bash -c 的内层）各有自己的变量作用域。
 	vars := newVarScope(file, home)
@@ -269,7 +266,35 @@ func parseInto(sc *Script, src, home string, ctx scope) error {
 		}
 		return true
 	})
-	return nil
+}
+
+// unclosedHeredoc 从解析器的报错里取出没写结束行的此处文档的分隔符。
+var unclosedHeredoc = regexp.MustCompile("unclosed here-document [`\"](.+)[`\"]$")
+
+// parseBash 解析一段脚本。bash 边读边执行，后面有语法错误时前面几行已经跑了，
+// 所以出错时仍返回错误之前的那些语句。此处文档漏写结束行 bash 照样执行，这里补上再解析；
+// text 是补过的脚本，语法树里的位置都对着它。
+func parseBash(src string) (file *syntax.File, text string, err error) {
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err = parser.Parse(strings.NewReader(src), "cmd")
+	if err == nil {
+		return file, src, nil
+	}
+	if m := unclosedHeredoc.FindStringSubmatch(err.Error()); m != nil {
+		closed := src + "\n" + m[1] + "\n"
+		if file, closedErr := parser.Parse(strings.NewReader(closed), "cmd"); closedErr == nil {
+			return file, closed, err
+		}
+	}
+	file = &syntax.File{Name: "cmd"}
+	// 用回调而不是 range：库报错之后还可能再交一次，range 里提前退出会 panic。
+	parser.StmtsSeq(strings.NewReader(src))(func(st *syntax.Stmt, stErr error) bool {
+		if stErr == nil && st != nil {
+			file.Stmts = append(file.Stmts, st)
+		}
+		return stErr == nil
+	})
+	return file, src, err
 }
 
 func isPipe(op syntax.BinCmdOperator) bool {
