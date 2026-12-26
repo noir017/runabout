@@ -334,12 +334,12 @@ func phpReadsStdin(args []string, unres []bool) bool {
 }
 
 // runsStdinScript 报告命令会不会把标准输入当 shell 脚本执行：不带脚本文件的 sh / bash、
-// 不带 -c 的 su、不带远端命令的 ssh，以及 source /dev/stdin。
+// 不带 -c 的 su、不带命令的 sudo -s / sudo -i、不带远端命令的 ssh，以及 source /dev/stdin。
 // 与 shellReadsStdin 不同：-c 的代码在参数里，标准输入只是数据，这里不算。
 func runsStdinScript(c *Cmd) bool {
 	argv, unres := c.Effective()
 	if len(argv) == 0 {
-		return false
+		return c.opensShell()
 	}
 	args := argv[1:]
 	switch baseName(argv[0]) {
@@ -378,4 +378,21 @@ func runsStdinScript(c *Cmd) bool {
 		}
 	}
 	return true
+}
+
+// opensShell 报告只有前缀命令、没有写要执行什么时，它是不是开了一个 shell：sudo -s、sudo -i、doas -s。
+func (c *Cmd) opensShell() bool {
+	elevated := false
+	for _, a := range c.Argv {
+		switch {
+		case in(baseName(a), "sudo", "doas"):
+			elevated = true
+		case !elevated:
+		case in(a, "--shell", "--login"):
+			return true
+		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsAny(a, "si"):
+			return true
+		}
+	}
+	return false
 }

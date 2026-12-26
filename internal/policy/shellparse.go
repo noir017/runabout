@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -41,6 +42,8 @@ type Cmd struct {
 	stdin string
 	// dynamic 表示它要执行的脚本里有一处连命令是什么都看不出来。
 	dynamic bool
+	// tooDeep 表示它里面还有脚本，但套得太深没有再看。
+	tooDeep bool
 
 	// dirs 是执行到这条命令时可能所在的目录，local 表示它确实在本机执行。
 	dirs  []pathWord
@@ -80,7 +83,8 @@ type Script struct {
 	ParseErr error
 }
 
-const maxNestedParse = 3
+// maxNestedParse 是最多往里看几层脚本，再深的由 eval-dynamic 规则要求确认。
+const maxNestedParse = 6
 
 // ParseShell 解析一段 bash 脚本。解析失败时仍返回 Script（Cmds 只有出错之前的那些、
 // ParseErr 非空），由调用方决定如何降级处理。home 用于展开 ~ 与 $HOME，
@@ -142,6 +146,7 @@ func (s *scope) chdir(c *Cmd) {
 func (sc *Script) addCmd(c *Cmd, home string) {
 	sc.Cmds = append(sc.Cmds, c)
 	if c.Depth >= maxNestedParse {
+		c.tooDeep = len(nestedScripts(c)) > 0 || c.innerCmd() != nil || c.stdin != "" && runsStdinScript(c)
 		return
 	}
 	from := len(sc.Cmds)
@@ -420,7 +425,7 @@ func render(parts []syntax.WordPart, vars *varScope, lit, unknown func(string) s
 		case *syntax.Lit:
 			sb.WriteString(lit(p.Value))
 		case *syntax.SglQuoted:
-			sb.WriteString(p.Value)
+			sb.WriteString(singleQuoted(p))
 		case *syntax.DblQuoted:
 			for _, ip := range p.Parts {
 				switch q := ip.(type) {
@@ -439,6 +444,19 @@ func render(parts []syntax.WordPart, vars *varScope, lit, unknown func(string) s
 		}
 	}
 	return sb.String()
+}
+
+// singleQuoted 返回单引号里的内容；$'…' 里的 \n、\x41 之类由 bash 先解码。
+func singleQuoted(q *syntax.SglQuoted) string {
+	if !q.Dollar {
+		return q.Value
+	}
+	s, _, err := expand.Format(nil, q.Value, nil)
+	if err != nil {
+		return q.Value
+	}
+	s, _, _ = strings.Cut(s, "\x00") // bash 遇到 NUL 就截断
+	return s
 }
 
 // scriptText 把一个词还原成交给内层 shell 的脚本文本。未知的部分写成变量引用，脚本照样
@@ -584,16 +602,23 @@ func nestedScripts(c *Cmd) []string {
 	name := baseName(argv[0])
 	switch name {
 	case "bash", "sh", "zsh", "dash", "ksh", "ash":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			// -c / -lc / -xc 等组合写法都算。
-			if strings.HasPrefix(a, "-") && strings.Contains(a, "c") && !strings.HasPrefix(a, "--") {
-				if i+1 < len(argv) {
-					return []string{embeds[i+1]}
-				}
-				return nil
+		if i := shellScriptAt(argv); i > 0 {
+			return []string{embeds[i]}
+		}
+	case "eval":
+		if argv[1] == "--" {
+			embeds = embeds[1:]
+		}
+		return []string{strings.Join(embeds[1:], " ")}
+	case "alias":
+		// 别名展开时就是一段脚本：dash、ash 总会展开，bash 打开 expand_aliases 后也会。
+		var out []string
+		for _, a := range embeds[1:] {
+			if _, body, ok := strings.Cut(a, "="); ok {
+				out = append(out, body)
 			}
 		}
+		return out
 	case "ssh":
 		// ssh [选项] host 命令...：把尾部命令也过一遍规则，免得一条 ssh 就把
 		// 远端机器清空。选项的参数无法精确区分，这里按"跳过 - 开头及其值"处理。
@@ -610,6 +635,35 @@ func nestedScripts(c *Cmd) []string {
 		}
 	}
 	return nil
+}
+
+// shellScriptAt 返回 sh / bash 的 -c 脚本是第几个词，没有就是 0。-c 之后还可以有别的选项，
+// 脚本是选项之后的第一个词：bash -c -e '…'、bash -c -- '…'。
+func shellScriptAt(argv []string) int {
+	inline := false
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "-" || a == "--":
+			if inline && i+1 < len(argv) {
+				return i + 1
+			}
+			return 0
+		case a == "--rcfile" || a == "--init-file":
+			i++
+		case strings.HasPrefix(a, "--"):
+		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
+			inline = inline || a[0] == '-' && strings.Contains(a, "c")
+			if strings.ContainsAny(a, "oO") {
+				i++ // -o 选项名 / -O shopt 名
+			}
+		case inline:
+			return i
+		default:
+			return 0
+		}
+	}
+	return 0
 }
 
 // effEmbeds 是剥掉前缀命令之后的 embeds，与 Effective 的 argv 对齐。

@@ -516,6 +516,9 @@ func builtinCmdRules() []cmdRule {
 				if c.dynamic {
 					return ActionConfirm, "内层脚本里要执行的命令来自取值不明的变量或命令替换: " + c.Text
 				}
+				if c.tooDeep {
+					return ActionConfirm, "脚本套得太深，没有看到底: " + c.Text
+				}
 				if !in(c.Name(), "eval", "source", ".") {
 					return ActionAllow, ""
 				}

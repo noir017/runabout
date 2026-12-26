@@ -77,8 +77,9 @@ RM=rm; $RM -rf /              # 动态命令名
      它们各自哪些选项带值，统一写在 `wrappers.go` 的 `wrapperSpecs` 表里，剥的时候连值一起跳过
      （`sudo -u root rm` 里的 `root` 不是命令）；遇到表里没有的选项就说不准命令从哪开始，要求确认
      （`wrapper-unknown-option` 规则）。加一个前缀命令只要在表里加一行。
-   - 递归解析 `bash -c "…"`、`su -c "…"`、`env -S "…"`、`watch "…"`、`ssh host "…"` 和 `bash <<EOF`
-     里的内层脚本（深度上限 3），一层引号不能当护身符。里面夹着外层不知道取值的变量时，那一处写成变量
+   - 递归解析 `bash -c "…"`、`eval "…"`、`su -c "…"`、`env -S "…"`、`watch "…"`、`ssh host "…"`、别名的内容，
+     以及 `bash <<EOF`、`sudo -i <<EOF` 里的内层脚本，一层引号不能当护身符。最多往里看 6 层，再深的要求确认。
+     里面夹着外层不知道取值的变量时，那一处写成变量
      引用，其余照样检查；连命令名都来自这种变量（`bash -c "$CMD"`）的才要求确认。`docker exec`、
      `docker run`（含 podman、compose）和 `chroot` 里的命令也照样检查，但那里的路径不是宿主机的，
      deny 一律降成 confirm。
@@ -112,8 +113,6 @@ e2e 测试里专门验了这一条。只绑命令不够：`rm -rf "$DIR"/` 换�
 
 - `eval "$CMD"`、`$(curl …)` 这类内容运行时才确定的命令，静态分析看不到。做法是把这类
   "证明不了安全"的情况归到 confirm（`eval-dynamic` 规则），而不是假装安全。
-- `$'...'`（ANSI-C 转义）在共享解析器里不解码，`shellrules` 只能按原始文本匹配，真实路径以
-  bash 解码结果为准；这是 shell 规则的已知边界。query 直接拒绝这类词。
 - 凭据判定看不到运行时才有的路径：`cat "$f"`、`xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
   远端的软链接，以及 `tar c ~`、`grep -r x ~` 这种从更上层目录扫下来的。
 - 只剥 `wrapperSpecs` 表里的前缀命令：`nsenter`、`systemd-run`、`kubectl exec` 之类后面跟的命令看不到。
