@@ -202,7 +202,7 @@ func (d *Deps) fsFor(t targetInfo) (fleet.FS, *policy.PathGuard) {
 	if !t.remote {
 		return fleet.LocalFS{MaxBytes: limit}, guard
 	}
-	return &fleet.RemoteFS{Runner: d.fleetOrLocal(), Target: t.name, MaxBytes: limit}, guard
+	return &fleet.RemoteFS{Runner: d.fleetOrLocal(), Target: t.name, MaxBytes: limit, Timeout: d.Cfg.Tools.Shell.DefaultTimeout}, guard
 }
 
 // remoteJoin 把相对路径接到 base 下。~ 开头的路径把 ~ 后面的部分锚定到根，
@@ -294,9 +294,11 @@ func connectHint() string {
 	return "先用 servers 看它在不在线。"
 }
 
+// isConnectError 报告是不是机器连不上或没有响应，这时换个文件再试也没用。
 func isConnectError(err error) bool {
 	var ce *fleet.ConnectError
-	return errors.As(err, &ce)
+	var te *fleet.TimeoutError
+	return errors.As(err, &ce) || errors.As(err, &te)
 }
 
 func resultHeader(target string, exit int, dur string, workdir string) string {

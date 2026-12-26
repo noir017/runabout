@@ -331,3 +331,17 @@ func TestRemoteSignalIdentity(t *testing.T) {
 		}
 	})
 }
+
+// 断线检测只加给没定制过的 ssh_command；不加 ConnectTimeout，它会掐断等审批的连接。
+func TestDefaultSSHCommandKeepsAlive(t *testing.T) {
+	for _, prefix := range [][]string{nil, {"ssh", "-o", "BatchMode=yes"}} {
+		got := strings.Join(NewSSH(prefix, nil, nil).prefix, " ")
+		if !strings.Contains(got, "ServerAliveInterval=30") || !strings.HasPrefix(got, "ssh -o BatchMode=yes") || strings.Contains(got, "ConnectTimeout") {
+			t.Errorf("默认命令不对: %s", got)
+		}
+	}
+	custom := []string{"ssh", "-F", "/etc/x", "-o", "BatchMode=yes"}
+	if got := NewSSH(custom, nil, nil).prefix; strings.Join(got, " ") != strings.Join(custom, " ") {
+		t.Errorf("定制过的应原样使用: %v", got)
+	}
+}

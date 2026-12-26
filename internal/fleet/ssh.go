@@ -27,10 +27,18 @@ type SSH struct {
 	keyRaceBackoffs []time.Duration
 }
 
+// plainSSH 是没有自己定制时的 ssh_command。
+var plainSSH = []string{"ssh", "-o", "BatchMode=yes"}
+
+// keepAlive 让断了网的连接在两分钟内结束，不然后台任务会一直显示在运行，还占着名额。
+// 只加给没有定制过的 ssh_command。不加 ConnectTimeout：它对 ProxyCommand 也计时，审批卡在
+// ProxyCommand 里的机器会还没批就断开；连不上由 runabout 自己的超时来管。
+var keepAlive = []string{"-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"}
+
 // NewSSH 构造 ssh 执行器。stripEnv 是不从 runabout 自身环境继承给本地 ssh 进程的变量名前缀。
 func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH {
-	if len(prefix) == 0 {
-		prefix = []string{"ssh", "-o", "BatchMode=yes"}
+	if len(prefix) == 0 || slices.Equal(prefix, plainSSH) {
+		prefix = append(slices.Clone(plainSSH), keepAlive...)
 	}
 	base := make(map[string]string, len(defaultEnv)+len(shellEnv))
 	for k, v := range defaultEnv {

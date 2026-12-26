@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var (
@@ -176,6 +177,18 @@ type RemoteFS struct {
 	Target string
 	// MaxBytes 是单次读取上限，超过直接报错而不是截断。
 	MaxBytes int
+	// Timeout 是每一步（一条 ssh）最多花多久，0 表示 defaultStepTimeout。没有它的话，机器卡死时
+	// 调用会一直挂着，还占着文件锁，后面改同一个文件的调用也跟着挂住。
+	Timeout time.Duration
+}
+
+const defaultStepTimeout = 2 * time.Minute
+
+// TimeoutError 表示远端的一步操作开始了，但到点还没做完。
+type TimeoutError struct{ After time.Duration }
+
+func (e *TimeoutError) Error() string {
+	return fmt.Sprintf("超过 %s 没有做完（网络或磁盘卡住了），已中断", e.After)
 }
 
 func (r *RemoteFS) run(ctx context.Context, command string, stdin string, maxOut int) (Result, error) {
@@ -188,7 +201,13 @@ func (r *RemoteFS) runBinary(ctx context.Context, command string, stdin string, 
 }
 
 func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, maxOut int, binary bool) (Result, error) {
-	return r.Runner.Run(ctx, Spec{
+	limit := r.Timeout
+	if limit <= 0 {
+		limit = defaultStepTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	res, err := r.Runner.Run(ctx, Spec{
 		Target:         r.Target,
 		Command:        command,
 		Stdin:          stdin,
@@ -196,6 +215,14 @@ func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, ma
 		Binary:         binary,
 		Repeatable:     true, // 写的脚本动手前都会核对
 	})
+	switch {
+	case err != nil:
+	case res.TimedOut:
+		err = &TimeoutError{After: limit}
+	case res.Canceled:
+		err = errors.New("调用已被取消")
+	}
+	return res, err
 }
 
 // statScript 输出 $1 的种类、是不是软链、大小，第二行是解开软链后的路径。

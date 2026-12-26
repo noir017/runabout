@@ -439,7 +439,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **`target` 参数**：enum 直接写进工具 schema，参数描述每台机器一行，模型不用先调发现工具。
 - **workdir**：每台机器可以配 `fleet.hosts[].workdir`，作为 shell 和文件工具相对路径的基准；不配就是远端登录用户的家目录，shell 不会 cd 到本机的 `default_workdir`。
 - **`servers`**：总览并行探测，单台超时 `fleet.probe_timeout`，结果缓存 30 秒。`approval: true` 的机器只有 `approval_check` 退出 0 才探测，否则跳过探测并显示"未探测"；没配 `approval_check` 就不探测。runabout 不实现审批，审批仍然是容器里那条会阻塞的 ssh。
-- **文件工具**：通过 `FS`（Stat / ReadFile / Replace / Create / Move / Remove）操作目标机器，远端实现经 Runner 执行 `cat` 和几段 POSIX sh 脚本；看状态只用 `[` 和 `ls`，因为 OpenWrt 的 busybox 默认不带 `stat`。只有明确不存在才算不存在，没权限看、连不上都照实报错，不会把已有文件当成新文件。图片字节拿回来后走同一个 `imageResult`，本机和远端没有分叉。
+- **文件工具**：通过 `FS`（Stat / ReadFile / Replace / Create / Move / Remove）操作目标机器，远端实现经 Runner 执行 `cat` 和几段 POSIX sh 脚本；看状态只用 `[` 和 `ls`，因为 OpenWrt 的 busybox 默认不带 `stat`。只有明确不存在才算不存在，没权限看、连不上都照实报错，不会把已有文件当成新文件。图片字节拿回来后走同一个 `imageResult`，本机和远端没有分叉。每一步以 `tools.shell.default_timeout` 为限，机器卡住时到点报错并放开文件锁。
 - **确认令牌**：指纹里含 `target`（见第 4 节），本机签发的令牌不能拿到别的机器上用；审计记录带 `target`。
 
 ### 已知边界

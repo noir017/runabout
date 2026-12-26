@@ -234,7 +234,7 @@ func (t *fleetherdTaskTool) loadBridgeMapping(cc *mcp.CallContext, target target
 	// 仅 fleetherd_task 内部直接经 fleet.FS 读取映射文件（绕过对模型生效的 PathGuard）。
 	var fsys fleet.FS
 	if target.remote {
-		fsys = &fleet.RemoteFS{Runner: t.d.fleetOrLocal(), Target: target.name, MaxBytes: 64 << 10}
+		fsys = &fleet.RemoteFS{Runner: t.d.fleetOrLocal(), Target: target.name, MaxBytes: 64 << 10, Timeout: t.d.Cfg.Tools.Shell.DefaultTimeout}
 	} else {
 		fsys = fleet.LocalFS{}
 	}

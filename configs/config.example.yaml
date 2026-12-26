@@ -91,7 +91,7 @@ tools:
 
   shell:
     path: "/bin/bash"
-    default_timeout: 2m
+    default_timeout: 2m    # 远端读写文件的每一步（一条 ssh）也以它为限
     max_timeout: 1h
     # 默认工作目录，留空则用进程启动目录。
     default_workdir: "/workspace"
@@ -187,6 +187,8 @@ fleet:
   # 机器时，用 local_name 沿用原来的名字，客户端写的 target 不用改；local 仍是本机的别名。
   # local_name: "box"
   # local_desc: "开发机"
+  # 保持下面这个默认值时，会自动加上断线检测（ServerAliveInterval=30、ServerAliveCountMax=4）；
+  # 自己定制过的原样使用。要加 ConnectTimeout 的话先确认审批不是卡在 ProxyCommand 里，它也计时。
   ssh_command: ["ssh", "-o", "BatchMode=yes"]
   # servers 总览里单台机器的探测超时。
   probe_timeout: 10s
