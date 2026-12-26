@@ -155,3 +155,30 @@ func TestDataDirSpellings(t *testing.T) {
 		t.Errorf("挪到家目录后应改用新位置，实际 %s", cfg.Server.DataDir)
 	}
 }
+
+// 进程的环境变量里常有令牌，runabout 自己的也在其中：env_strip_prefixes 特意不带给子 shell 的，
+// 不能从 /proc 里绕回来。名单被配置覆盖掉时也要在。
+func TestProcessEnvironIsProtected(t *testing.T) {
+	cfg := denyBase()
+	cfg.Policy.ReadDenyPaths = []string{"/etc/shadow"}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	g, err := policy.NewShellGuard(cfg.Policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cmd, want := range map[string]policy.Action{
+		"cat /proc/self/environ":                          policy.ActionConfirm,
+		`tr '\0' '\n' < /proc/$PPID/environ`:              policy.ActionConfirm,
+		`xargs -0 -n1 echo < /proc/1/task/1/environ`:      policy.ActionConfirm,
+		"sudo strings /proc/1234/environ | grep -i token": policy.ActionConfirm,
+		"cat /proc/self/status /proc/cpuinfo":             policy.ActionAllow,
+		"ls -l /proc/1234/environ":                        policy.ActionAllow,
+		"cat ./environ":                                   policy.ActionAllow,
+	} {
+		if v := g.Inspect(cmd); v.Action != want {
+			t.Errorf("%q 本应为 %s，实际 %s", cmd, want, v.Action)
+		}
+	}
+}

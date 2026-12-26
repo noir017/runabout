@@ -201,3 +201,17 @@ func TestDenyPathsCoverAllCommands(t *testing.T) {
 		t.Errorf("在受保护目录里写相对路径应拒绝，实际 %s", v.Action)
 	}
 }
+
+// scp / rsync 的 主机:路径 里，路径部分照样要比；相对路径是相对远端家目录的。
+func TestCopyFromRemoteHostIsInspected(t *testing.T) {
+	checkVerdicts(t, map[string]Action{
+		"scp web1:.ssh/id_rsa /tmp/":            ActionConfirm,
+		"scp root@web1:.aws/credentials .":      ActionConfirm,
+		"scp -P 22 web1:/etc/shadow .":          ActionConfirm,
+		"rsync -a web1:.ssh/ ./keys/":           ActionConfirm,
+		"scp web1:/srv/app/a.txt .":             ActionAllow,
+		"scp web1:.ssh/id_ed25519.pub .":        ActionAllow,
+		"scp ./a.txt web1:.ssh/":                ActionAllow,
+		"rsync -av web1:/srv/app/dist/ ./dist/": ActionAllow,
+	})
+}

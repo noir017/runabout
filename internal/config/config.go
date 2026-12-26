@@ -703,6 +703,8 @@ func (c *Config) Normalize() error {
 		c.Policy.WriteDenyPaths = append(c.Policy.WriteDenyPaths, dir, dir+"/**")
 		c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, dir+"/**")
 	}
+	// 进程的环境变量里常有令牌，runabout 自己的也在内：env_strip_prefixes 剔掉的不能从这里读回去。
+	c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, "/proc/**/environ")
 	// 配置文件同理：写黑名单不必重复加，写入时两份名单都会查。
 	if c.file != "" {
 		c.Policy.ReadDenyPaths = append(c.Policy.ReadDenyPaths, configFilePatterns(c.file)...)

@@ -174,6 +174,12 @@ func (g *ShellGuard) candidates(c *Cmd, w pathWord) []pathWord {
 			out = append(out, d.join(w))
 		}
 	}
+	// scp / rsync 的 主机:路径：路径部分是远端的，不必接本机的工作目录。
+	if in(c.Name(), "scp", "rsync") {
+		if host, p, ok := strings.Cut(w.text, ":"); ok && host != "" && !strings.Contains(host, "/") {
+			out = append(out, pathWord{strings.TrimPrefix(p, ":"), w.glob})
+		}
+	}
 	if !c.local {
 		return out
 	}
