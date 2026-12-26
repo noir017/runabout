@@ -32,11 +32,22 @@ type Cmd struct {
 	effGlobs   []bool
 	unknownOpt string
 	scripts    []string
+	// embeds 与 Argv 对应：这个词当脚本执行时的文本，看不出取值的部分写成变量引用。
+	embeds []string
+	// unknown 是 embeds 和 stdin 里那些看不出取值的变量名。
+	unknown map[string]bool
+	// stdin 是此处文档、此处字符串给的标准输入，没有就是空。
+	stdin string
+	// dynamic 表示它要执行的脚本里有一处连命令是什么都看不出来。
+	dynamic bool
 
 	// dirs 是执行到这条命令时可能所在的目录，local 表示它确实在本机执行。
 	dirs  []pathWord
 	local bool
 }
+
+// unknownOutput 代表脚本里命令替换之类没有名字的未知部分。
+const unknownOutput = "COMMAND_OUTPUT"
 
 // newCmd 补齐从 Argv 推出来的字段；Cmd 只能经它建出来。
 func newCmd(c *Cmd) *Cmd {
@@ -131,34 +142,71 @@ func (sc *Script) addCmd(c *Cmd, home string) {
 	if c.Depth >= maxNestedParse {
 		return
 	}
-	inner := scope{depth: c.Depth + 1, foreign: c.Foreign}
-	if c.Name() != "ssh" && !c.Foreign {
-		inner.local, inner.dirs = c.local, slices.Clone(c.dirs)
-	}
+	from := len(sc.Cmds)
 	for _, nested := range nestedScripts(c) {
-		parseInto(sc, nested, home, inner)
+		at := len(sc.Cmds)
+		parseInto(sc, nested, home, c.innerScope())
+		c.noteDynamic(sc.Cmds[at:], c.Depth+1)
 	}
 	if inner := c.innerCmd(); inner != nil {
 		sc.addCmd(inner, home)
 	}
+	if c.stdin != "" {
+		sc.runStdin(append([]*Cmd{c}, sc.Cmds[from:]...), c.stdin, home, c)
+	}
+}
+
+// innerScope 是 c 所执行的内层脚本的环境：ssh 和容器里的不是这台机器。
+func (c *Cmd) innerScope() scope {
+	s := scope{depth: c.Depth + 1, foreign: c.Foreign}
+	if c.Name() != "ssh" && !c.Foreign {
+		s.local, s.dirs = c.local, slices.Clone(c.dirs)
+	}
+	return s
+}
+
+// noteDynamic 检查 c 的内层脚本（inner 里深度为 depth 的那些命令）：有没有哪条连命令名都来自
+// 外层先展开、又不知道取值的变量或命令替换（bash -c "$CMD"）。只是参数里有的不算，由各条规则
+// 自己判断；单引号里的变量由内层取值，也不算。
+func (c *Cmd) noteDynamic(inner []*Cmd, depth int) {
+	for _, k := range inner {
+		argv, unres := k.Effective()
+		if k.Depth != depth || len(argv) == 0 || !unres[0] {
+			continue
+		}
+		for name := range c.unknown {
+			if strings.Contains(argv[0], "${"+name+"}") {
+				c.dynamic = true
+			}
+		}
+	}
+}
+
+// runStdin 在 cmds 里找第一个把标准输入当 shell 脚本执行的，用它的环境解析 stdin。
+// owner 是写着这段标准输入的命令，不是写在命令里的（工具的 stdin 参数）为 nil。
+func (sc *Script) runStdin(cmds []*Cmd, stdin, home string, owner *Cmd) bool {
+	for _, c := range cmds {
+		if !runsStdinScript(c) {
+			continue
+		}
+		ctx := c.innerScope()
+		ctx.depth = min(c.Depth, maxNestedParse-1) // 套得再深也要看一眼
+		at := len(sc.Cmds)
+		if err := parseInto(sc, stdin, home, ctx); err != nil && sc.ParseErr == nil {
+			sc.ParseErr = err // bash 边读边执行，语法不全也会先跑前面几行
+		}
+		if owner != nil {
+			owner.noteDynamic(sc.Cmds[at:], ctx.depth)
+		}
+		return true // 标准输入只有一份，先读到的那个命令拿走
+	}
+	return false
 }
 
 // addStdin 在脚本里有命令会把标准输入当 shell 脚本执行时，把标准输入也解析进来。
 func (sc *Script) addStdin(stdin, home string) {
-	for _, c := range sc.Cmds {
-		if !runsStdinScript(c) {
-			continue
-		}
+	if sc.runStdin(sc.Cmds, stdin, home, nil) {
 		sc.StdinScript = stdin
-		ctx := scope{depth: c.Depth, foreign: c.Foreign}
-		if c.Name() != "ssh" && !c.Foreign {
-			ctx.local, ctx.dirs = c.local, slices.Clone(c.dirs)
-		}
-		ctx.depth = min(ctx.depth, maxNestedParse-1) // 套得再深也要看一眼
-		if err := parseInto(sc, stdin, home, ctx); err != nil && sc.ParseErr == nil {
-			sc.ParseErr = err // bash 边读边执行，语法不全也会先跑前面几行
-		}
-		return // 标准输入只有一份，先读到的那个命令拿走
 	}
 }
 
@@ -176,6 +224,7 @@ func parseInto(sc *Script, src, home string, ctx scope) error {
 
 	// 只从最外层的管道节点开始展开，避免嵌套管道被重复登记。
 	innerPipes := map[*syntax.BinaryCmd]bool{}
+	piped := map[*syntax.Stmt]string{} // 前一段用管道送来的、能静态确定的标准输入
 	syntax.Walk(file, func(node syntax.Node) bool {
 		if b, ok := node.(*syntax.BinaryCmd); ok && isPipe(b.Op) && !innerPipes[b] {
 			stmts := flattenPipe(b, innerPipes)
@@ -185,6 +234,10 @@ func parseInto(sc *Script, src, home string, ctx scope) error {
 					pl.Cmds = append(pl.Cmds, buildCmd(st, src, ctx, vars))
 				}
 				sc.Pipelines = append(sc.Pipelines, pl)
+				// cat <<EOF | bash 和 bash <<EOF 是一回事。
+				if first := pl.Cmds[0]; first.stdin != "" && first.Name() == "cat" && len(first.Args()) == 0 {
+					piped[stmts[1]] = first.stdin
+				}
 			}
 		}
 		return true
@@ -199,6 +252,9 @@ func parseInto(sc *Script, src, home string, ctx scope) error {
 			c := buildCmd(st, src, ctx, vars)
 			if len(c.Argv) == 0 && len(c.Redirects) == 0 {
 				return true
+			}
+			if c.stdin == "" {
+				c.stdin = piped[st]
 			}
 			sc.addCmd(c, home)
 			ctx.chdir(c)
@@ -245,7 +301,7 @@ func flattenPipe(b *syntax.BinaryCmd, inner map[*syntax.BinaryCmd]bool) []*synta
 
 func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 	c := &Cmd{Depth: ctx.depth, Foreign: ctx.foreign, Text: nodeText(st, src),
-		local: ctx.local, dirs: slices.Clone(ctx.dirs)}
+		local: ctx.local, dirs: slices.Clone(ctx.dirs), unknown: map[string]bool{}}
 	if ce, ok := st.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range ce.Assigns {
 			if a.Name != nil {
@@ -257,6 +313,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 			if !ok {
 				// 展开结果太多或看不准，按"整个词都看不出来"处理。
 				c.Argv = append(c.Argv, "${"+nodeText(w, src)+"}")
+				c.embeds = append(c.embeds, c.unknownRef(""))
 				c.Unresolved = append(c.Unresolved, true)
 				c.Globs = append(c.Globs, false)
 				continue
@@ -267,6 +324,11 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 					continue // {,rm} -rf 里的空词会被 bash 丢掉，不能占住命令名的位置
 				}
 				c.Argv = append(c.Argv, lit)
+				if ok {
+					c.embeds = append(c.embeds, lit)
+				} else {
+					c.embeds = append(c.embeds, c.scriptText(w.Parts, vars, unescape))
+				}
 				c.Unresolved = append(c.Unresolved, !ok)
 				c.Globs = append(c.Globs, hasGlob(w, lit))
 			}
@@ -277,6 +339,12 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 			continue
 		}
 		lit, ok := wordLiteral(r.Word, vars)
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc:
+			c.stdin = c.heredocText(r, vars)
+		case syntax.WordHdoc:
+			c.stdin = c.scriptText(r.Word.Parts, vars, unescape)
+		}
 		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok, Glob: hasGlob(r.Word, lit)})
 	}
 	return newCmd(c)
@@ -297,12 +365,35 @@ func wordLiteral(w *syntax.Word, vars *varScope) (string, bool) {
 	if w == nil {
 		return "", false
 	}
-	var sb strings.Builder
 	resolved := true
-	for _, part := range w.Parts {
+	s := render(w.Parts, vars, unescape, func(name string) string {
+		resolved = false
+		if name == "" {
+			return "" // 命令替换、进程替换、算术展开等，没有名字可写
+		}
+		return "${" + name + "}"
+	})
+	if vars != nil && vars.home != "" {
+		s = ExpandHome(s, vars.home)
+	}
+	return s, resolved
+}
+
+// render 把一个词的各部分拼成文本。看不出取值的部分由 unknown 给出写法，参数是变量名，
+// 命令替换之类没有名字的是空串。lit 处理没加引号的字面部分里的反斜杠。
+func render(parts []syntax.WordPart, vars *varScope, lit, unknown func(string) string) string {
+	var sb strings.Builder
+	param := func(p *syntax.ParamExp, quoted bool) {
+		if v, ok := vars.param(p, quoted); ok {
+			sb.WriteString(v)
+		} else {
+			sb.WriteString(unknown(paramName(p)))
+		}
+	}
+	for _, part := range parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			sb.WriteString(unescape(p.Value))
+			sb.WriteString(lit(p.Value))
 		case *syntax.SglQuoted:
 			sb.WriteString(p.Value)
 		case *syntax.DblQuoted:
@@ -311,34 +402,47 @@ func wordLiteral(w *syntax.Word, vars *varScope) (string, bool) {
 				case *syntax.Lit:
 					sb.WriteString(unescapeQuoted(q.Value))
 				case *syntax.ParamExp:
-					if v, ok := vars.param(q, true); ok {
-						sb.WriteString(v)
-					} else {
-						resolved = false
-						sb.WriteString("${" + paramName(q) + "}")
-					}
+					param(q, true)
 				default:
-					resolved = false
+					sb.WriteString(unknown(""))
 				}
 			}
 		case *syntax.ParamExp:
-			if v, ok := vars.param(p, false); ok {
-				sb.WriteString(v)
-			} else {
-				resolved = false
-				sb.WriteString("${" + paramName(p) + "}")
-			}
+			param(p, false)
 		default:
-			// 命令替换、进程替换、算术展开等一律视作不可确定。
-			resolved = false
+			sb.WriteString(unknown(""))
 		}
 	}
-	s := sb.String()
-	if vars != nil && vars.home != "" {
-		s = ExpandHome(s, vars.home)
-	}
-	return s, resolved
+	return sb.String()
 }
+
+// scriptText 把一个词还原成交给内层 shell 的脚本文本。未知的部分写成变量引用，脚本照样
+// 能解析，并记进 c.unknown。
+func (c *Cmd) scriptText(parts []syntax.WordPart, vars *varScope, lit func(string) string) string {
+	return render(parts, vars, lit, c.unknownRef)
+}
+
+func (c *Cmd) unknownRef(name string) string {
+	if name == "" {
+		name = unknownOutput
+	}
+	c.unknown[name] = true
+	return "${" + name + "}"
+}
+
+// heredocText 返回此处文档的内容。分隔符没加引号时，里面的变量由外层先展开。
+func (c *Cmd) heredocText(r *syntax.Redirect, vars *varScope) string {
+	if r.Hdoc == nil {
+		return ""
+	}
+	if d := r.Word.Lit(); d == "" || strings.Contains(d, "\\") {
+		return c.scriptText(r.Hdoc.Parts, vars, func(s string) string { return s })
+	}
+	return c.scriptText(r.Hdoc.Parts, vars, heredocEscapes.Replace)
+}
+
+// heredocEscapes 是此处文档里仍有转义作用的几种反斜杠写法。
+var heredocEscapes = strings.NewReplacer("\\\\", "\\", "\\$", "$", "\\`", "`", "\\\n", "")
 
 func paramName(p *syntax.ParamExp) string {
 	if p.Param != nil {
@@ -436,14 +540,14 @@ func baseName(cmd string) string {
 
 // nestedScripts 提取需要递归解析的内层脚本文本。
 func nestedScripts(c *Cmd) []string {
-	argv, unres := c.Effective()
+	argv, _ := c.Effective()
 	if len(c.scripts) > 0 {
 		return c.scripts
 	}
 	// runuser 会被当前缀命令剥掉，-c 要从原始 argv 里找。
 	for i, a := range c.Argv {
 		if in(baseName(a), "su", "runuser") && i <= len(c.Argv)-len(argv) {
-			if script, ok := suScript(c.Argv[i:]); ok {
+			if script, ok := suScript(c.embeds[i:]); ok {
 				return []string{script}
 			}
 		}
@@ -451,6 +555,7 @@ func nestedScripts(c *Cmd) []string {
 	if len(argv) < 2 {
 		return nil
 	}
+	embeds := c.effEmbeds()
 	name := baseName(argv[0])
 	switch name {
 	case "bash", "sh", "zsh", "dash", "ksh", "ash":
@@ -458,8 +563,8 @@ func nestedScripts(c *Cmd) []string {
 			a := argv[i]
 			// -c / -lc / -xc 等组合写法都算。
 			if strings.HasPrefix(a, "-") && strings.Contains(a, "c") && !strings.HasPrefix(a, "--") {
-				if i+1 < len(argv) && !unres[i+1] {
-					return []string{argv[i+1]}
+				if i+1 < len(argv) {
+					return []string{embeds[i+1]}
 				}
 				return nil
 			}
@@ -476,8 +581,11 @@ func nestedScripts(c *Cmd) []string {
 		}
 		i++ // host
 		if i < len(argv) {
-			return []string{strings.Join(argv[i:], " ")}
+			return []string{strings.Join(embeds[i:], " ")}
 		}
 	}
 	return nil
 }
+
+// effEmbeds 是剥掉前缀命令之后的 embeds，与 Effective 的 argv 对齐。
+func (c *Cmd) effEmbeds() []string { return c.embeds[len(c.embeds)-len(c.effArgv):] }

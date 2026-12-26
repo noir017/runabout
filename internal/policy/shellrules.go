@@ -513,6 +513,9 @@ func builtinCmdRules() []cmdRule {
 			reason: "执行内容无法静态确定的动态命令",
 			hint:   "把要执行的命令直接写出来，拦截规则才能真正起作用",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
+				if c.dynamic {
+					return ActionConfirm, "内层脚本里要执行的命令来自取值不明的变量或命令替换: " + c.Text
+				}
 				if !in(c.Name(), "eval", "source", ".") {
 					return ActionAllow, ""
 				}

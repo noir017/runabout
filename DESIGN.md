@@ -73,13 +73,15 @@ RM=rm; $RM -rf /              # 动态命令名
    - 词还原时展开单双引号，`$HOME` 和 `~` 会被真实展开（直接影响"是不是在删家目录"的判定）；
      其他变量与命令替换标记为 unresolved。花括号先展开、反斜杠先还原，和 bash 真正执行的 argv 一致；
      展开结果太多（`{1..100000}`）或写法看不准的，整个词按 unresolved 算。
-   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs`/`busybox` 这类不改变语义的前缀命令。
+   - 剥掉 `sudo`/`doas`/`nohup`/`env`/`timeout`/`nice`/`xargs`/`flock`/`busybox` 这类不改变语义的前缀命令。
      它们各自哪些选项带值，统一写在 `wrappers.go` 的 `wrapperSpecs` 表里，剥的时候连值一起跳过
      （`sudo -u root rm` 里的 `root` 不是命令）；遇到表里没有的选项就说不准命令从哪开始，要求确认
      （`wrapper-unknown-option` 规则）。加一个前缀命令只要在表里加一行。
-   - 递归解析 `bash -c "…"`、`su -c "…"`、`env -S "…"` 和 `ssh host "…"` 里的内层脚本（深度上限 3），
-     一层引号不能当护身符。`docker exec`（含 podman、compose）和 `chroot` 里的命令也照样检查，
-     但那里的路径不是宿主机的，deny 一律降成 confirm。
+   - 递归解析 `bash -c "…"`、`su -c "…"`、`env -S "…"`、`watch "…"`、`ssh host "…"` 和 `bash <<EOF`
+     里的内层脚本（深度上限 3），一层引号不能当护身符。里面夹着外层不知道取值的变量时，那一处写成变量
+     引用，其余照样检查；连命令名都来自这种变量（`bash -c "$CMD"`）的才要求确认。`docker exec`、
+     `docker run`（含 podman、compose）和 `chroot` 里的命令也照样检查，但那里的路径不是宿主机的，
+     deny 一律降成 confirm。
    - 管道单独建视图，供"下载后直接喂给解释器"这类跨命令规则使用。
 2. **风险分级**（`risk.go`）：`classifyPath` 把路径映射到 allow/confirm/deny。
    阶梯是：根目录、家目录、`/etc` `/usr` `/boot` 等关键目录 → deny；关键目录的子目录、
@@ -114,7 +116,9 @@ e2e 测试里专门验了这一条。只绑命令不够：`rm -rf "$DIR"/` 换�
   bash 解码结果为准；这是 shell 规则的已知边界。query 直接拒绝这类词。
 - 凭据判定看不到运行时才有的路径：`cat "$f"`、`xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
   远端的软链接，以及 `tar c ~`、`grep -r x ~` 这种从更上层目录扫下来的。
-- 只剥 `wrapperSpecs` 表里的前缀命令：`flock`、`watch`、`nsenter`、`systemd-run`、`docker run` 之类后面跟的命令看不到。
+- 只剥 `wrapperSpecs` 表里的前缀命令：`nsenter`、`systemd-run`、`kubectl exec` 之类后面跟的命令看不到。
+- `docker run -v /etc:/data … rm -rf /data` 按容器里的路径判定，不会换算成挂进去的宿主机目录。
+- 喂给 shell 的脚本只认写在命令里的：`-c`、`<<EOF`、`<<<`、`cat <<EOF |`。`echo … | bash`、`bash < 文件` 看不到。
 - 拿到 shell 的人可以写个脚本文件再执行，脚本内容不过规则。这不是漏洞而是设计：
   shell 按需求就是完整权限，拦截层的目标是**挡住误操作和顺手的灾难**，
   不是防御一个存心搞破坏的对手。真要防后者，需要的是容器隔离和只读挂载，不是命令过滤。
@@ -227,7 +231,7 @@ OpenAI 兼容的 `/chat/completions` 接口：启用后 `read` 除了 image 块�
 路径是软链时，改内容落在它指向的文件上，删除和改名只动链接本身；本机黑名单对两者都查。
 
 失败信息刻意写得可操作：上下文找不到时打印期望匹配的前 5 行，并明确让模型"先 read 确认再重试"。
-对已存在的文件用 `Add File` 会提示改用 `Update File` 或 `write`。这些都有测试守着。
+对已存在的文件用 `Add File` 会提示改用 `Update File`，或先 `Delete File` 再新建。这些都有测试守着。
 
 ### 参数名写错要报错
 
@@ -245,7 +249,7 @@ apply_patch 保留给多处、多文件、重命名、删除这些需要一起�
 - 先按原文精确找；找不到再按整行套用和 apply_patch 相同的放宽规则（`lineMatchers`），并在结果里提示。
   old_string 首行不带缩进时，新文本首行沿用文件那行的缩进——精确匹配时缩进本来就留着，放宽时也不该吃掉。
 - 匹配到多处而没设 `replace_all` 直接报错并列出行号，不猜改哪一处。
-- 文件是 CRLF 时把模型给的 `\n` 换成 `\r\n` 再匹配、写入。
+- 文件里有 CRLF 时 `\n` 和 `\r\n` 两种写法都匹配，写入跟着改动处那一行的换行符，混着用的文件也不会改乱。
 - 成功后回显改动附近的新内容（带行号，过长只留头尾），模型不用再 read 一次就能核对缩进。
 - `old_string` 留空表示新建文件（两家 CLI 都是这个约定），文件已存在时拒绝。
 
