@@ -2,6 +2,7 @@ package policy
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -75,6 +76,8 @@ var suSpec = optSpec{flags: "flmpPhV", values: "cgGsuw", dash: true,
 
 // sshSpec 是 ssh 的选项，1 和 2 是早年的协议版本。
 var sshSpec = optSpec{flags: "1246AaCfGgKkMNnqsTtVvXxYy", values: "BbcDEeFIiJLlmOoPpQRSWw"}
+
+var sshpassSpec = optSpec{flags: "evVh", values: "fdpP"}
 
 // 容器和 chroot 里的命令：先跳过这些选项，才轮到容器名（新根目录）和真正的命令。
 var (
@@ -225,8 +228,53 @@ func (c *Cmd) peel() {
 	c.effArgv, c.effUnres, c.effGlobs = c.Argv[at:], c.Unresolved[at:], c.Globs[at:]
 }
 
-// innerCmd 取出 docker exec、docker run、chroot 之类要执行的内层命令，没有就返回 nil。
-func (c *Cmd) innerCmd() *Cmd {
+// innerCmds 取出 c 直接拉起的内层命令：find -exec 后面的、sshpass 后面的、容器和 chroot 里的。
+func (c *Cmd) innerCmds() []*Cmd {
+	argv, _ := c.Effective()
+	switch c.Name() {
+	case "find":
+		var out []*Cmd
+		for i := 1; i < len(argv); i++ {
+			if !isFindExec(argv[i]) {
+				continue
+			}
+			from := i + 1
+			for i = from; i < len(argv) && argv[i] != ";" && (argv[i] != "+" || argv[i-1] != "{}"); i++ {
+			}
+			if from < i {
+				out = append(out, c.sub(from, i))
+			}
+		}
+		return out
+	case "sshpass":
+		if r := sshpassSpec.skip(argv); r.next < len(argv) {
+			return []*Cmd{c.sub(r.next, len(argv))}
+		}
+	default:
+		if inner := c.containerCmd(); inner != nil {
+			return []*Cmd{inner}
+		}
+	}
+	return nil
+}
+
+func isFindExec(a string) bool { return in(a, "-exec", "-execdir", "-ok", "-okdir") }
+
+// sub 用 c 剥掉前缀命令之后的第 from 到 to 个词（不含 to）建一条内层命令，在同一台机器上执行。
+func (c *Cmd) sub(from, to int) *Cmd {
+	k := &Cmd{
+		Argv:       slices.Clone(c.effArgv[from:to]),
+		Unresolved: slices.Clone(c.effUnres[from:to]),
+		Globs:      slices.Clone(c.effGlobs[from:to]),
+		embeds:     slices.Clone(c.effEmbeds()[from:to]),
+		unknown:    c.unknown, Depth: c.Depth + 1, Foreign: c.Foreign, local: c.local, dirs: c.dirs,
+	}
+	k.Text = strings.Join(k.Argv, " ")
+	return newCmd(k)
+}
+
+// containerCmd 取出 docker exec、docker run、chroot 之类要执行的内层命令，没有就返回 nil。
+func (c *Cmd) containerCmd() *Cmd {
 	argv, unres := c.Effective()
 	if len(argv) < 2 {
 		return nil

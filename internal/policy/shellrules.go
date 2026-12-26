@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -406,17 +407,9 @@ func builtinCmdRules() []cmdRule {
 					return ActionAllow, ""
 				}
 				args := c.Args()
-				destructive := false
-				for i, a := range args {
-					if a == "-delete" {
-						destructive = true
-					}
-					if (a == "-exec" || a == "-execdir" || a == "-ok") && i+1 < len(args) &&
-						in(baseName(args[i+1]), "rm", "shred", "unlink", "truncate", "dd") {
-						destructive = true
-					}
-				}
-				if !destructive {
+				if !c.HasArg("-delete") && !slices.ContainsFunc(c.innerCmds(), func(k *Cmd) bool {
+					return k.runs(g.home, "rm", "shred", "unlink", "truncate", "dd")
+				}) {
 					return ActionAllow, ""
 				}
 				// 有 -name / -mtime 之类收窄条件时，命中范围可控，只有搜索根本身

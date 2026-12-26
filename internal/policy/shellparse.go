@@ -146,7 +146,7 @@ func (s *scope) chdir(c *Cmd) {
 func (sc *Script) addCmd(c *Cmd, home string) {
 	sc.Cmds = append(sc.Cmds, c)
 	if c.Depth >= maxNestedParse {
-		c.tooDeep = len(nestedScripts(c)) > 0 || c.innerCmd() != nil || c.stdin != "" && runsStdinScript(c)
+		c.tooDeep = len(nestedScripts(c)) > 0 || len(c.innerCmds()) > 0 || c.stdin != "" && runsStdinScript(c)
 		return
 	}
 	from := len(sc.Cmds)
@@ -155,12 +155,19 @@ func (sc *Script) addCmd(c *Cmd, home string) {
 		parseInto(sc, nested, home, c.innerScope())
 		c.noteDynamic(sc.Cmds[at:], c.Depth+1)
 	}
-	if inner := c.innerCmd(); inner != nil {
+	for _, inner := range c.innerCmds() {
 		sc.addCmd(inner, home)
 	}
 	if c.stdin != "" {
 		sc.runStdin(append([]*Cmd{c}, sc.Cmds[from:]...), c.stdin, home, c)
 	}
+}
+
+// runs 报告 c 自己、或它里面的脚本和内层命令，有没有用到 names 里的命令。
+func (c *Cmd) runs(home string, names ...string) bool {
+	sc := &Script{}
+	sc.addCmd(c, home)
+	return slices.ContainsFunc(sc.Cmds, func(k *Cmd) bool { return in(k.Name(), names...) })
 }
 
 // innerScope 是 c 所执行的内层脚本的环境：ssh 和容器里的不是这台机器。

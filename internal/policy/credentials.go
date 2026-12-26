@@ -276,7 +276,7 @@ func readsTree(c *Cmd, name string) bool {
 func findUse(c *Cmd) contentUse {
 	args := c.Args()
 	for i, a := range args {
-		if !in(a, "-exec", "-execdir", "-ok", "-okdir") || i+1 >= len(args) {
+		if !isFindExec(a) || i+1 >= len(args) {
 			continue
 		}
 		if use := contentUses[baseName(args[i+1])]; use == useReads || use == useUnknown {
