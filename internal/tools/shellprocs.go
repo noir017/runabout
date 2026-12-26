@@ -179,14 +179,12 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 			fmt.Fprintf(&sb, "错误: %v\n", runErr)
 		}
 	}
-	spill := p.out.SpillInfo()
-	if spill.Path != "" && !complete {
-		localTarget := ""
-		if remote && t.d.localUsableFor(cc.Principal) {
-			localTarget = t.d.fleetOrLocal().LocalName()
-		}
-		sb.WriteString(t.d.spillNotice("", spill, localTarget, running))
-		sb.WriteByte('\n')
+	var spill fleet.SpillInfo
+	if t.d.localUsableFor(cc.Principal) {
+		spill = p.out.SpillInfo()
+	}
+	if n := t.d.spillNotice(cc.Principal, "", spill, remote, running); n != "" && !complete {
+		sb.WriteString(n + "\n")
 	}
 	sb.WriteString("\n")
 	sb.WriteString(section("output", out))

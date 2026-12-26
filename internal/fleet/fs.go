@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -59,6 +60,9 @@ type FS interface {
 	// ReadHead 只读文件开头 n 字节，用来嗅探图片 magic，避免为判断类型
 	// 把整个大文件拉回来。
 	ReadHead(ctx context.Context, path string, n int) ([]byte, error)
+	// ReadLines 从第 from 行（1 起）开始读最多 n 行，边读边找，不受文件总大小限制。
+	// 累计超过 maxBytes 就停，最后一行可能不完整。
+	ReadLines(ctx context.Context, path string, from, n, maxBytes int) ([]byte, error)
 
 	// 下面三个写入都是"整份写成，或者原样不动"；说不准时返回 *UncertainError。
 	// old 是先前读到的内容，动手前再核对一次，对不上返回 ErrConflict。
@@ -153,20 +157,59 @@ func (LocalFS) ReadHead(_ context.Context, path string, n int) ([]byte, error) {
 	return readRegular(path, n)
 }
 
-// readRegular 读普通文件的开头最多 n 字节。打开之后再确认一次类型：看状态之后它可能被换成了
-// 管道，而管道在 open 时就会卡住，所以用非阻塞方式打开（对普通文件没有影响）。
-func readRegular(path string, n int) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+func (LocalFS) ReadLines(ctx context.Context, path string, from, n, maxBytes int) ([]byte, error) {
+	f, err := openRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil {
-		return nil, err
-	} else if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s 不是普通文件", path)
+	r := bufio.NewReaderSize(f, 64<<10)
+	var out []byte
+	for line := 1; line < from+n && len(out) < maxBytes; {
+		chunk, err := r.ReadSlice('\n') // 行再长也只占一个缓冲区
+		if line >= from {
+			out = append(out, chunk...)
+		}
+		if err == nil {
+			line++
+		} else if errors.Is(err, io.EOF) {
+			break
+		} else if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
+	return out[:min(len(out), maxBytes)], nil
+}
+
+// readRegular 读普通文件的开头最多 n 字节。
+func readRegular(path string, n int) ([]byte, error) {
+	f, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, int64(n)))
+}
+
+// openRegular 打开普通文件。打开之后再确认一次类型：看状态之后它可能被换成了
+// 管道，而管道在 open 时就会卡住，所以用非阻塞方式打开（对普通文件没有影响）。
+func openRegular(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = fmt.Errorf("%s 不是普通文件", path)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (LocalFS) MkdirAll(_ context.Context, path string) error { return os.MkdirAll(path, 0o755) }
@@ -306,6 +349,18 @@ func (r *RemoteFS) ReadHead(ctx context.Context, path string, n int) ([]byte, er
 		return nil, nil
 	}
 	res, err := r.runBinary(ctx, fmt.Sprintf("head -c %d -- %s", n, QuotePath(path)), "", n)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, commandError(res)
+	}
+	return []byte(res.Stdout), nil
+}
+
+func (r *RemoteFS) ReadLines(ctx context.Context, path string, from, n, maxBytes int) ([]byte, error) {
+	script := fmt.Sprintf(`exec < "$1" || exit 1; tail -n +%d | head -n %d | head -c %d`, from, n, maxBytes)
+	res, err := r.runBinary(ctx, shScript(script, QuotePath(path)), "", maxBytes)
 	if err != nil {
 		return nil, err
 	}

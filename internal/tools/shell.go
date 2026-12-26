@@ -77,7 +77,7 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
   confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
 	  token 一次性、限时，且只对签发它的那次调用有效：命令、workdir、target、env、stdin 都要原样不变。`,
-			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc()),
+			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc(p)),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
 			"workdir":           strProp("工作目录，默认 " + workdirDoc),
@@ -129,9 +129,9 @@ func (t *shellTool) timeoutDoc() string {
 }
 
 // outputLimitDoc 是工具说明里关于输出上限与超限落盘的一条。
-func (t *shellTool) outputLimitDoc() string {
+func (t *shellTool) outputLimitDoc(p mcp.Principal) string {
 	cfg := t.d.Cfg.Tools.Shell
-	if cfg.MaxSpillBytes <= 0 {
+	if cfg.MaxSpillBytes <= 0 || !t.d.localUsableFor(p) {
 		return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节会保留头尾、省略中间。", cfg.MaxOutputBytes)
 	}
 	keep := "只保留头尾"
@@ -320,7 +320,7 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		Stdin:          a.Stdin,
 		MaxOutputBytes: cfg.MaxOutputBytes,
 		PreviewBytes:   t.d.previewBytes(cc.Principal, target.remote),
-		Spill:          t.d.spillConfig("shell"),
+		Spill:          t.d.spillConfig(cc.Principal, "shell"),
 	}
 	started := time.Now()
 	var (
@@ -402,12 +402,11 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 			"要看后续输出、或要能结束它们，请改用 run_in_background=true，或把输出重定向到文件。不需要重跑这条命令。")
 	}
 	if res.Truncated {
-		localTarget := t.d.spillReadTarget(cc.Principal, target)
 		var notices []string
-		if n := t.d.spillNotice("stdout", res.StdoutSpill, localTarget, false); n != "" {
+		if n := t.d.spillNotice(cc.Principal, "stdout", res.StdoutSpill, target.remote, false); n != "" {
 			notices = append(notices, n)
 		}
-		if n := t.d.spillNotice("stderr", res.StderrSpill, localTarget, false); n != "" {
+		if n := t.d.spillNotice(cc.Principal, "stderr", res.StderrSpill, target.remote, false); n != "" {
 			notices = append(notices, n)
 		}
 		if len(notices) == 0 {
@@ -495,7 +494,7 @@ func (t *shellTool) runBackground(cc *mcp.CallContext, a shellArgs, target targe
 		Env:            a.Env,
 		Stdin:          a.Stdin,
 		MaxOutputBytes: t.d.Cfg.Tools.Shell.MaxOutputBytes,
-		Spill:          t.d.spillConfig("shell"),
+		Spill:          t.d.spillConfig(cc.Principal, "shell"),
 		MergeStderr:    true,
 	})
 	if err != nil {
@@ -564,9 +563,8 @@ func (t *shellTool) handedOffResult(principal mcp.Principal, p *Proc, shown stri
 	fmt.Fprintf(&sb, "进程 id: %s\nPID: %d\n工作目录: %s\n\n", p.ID, p.proc.Pid(), workdir)
 	sb.WriteString("已转后台，用 shell_output 取后续输出（only_new=true 只看新增），用 shell_kill 结束。\n")
 	spill := p.out.SpillInfo()
-	if spill.Path != "" {
-		sb.WriteString(t.d.spillNotice("", spill, t.d.spillReadTarget(principal, target), p.Running()))
-		sb.WriteByte('\n')
+	if n := t.d.spillNotice(principal, "", spill, target.remote, p.Running()); n != "" {
+		sb.WriteString(n + "\n")
 	}
 	sb.WriteByte('\n')
 	sb.WriteString(section("output（截至目前，stdout 与 stderr 按时间合并）", shown))

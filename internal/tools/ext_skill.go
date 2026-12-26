@@ -102,7 +102,7 @@ func (t *skillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		return mcp.ToolError("%sskill %s 失败：%s", label(target), a.Action, msg), nil
 	}
 	if res.Truncated {
-		if n := t.d.spillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
+		if n := t.d.spillNotice(cc.Principal, "", res.StdoutSpill, target.remote, false); n != "" {
 			out += "\n\n" + n
 		} else {
 			out += "\n\n⚠️ 输出过长，已省略中间部分"

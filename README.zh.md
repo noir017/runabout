@@ -57,7 +57,7 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 
 这种拆分是有意设计的：
 
-- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），只返回头尾共 `tools.shell.preview_bytes`（默认 8000 字节）的预览和文件路径，其余用 `read` / `search` 查；没能落盘时头尾仍给足 `max_output_bytes`。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
+- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），只返回头尾共 `tools.shell.preview_bytes`（默认 8000 字节）的预览和文件路径，其余用 `read` / `search` 查；没能落盘，或凭据用不了本机、读不到落盘文件（例如纯远端网关）而不落盘时，头尾仍给足 `max_output_bytes`。落盘文件再大也能用 `read` 带 `offset`/`limit` 分段读，任务还在跑时不会被清理。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
 - `shell_output` + `shell_kill` 补全长任务的生命周期管理；`shell_output` 带 `only_new=true` 与 `wait_ms` 时，一旦有新输出（短暂稳定后）就会提前返回，不必等满整个等待时间。两者都只看得到凭据有权访问的机器上的任务（`allowed_targets`）。对远端机器，`shell_kill`、超时和客户端断开都会到那台机器上终止命令，不只是断开 ssh；没能确认时会写明可能还在运行，并给出远端进程号。超时前一直没连上的命令按"没有执行"返回，不转成后台任务。
 - `read` + `edit` / `apply_patch` 提供比无限制写文件更安全的编辑流程：`edit` 贴合多数非 OpenAI 模型的训练格式，`apply_patch` 覆盖多处、多文件、重命名和删除的原子改动。
 - `search` + `glob` 提供代码库导航，无需额外增加目录列举工具。

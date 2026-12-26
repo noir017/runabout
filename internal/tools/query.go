@@ -47,7 +47,7 @@ func (t *queryTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 只接受明确只读的命令：ls、cat、head、tail、grep、rg、find、df、du、free、ps、uptime、ss、ip、journalctl、systemctl status、docker ps 等；支持管道。
 	- 写重定向、命令替换、修改状态的命令一律拒绝；需要时改用 shell。
 	- 默认工作目录：%s；默认超时 %s。
-	- %s`, targetDoc, t.d.workdirDocFor(p), cfg.DefaultTimeout, (&shellTool{d: t.d}).outputLimitDoc()),
+	- %s`, targetDoc, t.d.workdirDocFor(p), cfg.DefaultTimeout, (&shellTool{d: t.d}).outputLimitDoc(p)),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":    strProp("要执行的只读命令，支持管道"),
 			"workdir":    strProp("工作目录，默认 " + t.d.workdirDocFor(p)),

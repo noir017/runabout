@@ -131,6 +131,8 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 			return mcp.ToolError("%s图片 %s 有 %s，超过原始大小上限 %s；请先用 shell 里的图像工具缩小后再读",
 				label(target), abs, humanBytes(st.Size), humanBytes(int64(fs.MaxImageSourceBytes))), nil
 		}
+	} else if st.Size > int64(fs.MaxReadBytes) && (a.Offset > 0 || a.Limit > 0) {
+		return t.readPart(cc, target, fsys, abs, st.Size, a), nil
 	} else if st.Size > int64(fs.MaxReadBytes) {
 		return mcp.ToolError("%s文件 %s 有 %s，超过单次读取上限 %s；请用 offset/limit 分段读，"+
 			"或用 shell 里的 sed -n / rg 定位后再读",
@@ -162,7 +164,7 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		limit = fs.DefaultLines
 	}
 
-	text, meta := formatLines(string(data), offset, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
+	text, meta := formatLines(string(data), 0, offset, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
 	meta["path"] = abs
 	meta["size_bytes"] = st.Size
 	if target.labeled {
@@ -185,9 +187,54 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	return mcp.Text(header.String() + "\n\n" + text).WithStructured(meta), nil
 }
 
-// formatLines 按行切片并可选加行号。累计超过 maxBytes（<= 0 不限）就停在上一个整行，
+// readPart 分段读超过 max_read_bytes 的文件：只取要的那几行，不把整个文件读进来。
+func (t *readTool) readPart(cc *mcp.CallContext, target targetInfo, fsys fleet.FS, abs string, size int64, a readArgs) *mcp.CallToolResult {
+	fs := t.d.Cfg.Tools.FS
+	offset, limit := max(a.Offset, 1), a.Limit
+	if limit <= 0 {
+		limit = fs.DefaultLines
+	}
+	// 多要一行，用来判断后面还有没有。
+	data, err := fsys.ReadLines(cc.Ctx, abs, offset, limit+1, fs.MaxReadBytes)
+	switch {
+	case isConnectError(err):
+		return mcp.ToolError("%s", targetError(target.name, err))
+	case err != nil:
+		return mcp.ToolError("%s读取 %s 失败：%v", label(target), abs, err)
+	case len(data) == 0:
+		return mcp.ToolError("%s%s（%s）没有第 %d 行，文件没有这么长", label(target), abs, humanBytes(size), offset)
+	case isBinary(data):
+		return mcp.ToolError("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
+			label(target), abs, humanBytes(size), abs, abs)
+	}
+	capped := len(data) >= fs.MaxReadBytes
+	if i := bytes.LastIndexByte(data, '\n'); capped && i >= 0 {
+		data = data[:i+1] // 最后一行没取全，留给下一段
+	}
+	text, meta := formatLines(string(data), offset-1, 1, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
+	more := meta["truncated_lines"] == true || capped
+	meta["truncated_lines"] = more
+	meta["path"], meta["size_bytes"] = abs, size
+	if target.labeled {
+		meta["target"] = target.name
+	}
+	header := fmt.Sprintf("%s%s（%s）\n显示第 %v-%v 行", label(target), abs, humanBytes(size), meta["start_line"], meta["end_line"])
+	if more {
+		delete(meta, "total_lines") // 没读到末尾，不知道一共多少行
+		if meta["byte_limited"] == true {
+			header += fmt.Sprintf("（单次最多返回约 %d 字节）", fs.MaxOutputBytes)
+		}
+		header += fmt.Sprintf("；还有内容未显示，可继续用 offset=%v 读取", meta["next_offset"])
+	} else {
+		header += "，已到文件末尾"
+	}
+	return mcp.Text(header + "\n\n" + text).WithStructured(meta)
+}
+
+// formatLines 按行切片并可选加行号。content 前面还有 skipped 行没包含在内，行号从那之后算起；
+// offset 是相对 content 的。累计超过 maxBytes（<= 0 不限）就停在上一个整行，
 // 至少返回一行，保证按 next_offset 续读总能往前走。
-func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw bool) (string, map[string]any) {
+func formatLines(content string, skipped, offset, limit, maxLineChars, maxBytes int, raw bool) (string, map[string]any) {
 	lines := strings.Split(content, "\n")
 	// 末尾换行会产生一个空元素，不算作一行。
 	if n := len(lines); n > 0 && lines[n-1] == "" {
@@ -211,7 +258,7 @@ func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw 
 			ln = truncate(ln, maxLineChars) + fmt.Sprintf("[本行共 %d 字符，已截断]", len(ln))
 		}
 		if !raw {
-			ln = fmt.Sprintf("%6d\t%s", start+i+1, ln)
+			ln = fmt.Sprintf("%6d\t%s", skipped+start+i+1, ln)
 		}
 		if maxBytes > 0 && i > 0 && sb.Len()+len(ln)+1 > maxBytes {
 			end = start + i
@@ -222,11 +269,11 @@ func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw 
 		sb.WriteString("\n")
 	}
 	meta := map[string]any{
-		"total_lines":     total,
-		"start_line":      start + 1,
-		"end_line":        end,
+		"total_lines":     skipped + total,
+		"start_line":      skipped + start + 1,
+		"end_line":        skipped + end,
 		"truncated_lines": end < total,
-		"next_offset":     end + 1,
+		"next_offset":     skipped + end + 1,
 	}
 	if byteLimited {
 		meta["byte_limited"] = true
