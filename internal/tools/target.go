@@ -337,7 +337,7 @@ func (d *Deps) remoteWorkdir(t targetInfo) string {
 }
 
 // resolveReadPath / resolveWritePath 统一本机与远端的路径解析：
-// 本机照旧解析软链接，远端只做字面清理与黑名单匹配。
+// 本机照旧解析软链接，远端先做字面清理与黑名单匹配，看过状态后再由 checkRealPath 按真实位置查。
 func resolveReadPath(d *Deps, t targetInfo, guard *policy.PathGuard, p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", fmt.Errorf("路径不能为空")
@@ -356,6 +356,20 @@ func resolveWritePath(d *Deps, t targetInfo, guard *policy.PathGuard, p string) 
 		return resolveRemotePath(d, t, guard, p, true)
 	}
 	return guard.CheckWrite(p)
+}
+
+// checkRealPath 拿 Stat 查到的真实位置再比一次黑名单。远端的软链、~ 和相对路径只有到了那边才知道
+// 落在哪，只看写法挡不住 notes.txt -> ~/.ssh/id_rsa。本机在 resolve*Path 里已经解开过。
+func checkRealPath(t targetInfo, guard *policy.PathGuard, st fleet.FileInfo, write bool) error {
+	if !t.remote || st.RealPath == "" {
+		return nil
+	}
+	check := guard.CheckReadLiteral
+	if write {
+		check = guard.CheckWriteLiteral
+	}
+	_, err := check(st.RealPath)
+	return err
 }
 
 // resolveEntryPath 返回 p 这个名字本身的路径：上级目录解开软链，最后一级保留原样。

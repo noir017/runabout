@@ -650,6 +650,7 @@ func (t *searchTool) remoteSearchScript(a searchArgs, root string, max int) stri
 	fmt.Fprintf(&b, "root=%s\n", rootArg)
 	b.WriteString(`if [ -d "$root" ]; then cd -- "$root" && root=$(pwd -P)
 elif [ -e "$root" ]; then dir=${root%/*}; cd -- "${dir:-/}" && dir=$(pwd -P) && root=${dir%/}/${root##*/}
+	[ ! -L "$root" ] || root=$(readlink -f -- "$root" 2>/dev/null || printf %s "$root")
 fi
 `)
 	b.WriteString("printf 'root=%s\\n' \"$root\" >&2\n")

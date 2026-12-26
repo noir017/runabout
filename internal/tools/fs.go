@@ -100,6 +100,10 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return mcp.ToolError("%s", err.Error()), nil
 	}
 	st, err := fsys.Stat(cc.Ctx, abs)
+	if denied := checkRealPath(target, guard, st, false); denied != nil {
+		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "read", auditTarget(target), "denied", "path-deny", a.Path, "", denied.Error())
+		return mcp.ToolError("%s", denied.Error()), nil
+	}
 	if err != nil {
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil

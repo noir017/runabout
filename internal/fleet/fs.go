@@ -41,7 +41,7 @@ func (e *RefusedError) Error() string { return e.Reason }
 // FileInfo 是 Stat 的最小信息集，本机与远端保持一致。
 type FileInfo struct {
 	// RealPath 是解开软链后的路径，同一个文件的不同写法得到同一个值；
-	// 远端没有 readlink、解不开软链时为空。
+	// 远端没有 readlink、解不开软链时为空。远端的文件不存在时也给出它会落在哪。
 	RealPath string
 	Size     int64 // 软链按指向的文件算
 	IsDir    bool
@@ -53,7 +53,7 @@ type FileInfo struct {
 
 // FS 是文件工具的操作面。远端实现经 Runner 执行 stat/cat 等命令。
 type FS interface {
-	// Stat 只在明确不存在时返回 os.ErrNotExist；没有权限看、连不上都是别的错误。
+	// Stat 只在明确不存在时返回 os.ErrNotExist（远端此时仍填 RealPath）；没有权限看、连不上都是别的错误。
 	// 悬空的软链算存在，见 Special。
 	Stat(ctx context.Context, path string) (FileInfo, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
@@ -269,7 +269,8 @@ func (r *RemoteFS) runMode(ctx context.Context, command string, stdin string, ma
 }
 
 // statScript 输出 $1 的种类、是不是软链、大小，第二行是解开软链后的路径。
-// 只用 [ 和 ls：OpenWrt 的 busybox 默认不带 stat。退出码 90 表示明确不存在。
+// 只用 [ 和 ls：OpenWrt 的 busybox 默认不带 stat。退出码 90 表示明确不存在，此时只输出一行：
+// 把已有的上级目录解开软链之后，这个路径会落在哪。
 const statScript = `p=$1
 if [ ! -e "$p" ] && [ ! -L "$p" ]; then
 	up=$p
@@ -280,6 +281,7 @@ if [ ! -e "$p" ] && [ ! -L "$p" ]; then
 		esac
 	done
 	if [ -d "$up" ] && [ ! -x "$up" ]; then echo "没有进入目录 $up 的权限" >&2; exit 93; fi
+	real=$(cd -P -- "$up" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$real" "${p#"$up"}"
 	exit 90
 fi
 link=-; [ ! -L "$p" ] || link=link
@@ -306,7 +308,11 @@ func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 	switch res.ExitCode {
 	case 0:
 	case 90:
-		return FileInfo{}, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+		var info FileInfo
+		if real := strings.TrimSuffix(res.Stdout, "\n"); real != "" {
+			info.RealPath = filepath.Clean(real)
+		}
+		return info, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
 	default:
 		return FileInfo{}, commandError(res)
 	}

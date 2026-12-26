@@ -240,14 +240,21 @@ func (t *applyPatchTool) locate(cc *mcp.CallContext, target targetInfo, fsys fle
 			}
 			entry = abs // 只改内容，动的是软链指向的文件，那个已经查过
 		}
-		return openPatchPath(cc.Ctx, fsys, files, entry)
+		st, err := fsys.Stat(cc.Ctx, entry)
+		if denied := checkRealPath(target, guard, st, true); denied != nil {
+			return patchPath{}, denied
+		}
+		return openPatchPath(files, entry, st, err)
+	}
+	audit := func(path string, err error) {
+		var denied *policy.DeniedError
+		if errors.As(err, &denied) {
+			t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "apply_patch", auditTarget(target), "denied", "path-deny", path, "", err.Error())
+		}
 	}
 	var err error
 	if p.src, err = open(p.op.path, p.op.kind == kindDelete || p.op.moveTo != ""); err != nil {
-		var denied *policy.DeniedError
-		if errors.As(err, &denied) {
-			t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "apply_patch", auditTarget(target), "denied", "path-deny", p.op.path, "", err.Error())
-		}
+		audit(p.op.path, err)
 		return err
 	}
 	if p.op.moveTo == "" {
@@ -255,6 +262,7 @@ func (t *applyPatchTool) locate(cc *mcp.CallContext, target targetInfo, fsys fle
 	}
 	dst, err := open(p.op.moveTo, false)
 	if err != nil {
+		audit(p.op.moveTo, err)
 		return err
 	}
 	if dst.name != p.src.name {
@@ -263,8 +271,8 @@ func (t *applyPatchTool) locate(cc *mcp.CallContext, target targetInfo, fsys fle
 	return nil
 }
 
-// openPatchPath 看清 path 现在的状态；补丁里前面已经出现过的文件，返回同一个 patchFile。
-func openPatchPath(ctx context.Context, fsys fleet.FS, files map[string]*patchFile, path string) (patchPath, error) {
+// openPatchPath 按 path 现在的状态（st、err 是 Stat 的结果）登记它；补丁里前面已经出现过的文件，返回同一个 patchFile。
+func openPatchPath(files map[string]*patchFile, path string, st fleet.FileInfo, err error) (patchPath, error) {
 	get := func(f patchFile) *patchFile {
 		if known := files[f.path]; known != nil {
 			return known
@@ -272,7 +280,6 @@ func openPatchPath(ctx context.Context, fsys fleet.FS, files map[string]*patchFi
 		files[f.path] = &f
 		return &f
 	}
-	st, err := fsys.Stat(ctx, path)
 	if errors.Is(err, os.ErrNotExist) {
 		f := get(patchFile{path: path})
 		return patchPath{path, f, f}, nil

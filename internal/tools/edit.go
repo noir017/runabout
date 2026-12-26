@@ -76,6 +76,10 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if res := stoppedUntouched(cc, target); res != nil {
 		return res, nil
 	}
+	if denied := checkRealPath(target, guard, st, true); denied != nil {
+		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "edit", auditTarget(target), "denied", "path-deny", a.Path, "", denied.Error())
+		return mcp.ToolError("%s", denied.Error()), nil
+	}
 	if statErr != nil && isConnectError(statErr) {
 		return mcp.ToolError("%s", targetError(target.name, statErr)), nil
 	}
