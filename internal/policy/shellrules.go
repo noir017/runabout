@@ -58,14 +58,20 @@ func builtinCmdRules() []cmdRule {
 			reason: "递归删除高风险路径",
 			hint:   "删除请指向具体子目录，例如 rm -rf ./build 而不是 rm -rf * 或 rm -rf /path",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
-				if c.Name() != "rm" {
-					return ActionAllow, ""
-				}
 				if !c.HasFlag('r', "recursive") && !c.HasFlag('R') {
 					return ActionAllow, ""
 				}
 				targets, unres := c.Targets()
-				act, hit := worstTarget(targets, unres, g.home)
+				if c.effUnres[0] && c.HasFlag('f', "force") {
+					// "$RM" -rf /etc：命令名看不出来，但除了 rm 没有别的会这样写。
+					if act, hit := worstTarget(targets, unres, g.home); act == ActionDeny {
+						return ActionConfirm, "命令名取值不明，看上去是在删除: " + hit
+					}
+				}
+				if c.Name() != "rm" {
+					return ActionAllow, ""
+				}
+				act, hit := g.risk(c, targets, unres)
 				if act == ActionAllow {
 					return ActionAllow, ""
 				}
@@ -74,15 +80,15 @@ func builtinCmdRules() []cmdRule {
 		},
 		{
 			id:     "rm-critical-file",
-			reason: "删除关键系统文件",
+			reason: "删除或清空关键系统文件",
 			hint:   "确认这个文件真的可以没有；系统账号、fstab、sshd_config 之类删掉会导致无法登录",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
-				if !in(c.Name(), "rm", "unlink", "shred") {
+				if !in(c.Name(), "rm", "unlink", "shred", "truncate") {
 					return ActionAllow, ""
 				}
 				targets, _ := c.Targets()
 				for _, t := range targets {
-					if isCriticalFile(t, g.home) {
+					if g.criticalFile(c, t) {
 						return ActionConfirm, "目标文件: " + t
 					}
 				}
@@ -127,13 +133,16 @@ func builtinCmdRules() []cmdRule {
 				if c.Name() != "dd" {
 					return ActionAllow, ""
 				}
-				for _, a := range c.Args() {
-					if !strings.HasPrefix(a, "of=") {
+				for i, a := range c.effArgv {
+					target, ok := strings.CutPrefix(a, "of=")
+					if !ok {
 						continue
 					}
-					target := strings.TrimPrefix(a, "of=")
 					if isBlockDevice(target) {
 						return ActionDeny, "输出设备: " + target
+					}
+					if c.effUnres[i] && (target == "" || riskyUnresolved(target)) {
+						return ActionConfirm, "输出到哪里看不出来: " + c.Text
 					}
 					if act := classifyPath(target, g.home); act != ActionAllow {
 						return ActionConfirm, "输出路径: " + target
@@ -155,7 +164,7 @@ func builtinCmdRules() []cmdRule {
 				if len(targets) > 1 {
 					targets, unres = targets[1:], unres[1:]
 				}
-				act, hit := worstTarget(targets, unres, g.home)
+				act, hit := g.risk(c, targets, unres)
 				if act == ActionAllow {
 					return ActionAllow, ""
 				}
@@ -368,7 +377,7 @@ func builtinCmdRules() []cmdRule {
 				// 源与目标都看，覆盖 /etc 和搬走 /etc 都危险。
 				// 但 cp/rsync/scp 的源只是被读取，变量解析不出来不该成为确认的理由。
 				unres = copySourcesReadOnly(c, unres)
-				act, hit := worstTarget(targets, unres, g.home)
+				act, hit := g.riskIgnoringSubst(c, targets, unres)
 				if act == ActionAllow {
 					return ActionAllow, ""
 				}
@@ -429,6 +438,9 @@ func builtinCmdRules() []cmdRule {
 					root, rootUnres = targets[0], unres[0]
 				}
 				rootRisk := worstOne(root, rootUnres, g.home)
+				if g.systemDir(c, root) != "" {
+					rootRisk = ActionDeny
+				}
 				if narrowed {
 					if rootRisk == ActionDeny {
 						return ActionConfirm, "搜索根: " + root
@@ -542,7 +554,7 @@ func builtinCmdRules() []cmdRule {
 			hint:   "确认 > 右边的目标；写块设备等于抹盘，写 /etc/passwd 会破坏登录",
 			match: func(c *Cmd, g *ShellGuard) (Action, string) {
 				for _, r := range c.Redirects {
-					if !strings.HasPrefix(r.Op, ">") {
+					if !strings.Contains(r.Op, ">") { // > >> >| &> &>> <>
 						continue
 					}
 					if isBlockDevice(r.Target) {
@@ -551,10 +563,10 @@ func builtinCmdRules() []cmdRule {
 					if act, why := g.denied(c, pathWord{r.Target, r.Glob}, false); act != ActionAllow {
 						return act, "重定向写入 " + why
 					}
-					if isCriticalFile(r.Target, g.home) {
+					if g.criticalFile(c, r.Target) {
 						return ActionConfirm, "重定向覆盖 " + r.Target
 					}
-					if strings.HasPrefix(cleanTarget(r.Target, g.home), "/var/log/") && r.Op == ">" {
+					if strings.HasPrefix(cleanTarget(r.Target, g.home), "/var/log/") && in(r.Op, ">", ">|", "&>") {
 						return ActionConfirm, "清空日志 " + r.Target
 					}
 				}
@@ -565,7 +577,7 @@ func builtinCmdRules() []cmdRule {
 						if isBlockDevice(t) {
 							return ActionDeny, "tee 写入块设备 " + t
 						}
-						if isCriticalFile(t, g.home) {
+						if g.criticalFile(c, t) {
 							return ActionConfirm, "tee 覆盖 " + t
 						}
 					}

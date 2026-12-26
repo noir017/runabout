@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -97,6 +98,12 @@ func classifyPath(raw, home string) Action {
 	switch p {
 	case "/", "/*", "/**", "/.", "/./*":
 		return ActionDeny
+	}
+	// ~bob 是别人的整个家目录，~+ 是当前目录。
+	if raw = strings.TrimSpace(raw); strings.HasPrefix(raw, "~") && !strings.Contains(strings.TrimSuffix(p, "/*"), "/") {
+		if home == "" || p != home {
+			return ActionConfirm
+		}
 	}
 	if home != "" {
 		switch p {
@@ -200,4 +207,60 @@ func worstTarget(targets []string, unresolved []bool, home string) (Action, stri
 		}
 	}
 	return act, hit
+}
+
+// risk 评估 c 要改动的一组目标，返回最高的等级和对应目标。整个词都来自命令替换的（$(cat list)），
+// 和 "$DIR" 一样说不准，要求确认。
+func (g *ShellGuard) risk(c *Cmd, targets []string, unresolved []bool) (Action, string) {
+	act, hit := g.riskIgnoringSubst(c, targets, unresolved)
+	for i, t := range targets {
+		if act == ActionAllow && t == "" && unresolved[i] {
+			return ActionConfirm, "取自命令替换的输出，不执行看不出是什么"
+		}
+	}
+	return act, hit
+}
+
+// riskIgnoringSubst 同 risk，但放过整个来自命令替换的词。相对路径还会接上可能的工作目录再看一遍。
+func (g *ShellGuard) riskIgnoringSubst(c *Cmd, targets []string, unresolved []bool) (Action, string) {
+	act, hit := worstTarget(targets, unresolved, g.home)
+	if act != ActionAllow {
+		return act, hit
+	}
+	for _, t := range targets {
+		if p := g.systemDir(c, t); p != "" {
+			return ActionConfirm, t + "（就是 " + p + "）"
+		}
+	}
+	return ActionAllow, ""
+}
+
+// systemDir 在相对路径 t 可能就是某个系统目录、根目录或家目录时返回那个目录：
+// cd / 之后的 etc。只认这些目录本身，它们下面的不算，否则
+// cd /var/www/app && rm -rf node_modules 也要确认。
+func (g *ShellGuard) systemDir(c *Cmd, t string) string {
+	for _, p := range c.inDirs(t) {
+		if classifyPath(p, g.home) == ActionDeny {
+			return p
+		}
+	}
+	return ""
+}
+
+// criticalFile 报告 t 是不是关键系统文件，相对路径按可能的工作目录看。
+func (g *ShellGuard) criticalFile(c *Cmd, t string) bool {
+	return isCriticalFile(t, g.home) ||
+		slices.ContainsFunc(c.inDirs(t), func(p string) bool { return isCriticalFile(p, g.home) })
+}
+
+// inDirs 把相对路径 t 接到命令执行时可能所在的各个目录下；t 不是相对路径时为空。
+func (c *Cmd) inDirs(t string) []string {
+	if t == "" || hasPrefixAny(t, "/", "~", "$") {
+		return nil
+	}
+	out := make([]string, 0, len(c.dirs))
+	for _, d := range c.dirs {
+		out = append(out, d.join(pathWord{text: t}).text)
+	}
+	return out
 }

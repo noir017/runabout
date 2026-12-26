@@ -671,10 +671,9 @@ func (c *Cmd) HasFlag(short rune, long ...string) bool {
 			if eq := strings.IndexByte(name, '='); eq >= 0 {
 				name = name[:eq]
 			}
-			for _, l := range long {
-				if name == l {
-					return true
-				}
+			// GNU 的长选项可以只写开头几个字母：--recurs 就是 --recursive。
+			if name != "" && slices.ContainsFunc(long, func(l string) bool { return strings.HasPrefix(l, name) }) {
+				return true
 			}
 			continue
 		}
