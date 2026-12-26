@@ -208,29 +208,45 @@ type editResult struct {
 // replaceText 先按原文精确替换；找不到时按整行放宽空白再找一次（规则与 apply_patch 相同）。
 // 匹配到多处而没要求 replace_all 时报错，并列出各处行号。
 func replaceText(original, old, repl string, all bool) (editResult, error) {
-	// 模型给的文本总是 \n 换行；文件是 CRLF 时换成文件的写法再匹配和写入。
-	if strings.Contains(original, "\r\n") && !strings.Contains(old, "\r\n") {
-		old, repl = toCRLF(old), toCRLF(repl)
+	// 模型给的文本总是 \n 换行。文件里两种换行混着时，匹配两种都试，写入跟着改动处那一行的。
+	olds := []string{old}
+	if strings.Contains(old, "\n") && !strings.Contains(old, "\r\n") && strings.Contains(original, "\r\n") {
+		olds = append(olds, toCRLF(old))
 	}
-
-	if n := strings.Count(original, old); n > 0 {
-		at := occurrenceLines(original, old)
-		if n > 1 && !all {
-			return editResult{}, fmt.Errorf("old_string 在文件里出现了 %d 次（%s）。"+
-				"请多带几行上下文让它只出现一次，或设 replace_all=true 全部替换", n, lineList(at))
+	keepEOL := strings.Contains(old, "\r\n") || strings.Contains(repl, "\r\n") // 明写了 CRLF 的原样用
+	if hits := findOccurrences(original, olds); len(hits) > 0 {
+		at := make([]int, len(hits))
+		for i, h := range hits {
+			at[i] = strings.Count(original[:h[0]], "\n") + 1
 		}
-		start := at[0]
+		if len(hits) > 1 && !all {
+			return editResult{}, fmt.Errorf("old_string 在文件里出现了 %d 次（%s）。"+
+				"请多带几行上下文让它只出现一次，或设 replace_all=true 全部替换", len(hits), lineList(at))
+		}
+		var sb strings.Builder
+		from := 0
+		for _, h := range hits {
+			sb.WriteString(original[from:h[0]])
+			if !keepEOL && eolAt(original, h[0]) == "\r\n" {
+				sb.WriteString(toCRLF(repl))
+			} else {
+				sb.WriteString(repl)
+			}
+			from = h[1]
+		}
+		sb.WriteString(original[from:])
 		return editResult{
-			content: strings.ReplaceAll(original, old, repl), count: n, lines: at, how: "exact",
-			start: start, end: start + strings.Count(repl, "\n"),
+			content: sb.String(), count: len(hits), lines: at, how: "exact",
+			start: at[0], end: at[0] + strings.Count(repl, "\n"),
 		}, nil
 	}
 
-	fileLines := splitKeepEnding(original)
-	oldLines := splitKeepEnding(old)
+	fileLines := splitFileLines(original)
+	texts := lineTexts(fileLines)
+	oldLines := splitKeepEnding(strings.ReplaceAll(old, "\r\n", "\n"))
 	if slices.ContainsFunc(oldLines, func(l string) bool { return strings.TrimSpace(l) != "" }) {
-		for _, m := range lineMatchers[1:] {
-			starts := findAllBlocks(fileLines, oldLines, m.eq)
+		for _, m := range lineMatchers { // 换行混着时，整行一字不差的也要到这里才对得上
+			starts := findAllBlocks(texts, oldLines, m.eq)
 			if len(starts) == 0 {
 				continue
 			}
@@ -242,30 +258,58 @@ func replaceText(original, old, repl string, all bool) (editResult, error) {
 				return editResult{}, fmt.Errorf("按%s放宽后，old_string 能对上 %d 处（%s）。"+
 					"请多带几行上下文让它只对上一处，或设 replace_all=true 全部替换", m.name, len(starts), lineList(at))
 			}
-			newLines := splitKeepEnding(repl)
+			newLines := splitKeepEnding(strings.ReplaceAll(repl, "\r\n", "\n"))
 			lines := slices.Clone(fileLines)
 			for i := len(starts) - 1; i >= 0; i-- {
 				s := starts[i]
-				nl := newLines
+				nl := make([]fileLine, len(newLines))
+				for k, text := range newLines {
+					nl[k] = fileLine{text: text, eol: fileLines[s].eol}
+				}
 				// old_string 常从缩进之后开始抄（精确匹配时缩进会原样留下）；整行替换时
 				// 若新旧首行都没带缩进，就沿用文件那一行的缩进，别把它吃掉。
-				if len(nl) > 0 && nl[0] != "" && leadingWS(oldLines[0]) == "" && leadingWS(nl[0]) == "" {
-					nl = slices.Clone(nl)
-					nl[0] = leadingWS(fileLines[s]) + nl[0]
+				if len(nl) > 0 && nl[0].text != "" && leadingWS(oldLines[0]) == "" && leadingWS(nl[0].text) == "" {
+					nl[0].text = leadingWS(texts[s]) + nl[0].text
 				}
 				lines = slices.Replace(lines, s, s+len(oldLines), nl...)
 			}
-			content := strings.Join(lines, "\n")
-			if len(lines) > 0 && strings.HasSuffix(original, "\n") {
-				content += "\n"
-			}
 			return editResult{
-				content: content, count: len(starts), lines: at, how: m.name,
+				content: joinFileLines(lines, original), count: len(starts), lines: at, how: m.name,
 				start: at[0], end: at[0] + len(newLines) - 1,
 			}, nil
 		}
 	}
-	return editResult{}, editNotFound(fileLines, oldLines)
+	return editResult{}, editNotFound(texts, oldLines)
+}
+
+// findOccurrences 返回 subs 里任意一个在 s 中的全部位置，从前到后、互不重叠。
+func findOccurrences(s string, subs []string) [][2]int {
+	var out [][2]int
+	for from := 0; ; {
+		best := [2]int{-1, 0}
+		for _, sub := range subs {
+			if i := strings.Index(s[from:], sub); i >= 0 && (best[0] < 0 || from+i < best[0]) {
+				best = [2]int{from + i, from + i + len(sub)}
+			}
+		}
+		if best[0] < 0 {
+			return out
+		}
+		out = append(out, best)
+		from = best[1]
+	}
+}
+
+// eolAt 返回 s 里 pos 所在那一行的换行符；它是没有换行的末行时看上一行。
+func eolAt(s string, pos int) string {
+	i := strings.IndexByte(s[pos:], '\n') + pos
+	if i < pos {
+		i = strings.LastIndexByte(s[:pos], '\n')
+	}
+	if i > 0 && s[i-1] == '\r' {
+		return "\r\n"
+	}
+	return "\n"
 }
 
 // findAllBlocks 返回 expected 在 lines 里所有互不重叠的出现位置（0-based 起始下标）。
@@ -301,22 +345,6 @@ func editNotFound(fileLines, oldLines []string) error {
 	sb.WriteString("\n" + closestContextSnippet(fileLines, oldLines, "", 0))
 	sb.WriteString("\n\n请对照实际内容重新给出 old_string，要一字不差（含缩进）。")
 	return errors.New(sb.String())
-}
-
-// occurrenceLines 返回 sub 在 s 里每次（不重叠）出现的起始行号（1-based）。
-func occurrenceLines(s, sub string) []int {
-	var at []int
-	line, pos := 1, 0
-	for {
-		i := strings.Index(s[pos:], sub)
-		if i < 0 {
-			return at
-		}
-		line += strings.Count(s[pos:pos+i], "\n")
-		at = append(at, line)
-		line += strings.Count(sub, "\n")
-		pos += i + len(sub)
-	}
 }
 
 // lineList 把行号列表写成"第 3、10、22 行"，过长时只列前 10 个。

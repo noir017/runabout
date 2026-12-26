@@ -41,6 +41,7 @@ func TestRemoteFileToolsTimeOut(t *testing.T) {
 	if out, isErr := changeFile(t, stuck, "edit", "web1", f, "one", "1"); !isErr || !strings.Contains(out, "要么还是原样") {
 		t.Errorf("写回时卡住，应说明不确定: %s", out)
 	}
+	stuck.Cfg.Tools.Shell.DefaultTimeout = 30 * time.Second
 	if out, isErr := changeFile(t, stuck, "edit", "web1", f, "two", "2"); isErr {
 		t.Errorf("恢复之后应能接着改: %s", out)
 	}

@@ -424,7 +424,9 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		sb.WriteString("\n")
 		sb.WriteString(section("stderr", res.Stderr))
 	}
-	sb.WriteString(exitHint(res.ExitCode))
+	if !res.TimedOut { // 超时是我们自己结束的，上面说过了
+		sb.WriteString(exitHint(res.ExitCode))
+	}
 
 	meta := map[string]any{
 		"exit_code":   res.ExitCode,
@@ -478,8 +480,11 @@ func lostNote(target string, f fleet.Fate) string {
 // exitHint 是按退出码追加在命令输出末尾的提示，没有可说的返回空串。
 // 127 是 shell 找不到命令：agent 常照搬别的机器上的工具，提醒它换用目标机器已有的。
 func exitHint(code int) string {
-	if code == 127 {
+	switch code {
+	case 127:
 		return "\n\n⚠️ 目标机器上没有这个命令（exit 127），请换用该机器已有的工具。"
+	case 137:
+		return "\n\n⚠️ 命令是被 SIGKILL 杀死的（exit 137）：没有人主动结束它的话，多半是内存不足。"
 	}
 	return ""
 }

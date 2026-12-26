@@ -58,7 +58,7 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 新建较大文件可用 "*** Create File: 路径"（免每行 "+" 前缀，原样写入）；仅允许目标文件不存在时写入，避免误覆盖。
 - @@ 后面可以跟一段就近的代码（如函数签名）帮助定位，也可以留空；留空而上下文能对上好几处时会报错并列出行号，不会猜。
 - 一个 Update File 段落里可以有多个 @@ 块；一个补丁里可以同时改多个文件。
-- 需要重命名：在 Update File 下一行写 *** Move to: 新路径；新路径已有文件时报错。
+- 需要重命名：在 Update File 下一行写 *** Move to: 新路径，内容不变就不用写差异块；新路径已有文件时报错。
 - 路径是软链时，删除和重命名只动链接本身，不动它指向的文件。
 - 改动前建议先 read 目标区域，确保上下文抄得准确。
 - dry_run=true 只校验补丁能不能套上，不实际写盘。
@@ -307,7 +307,7 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 	case kindAdd:
 		if f.exists {
 			return fmt.Errorf("%s 已存在。要改动现有文件请用 Update File 段落；"+
-				"确实要整体覆盖就用 write 工具", abs)
+				"确实要整份重写，先写一段 Delete File 删掉它", abs)
 		}
 		f.exists, f.content, f.from = true, p.op.content, nil
 		p.added = strings.Count(p.op.content, "\n")
@@ -361,7 +361,7 @@ func (t *applyPatchTool) compute(ctx context.Context, fsys fleet.FS, p *plannedO
 		if err := f.load(ctx, fsys); err != nil {
 			return err
 		}
-		if isBinary([]byte(f.content)) {
+		if len(p.op.hunks) > 0 && isBinary([]byte(f.content)) {
 			return fmt.Errorf("%s 是二进制文件，无法用文本补丁修改", abs)
 		}
 		updated, spans, notes, err := applyHunks(f.content, p.op.hunks)

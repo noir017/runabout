@@ -561,10 +561,10 @@ func runProcess(ctx context.Context, spec Spec, cmd *exec.Cmd, out outputs, remo
 	return res, nil
 }
 
+// exitCode 取退出码；被信号杀死的按 shell 的惯例记成 128 加信号编号。
 func exitCode(ee *exec.ExitError) int {
-	code := ee.ExitCode()
-	if code < 0 {
-		return 128
+	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
 	}
-	return code
+	return ee.ExitCode()
 }

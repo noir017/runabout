@@ -151,8 +151,7 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return t.readImage(cc, label(target), abs, mime, data, auditTarget(target), a.ImageURL), nil
 	}
 	if isBinary(data) {
-		return mcp.ToolError("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
-			label(target), abs, humanBytes(st.Size), abs, abs), nil
+		return mcp.ToolError("%s", binaryNote(target, abs, st.Size, data)), nil
 	}
 
 	offset := a.Offset
@@ -204,8 +203,7 @@ func (t *readTool) readPart(cc *mcp.CallContext, target targetInfo, fsys fleet.F
 	case len(data) == 0:
 		return mcp.ToolError("%s%s（%s）没有第 %d 行，文件没有这么长", label(target), abs, humanBytes(size), offset)
 	case isBinary(data):
-		return mcp.ToolError("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
-			label(target), abs, humanBytes(size), abs, abs)
+		return mcp.ToolError("%s", binaryNote(target, abs, size, data))
 	}
 	capped := len(data) >= fs.MaxReadBytes
 	if i := bytes.LastIndexByte(data, '\n'); capped && i >= 0 {
@@ -282,6 +280,37 @@ func formatLines(content string, skipped, offset, limit, maxLineChars, maxBytes 
 		return "(空文件)", meta
 	}
 	return strings.TrimRight(sb.String(), "\n"), meta
+}
+
+// binaryNote 说明为什么不能按文本显示，以及改用什么看。
+func binaryNote(target targetInfo, abs string, size int64, data []byte) string {
+	if looksLikeGBK(data) {
+		return fmt.Sprintf("%s%s（%s）不是 UTF-8 文本，像是 GBK 编码。请用 shell 转码后查看：iconv -f GB18030 -t UTF-8 -- %s",
+			label(target), abs, humanBytes(size), fleet.QuotePath(abs))
+	}
+	return fmt.Sprintf("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
+		label(target), abs, humanBytes(size), abs, abs)
+}
+
+// looksLikeGBK 报告 data 的开头是不是全由 ASCII 文本和 GBK 双字节组成。
+func looksLikeGBK(data []byte) bool {
+	data = data[:min(len(data), 8192)]
+	pairs := 0
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '\t' || c == '\n' || c == '\r' || c >= 0x20 && c < 0x7F:
+		case c < 0x81 || c == 0xFF:
+			return false
+		case i+1 == len(data): // 正好截在一个字中间
+		default:
+			i++
+			if d := data[i]; d < 0x40 || d == 0x7F || d == 0xFF {
+				return false
+			}
+			pairs++
+		}
+	}
+	return pairs > 0
 }
 
 // isBinary 用"含 NUL 字节或大量非法 UTF-8"来判断二进制。

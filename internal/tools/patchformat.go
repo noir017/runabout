@@ -51,6 +51,9 @@ type hunk struct {
 	header string // @@ 后面的内容，用作定位提示，可为空
 	lines  []hunkLine
 	atEOF  bool // 带 *** End of File 标记，锚定在文件末尾
+	// blanks 是末尾完全空着（连前缀的空格都没有）的行数。多半是段落之间的空行，
+	// 不是文件里的上下文；带着它对不上时就去掉再试。
+	blanks int
 }
 
 type patchOp struct {
@@ -92,6 +95,7 @@ func parsePatch(src string) ([]patchOp, error) {
 
 	flushHunk := func() {
 		if cur != nil && curHunk != nil {
+			curHunk.trimBlanks()
 			cur.hunks = append(cur.hunks, *curHunk)
 			curHunk = nil
 		}
@@ -192,6 +196,9 @@ func parsePatch(src string) ([]patchOp, error) {
 					continue
 				}
 				curHunk.lines = append(curHunk.lines, parseHunkLine(line))
+				if curHunk.blanks++; line != "" {
+					curHunk.blanks = 0
+				}
 			}
 		}
 	}
@@ -202,6 +209,15 @@ func parsePatch(src string) ([]patchOp, error) {
 	}
 	flushOp()
 	return validateOps(ops)
+}
+
+// trimBlanks 在一块结束时处理末尾的空行：除了它们没有别的上下文，就直接去掉，
+// 不然纯新增的块会被拿去匹配文件里随便哪个空行。
+func (h *hunk) trimBlanks() {
+	body := h.lines[:len(h.lines)-h.blanks]
+	if !slices.ContainsFunc(body, func(l hunkLine) bool { return l.op != '+' }) {
+		h.lines, h.blanks = body, 0
+	}
 }
 
 func parseHunkLine(line string) hunkLine {
@@ -267,9 +283,9 @@ func validateOps(ops []patchOp) ([]patchOp, error) {
 		if op.path == "" {
 			return nil, fmt.Errorf("第 %d 个文件段落缺少路径", i+1)
 		}
-		if op.kind == kindUpdate && len(op.hunks) == 0 {
-			return nil, fmt.Errorf("%s 的 Update File 段落里没有 @@ 差异块；"+
-				"如果是要整体替换文件，请用 write 工具", op.path)
+		if op.kind == kindUpdate && len(op.hunks) == 0 && op.moveTo == "" {
+			return nil, fmt.Errorf("%s 的 Update File 段落里没有 @@ 差异块。"+
+				"只改名请写上 %q；要整份重写，先写一段 %q 再写 %q", op.path, markMoveTo, markDeleteFile, markCreateFile)
 		}
 		if op.kind == kindUpdate {
 			for j, h := range op.hunks {
@@ -368,6 +384,11 @@ const maxHunkFailureDetails = 8
 // 一次报出来，省得模型改一块、交一次、再撞下一块。有失败就不返回新内容，
 // 调用方据此保证整个补丁不落盘。
 func applyHunks(original string, hunks []hunk) (string, []lineSpan, []string, error) {
+	if len(hunks) == 0 {
+		return original, nil, nil, nil
+	}
+	// 文件开头的 BOM 看不见，补丁里不会写；拿掉再对，最后补回去。
+	original, hasBOM := strings.CutPrefix(original, utf8BOM)
 	lines := splitFileLines(original)
 	origTexts := lineTexts(lines)
 	var notes []string
@@ -376,13 +397,14 @@ func applyHunks(original string, hunks []hunk) (string, []lineSpan, []string, er
 	pos := 0
 
 	for hi, h := range hunks {
-		var expected []string
-		for _, hl := range h.lines {
-			if hl.op != '+' {
-				expected = append(expected, hl.text)
+		if hasBOM {
+			h.lines = slices.Clone(h.lines)
+			for i := range h.lines {
+				h.lines[i].text = strings.TrimPrefix(h.lines[i].text, utf8BOM)
 			}
 		}
 		texts := lineTexts(lines)
+		expected := h.expected()
 
 		searchFrom, anchored := pos, false
 		if h.header != "" {
@@ -411,6 +433,11 @@ func applyHunks(original string, hunks []hunk) (string, []lineSpan, []string, er
 		} else {
 			var matches []int
 			matches, how = findBlock(texts, expected, searchFrom, h.atEOF)
+			if len(matches) == 0 && h.blanks > 0 {
+				h.lines = h.lines[:len(h.lines)-h.blanks]
+				expected = h.expected()
+				matches, how = findBlock(texts, expected, searchFrom, h.atEOF)
+			}
 			if len(matches) != 1 && !(anchored && len(matches) > 1) {
 				fail(origLineNumbers(lines, matches, len(expected)))
 				continue
@@ -435,7 +462,24 @@ func applyHunks(original string, hunks []hunk) (string, []lineSpan, []string, er
 	if len(failed) > 0 {
 		return "", nil, notes, hunkFailuresError(origTexts, failed, len(hunks))
 	}
-	return joinFileLines(lines, original), spans, notes, nil
+	content := joinFileLines(lines, original)
+	if hasBOM {
+		content = utf8BOM + content
+	}
+	return content, spans, notes, nil
+}
+
+const utf8BOM = "\uFEFF"
+
+// expected 是这一块在文件里应有的原文：上下文行和要删的行。
+func (h hunk) expected() []string {
+	var out []string
+	for _, l := range h.lines {
+		if l.op != '+' {
+			out = append(out, l.text)
+		}
+	}
+	return out
 }
 
 // mergeHunk 算出一块改动之后的那几行：上下文行用文件里的原文，新增行沿用旁边那行的换行符，
