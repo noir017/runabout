@@ -3,13 +3,16 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
@@ -65,7 +68,7 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - raw=true 时不加行号，适合需要原样内容的场景。
 - 图片（png/jpg/gif/webp/bmp）会以图像形式返回；长边超过 %d 像素或处理后超过 %s 时自动缩小并转成 JPEG。%s%s
 - 服务端启用视觉描述时，图片后还会附一段文字说明。
-- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file。
+- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file；管道、设备等特殊文件不读。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
 			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, props, "path"),
@@ -109,6 +112,9 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	}
 	if st.IsDir {
 		return mcp.ToolError("%s%s 是目录，请用 list_dir", label(target), abs), nil
+	}
+	if st.Special != "" {
+		return mcp.ToolError("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special), nil
 	}
 	fs := t.d.Cfg.Tools.FS
 	head, headErr := fsys.ReadHead(cc.Ctx, abs, 512)
@@ -331,25 +337,24 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		}
 	}
 
-	existed := false
-	var oldSize int64
-	if st, err := os.Stat(abs); err == nil {
-		existed = true
-		oldSize = st.Size()
-		mode = st.Mode().Perm()
+	unlock, err := t.d.files.lock(cc.Ctx, t.d.fleetOrLocal().LocalName(), abs)
+	if err != nil {
+		return mcp.ToolError("等待 %s 的其它改动时调用已结束，没有改动", abs), nil
 	}
-
-	if a.Append {
-		f, err := os.OpenFile(abs, os.O_APPEND|os.O_CREATE|os.O_WRONLY, mode)
-		if err != nil {
-			return mcp.ToolError("打开 %s 失败: %v", abs, err), nil
-		}
-		defer f.Close()
-		if _, err := f.WriteString(a.Content); err != nil {
-			return mcp.ToolError("追加写入失败: %v", err), nil
-		}
-	} else if err := atomicWrite(abs, []byte(a.Content), mode); err != nil {
-		return mcp.ToolError("写入 %s 失败: %v", abs, err), nil
+	defer unlock()
+	fsys := fleet.LocalFS{NewFileMode: mode, MaxBytes: max(t.d.Cfg.Tools.FS.MaxReadBytes, t.d.Cfg.Tools.FS.MaxWriteBytes)}
+	old, err := fsys.ReadFile(cc.Ctx, abs)
+	existed, oldSize := err == nil, int64(len(old))
+	switch content := []byte(a.Content); {
+	case existed && a.Append:
+		err = fsys.Replace(cc.Ctx, abs, old, append(slices.Clone(old), content...))
+	case existed:
+		err = fsys.Replace(cc.Ctx, abs, old, content)
+	case errors.Is(err, os.ErrNotExist):
+		err = fsys.Create(cc.Ctx, abs, content)
+	}
+	if err != nil {
+		return mcp.ToolError("写入 %s 失败：%s", abs, writeFailure(err)), nil
 	}
 
 	action := "创建"
@@ -371,30 +376,4 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		"path": abs, "bytes": len(a.Content), "lines": lines,
 		"existed": existed, "old_size": oldSize, "append": a.Append,
 	}), nil
-}
-
-// atomicWrite 先写同目录临时文件再 rename，避免写坏原文件。
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

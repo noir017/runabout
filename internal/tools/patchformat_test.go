@@ -25,7 +25,7 @@ func TestApplyHunksReportsAllFailures(t *testing.T) {
 		{lines: []hunkLine{{' ', "line 15"}, {'-', "line 16"}, {'+', "line 16 改"}}},
 		{lines: []hunkLine{{' ', "line 20"}, {'-', "wrong 21"}, {' ', "line 22"}}},
 	}
-	got, _, err := applyHunks(original, hunks)
+	got, _, _, err := applyHunks(original, hunks)
 	if err == nil {
 		t.Fatal("有块对不上时应当报错")
 	}
@@ -52,7 +52,7 @@ func TestApplyHunksReportsAllFailures(t *testing.T) {
 
 // TestApplyHunksSingleFailureKeepsFormat 确认只有一个块失败时沿用原来的报错格式。
 func TestApplyHunksSingleFailureKeepsFormat(t *testing.T) {
-	_, _, err := applyHunks(numberedLines(5), []hunk{
+	_, _, _, err := applyHunks(numberedLines(5), []hunk{
 		{lines: []hunkLine{{' ', "line 02"}, {'-', "nope"}}},
 	})
 	if err == nil || !strings.HasPrefix(err.Error(), "第 1 个 @@ 块的上下文在文件里找不到。") {
@@ -66,7 +66,7 @@ func TestApplyHunksCapsDetails(t *testing.T) {
 	for i := 0; i < maxHunkFailureDetails+3; i++ {
 		hunks = append(hunks, hunk{lines: []hunkLine{{'-', fmt.Sprintf("missing %d", i)}}})
 	}
-	_, _, err := applyHunks(numberedLines(5), hunks)
+	_, _, _, err := applyHunks(numberedLines(5), hunks)
 	if err == nil {
 		t.Fatal("应当报错")
 	}
@@ -105,6 +105,50 @@ func TestApplyPatchReportsFailuresAcrossFiles(t *testing.T) {
 	for _, p := range []string{a, b} {
 		if got := readFile(t, p); got != numberedLines(10) {
 			t.Errorf("%s 不应被改动，实际 %q", p, got)
+		}
+	}
+}
+
+// 文件内容里的 ``` 行是内容，不能当成补丁外面的包装删掉。
+func TestApplyPatchKeepsCodeFences(t *testing.T) {
+	const doc = "# 用法\n\n```bash\nmake\n```\n\n完\n"
+	onBothTargets(t, func(t *testing.T, d *Deps, dir, target string) {
+		f := filepath.Join(dir, "doc.md")
+		if out, isErr := applyPatch(t, d, target, "*** Create File: "+f, strings.TrimSuffix(doc, "\n")); isErr {
+			t.Fatalf("新建失败: %s", out)
+		}
+		if got := readFile(t, f); got != doc {
+			t.Fatalf("新建的内容少了围栏: %q", got)
+		}
+		// 上下文跨过围栏行，也要能套上；围栏本身也能增删。
+		if out, isErr := applyPatch(t, d, target, "*** Update File: "+f,
+			"@@", " ```bash", "-make", "+make all", " ```", " ", "-完", "+```", "+x", "+```"); isErr {
+			t.Fatalf("跨过围栏的改动应能套上: %s", out)
+		}
+		if got := readFile(t, f); got != "# 用法\n\n```bash\nmake all\n```\n\n```\nx\n```\n" {
+			t.Errorf("内容不对: %q", got)
+		}
+	})
+}
+
+// 整份补丁包在一对 ``` 里：外面这对去掉，里面的留着。
+func TestParsePatchStripsOnlyOuterFence(t *testing.T) {
+	const section = "*** Create File: a.md\n```\ncode\n```"
+	for name, src := range map[string]string{
+		"完整信封":         "```\n*** Begin Patch\n" + section + "\n*** End Patch\n```",
+		"带语言名和闲话":      "改动如下：\n```diff\n*** Begin Patch\n" + section + "\n*** End Patch\n```\n以上。",
+		"没写 End Patch": "```\n*** Begin Patch\n" + section + "\n```\n",
+		"没写信封":         "````patch\n" + section + "\n````",
+		"没有外层围栏":       section,
+		"没有外层围栏但有信封":   "*** Begin Patch\n" + section + "\n*** End Patch\n",
+	} {
+		ops, err := parsePatch(src)
+		if err != nil || len(ops) != 1 {
+			t.Errorf("%s: 应解析出一段，得到 %d 段，%v", name, len(ops), err)
+			continue
+		}
+		if want := "```\ncode\n```\n"; ops[0].content != want {
+			t.Errorf("%s: 得到 %q，期望 %q", name, ops[0].content, want)
 		}
 	}
 }

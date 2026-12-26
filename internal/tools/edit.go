@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -78,8 +79,7 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if statErr == nil && st.IsDir {
 		return mcp.ToolError("%s%s 是目录", label(target), abs), nil
 	}
-	if a.OldString == "" {
-		// 远端 stat 分不清"不存在"和"没权限"，一律按不存在处理，真实错误留给写入时报。
+	if a.OldString == "" && (statErr == nil || errors.Is(statErr, os.ErrNotExist)) {
 		return t.create(cc, target, fsys, abs, statErr == nil, a.NewString), nil
 	}
 	if statErr != nil {
@@ -89,11 +89,20 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		}
 		return mcp.ToolError("%s", msg), nil
 	}
+	if err := editable(st); err != nil {
+		return mcp.ToolError("%s%s %s", label(target), abs, err.Error()), nil
+	}
 	if limit := int64(t.d.Cfg.Tools.FS.MaxReadBytes); st.Size > limit {
 		return mcp.ToolError("%s%s 有 %s，超过 edit 能处理的上限 %s",
 			label(target), abs, humanBytes(st.Size), humanBytes(limit)), nil
 	}
-	data, err := fsys.ReadFile(cc.Ctx, abs)
+	// 从这里到写完都在同一把锁里：同时改这个文件的其它调用排在后面，读到的是改过的内容。
+	unlock, err := t.d.files.lock(cc.Ctx, target.name, st.RealPath)
+	if err != nil {
+		return mcp.ToolError("%s等待 %s 的其它改动时调用已结束，没有改动", label(target), abs), nil
+	}
+	defer unlock()
+	data, err := fsys.ReadFile(cc.Ctx, st.RealPath)
 	if err != nil {
 		if isConnectError(err) {
 			return mcp.ToolError("%s", targetError(target.name, err)), nil
@@ -108,15 +117,8 @@ func (t *editTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if err != nil {
 		return mcp.ToolError("%s%s：%s\n\n（文件没有被改动）", label(target), abs, err.Error()), nil
 	}
-	if err := fsys.WriteFile(cc.Ctx, abs, []byte(res.content), st.Mode); err != nil {
-		if isConnectError(err) {
-			return mcp.ToolError("%s", targetError(target.name, err)), nil
-		}
-		msg := fmt.Sprintf("%s写入 %s 失败：%v", label(target), abs, err)
-		if target.remote {
-			msg += "\n远端是原地覆盖，可能已部分写入；请用 read 确认当前内容"
-		}
-		return mcp.ToolError("%s", msg), nil
+	if err := fsys.Replace(cc.Ctx, st.RealPath, data, []byte(res.content)); err != nil {
+		return mcp.ToolError("%s写入 %s 失败：%s", label(target), abs, writeFailure(err)), nil
 	}
 
 	var sb strings.Builder
@@ -150,11 +152,8 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 		}
 		return mcp.ToolError("%s创建目录 %s 失败：%v", label(target), filepath.Dir(abs), err)
 	}
-	if err := fsys.WriteFile(cc.Ctx, abs, []byte(content), 0o644); err != nil {
-		if isConnectError(err) {
-			return mcp.ToolError("%s", targetError(target.name, err))
-		}
-		return mcp.ToolError("%s写入 %s 失败：%v", label(target), abs, err)
+	if err := fsys.Create(cc.Ctx, abs, []byte(content)); err != nil {
+		return mcp.ToolError("%s新建 %s 失败：%s", label(target), abs, writeFailure(err))
 	}
 	lines := lineCount(content)
 	meta := map[string]any{"path": abs, "created": true, "lines": lines}
@@ -162,6 +161,38 @@ func (t *editTool) create(cc *mcp.CallContext, target targetInfo, fsys fleet.FS,
 		meta["target"] = target.name
 	}
 	return mcp.Text(fmt.Sprintf("%s已新建 %s（%d 行）", label(target), abs, lines)).WithStructured(meta)
+}
+
+// editable 报告一个已有的路径能不能按文本改；错误接在路径后面读。
+func editable(st fleet.FileInfo) error {
+	switch {
+	case st.Special != "":
+		return fmt.Errorf("是%s，不是普通文件，不能按文本改", st.Special)
+	case st.RealPath == "":
+		return errors.New("是软链，而这台机器没有 readlink，查不出它指向哪；请直接给出真实路径")
+	}
+	return nil
+}
+
+// writeFailure 说明一次写入为什么没成、文件现在是什么样、接下来怎么办。
+func writeFailure(err error) string {
+	var unsure *fleet.UncertainError
+	var refused *fleet.RefusedError
+	switch {
+	case errors.As(err, &refused):
+		return err.Error() + "\n文件没有改动。确定要改的话，可以用 shell 原地写（cat > 文件），但写到一半失败会损坏它，先留好备份。"
+	case errors.As(err, &unsure):
+		msg := err.Error() + "。\n请先用 read 确认是哪一种，再决定要不要重做。"
+		if isConnectError(err) {
+			msg += connectHint()
+		}
+		return msg
+	case isConnectError(err):
+		return err.Error() + "\n文件没有改动。" + connectHint()
+	case errors.Is(err, fleet.ErrConflict):
+		return err.Error() + "。\n请重新 read 一遍，按现在的内容再改。"
+	}
+	return err.Error() + "\n文件没有改动。"
 }
 
 // editResult 是一次文本替换的结果。
