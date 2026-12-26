@@ -52,7 +52,7 @@ func TestBuildRemoteCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `export BAR='2' FOO='a'\''b'; cd -- '/srv/app data' && echo hi`
+	want := `export BAR='2' FOO='a'\''b'; cd -- '/srv/app data' || exit 1` + "\necho hi"
 	if got != want {
 		t.Errorf("远端命令拼装不对:\n得到 %s\n期望 %s", got, want)
 	}
@@ -63,7 +63,7 @@ func TestBuildRemoteCommandExpandsHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(got, `cd -- "$HOME"/'work' &&`) {
+	if !strings.Contains(got, `cd -- "$HOME"/'work' || exit 1`) {
 		t.Errorf("~ 应交给远端 shell 展开: %s", got)
 	}
 	if _, err := BuildRemoteCommand(Spec{Command: "x", Env: map[string]string{"1BAD": "x"}}); err == nil {

@@ -421,7 +421,7 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 
 配了 `fleet.hosts` 之后，同一个 MCP 入口可以操作多台机器；不配时工具里不出现 `target`，行为和单机完全一样。本机保留名是 `local`。
 
-- **执行层**（`internal/fleet`）：本机沿用独立进程组、超时和头尾截断；远端执行 `ssh_command + 主机 + 一条命令`，由远端登录 shell 解析，workdir 拼成 `cd -- '<dir>' &&`，env 用 `export` 拼进去。`tools.shell.env` 传给本地 ssh 进程，审批脚本从那里读等待时长。
+- **执行层**（`internal/fleet`）：本机沿用独立进程组、超时和头尾截断；远端执行 `ssh_command + 主机 + 一条命令`，由远端登录 shell 解析，workdir 拼成 `cd -- '<dir>' || exit 1` 加换行（进不去就一句都不执行，退出码非零；写成 `&&` 只管得住命令里第一个分号之前的那段），env 用 `export` 拼进去。`tools.shell.env` 传给本地 ssh 进程，审批脚本从那里读等待时长。
 - **`target` 参数**：enum 直接写进工具 schema，参数描述每台机器一行，模型不用先调发现工具。
 - **workdir**：每台机器可以配 `fleet.hosts[].workdir`，作为 shell 和文件工具相对路径的基准；不配就是远端登录用户的家目录，shell 不会 cd 到本机的 `default_workdir`。
 - **`servers`**：总览并行探测，单台超时 `fleet.probe_timeout`，结果缓存 30 秒。`approval: true` 的机器只有 `approval_check` 退出 0 才探测，否则跳过探测并显示"未探测"；没配 `approval_check` 就不探测。runabout 不实现审批，审批仍然是容器里那条会阻塞的 ssh。

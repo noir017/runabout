@@ -284,9 +284,11 @@ func BuildRemoteCommand(spec Spec) (string, error) {
 		b.WriteString("; ")
 	}
 	if spec.Workdir != "" {
+		// 进不去就退出整个 shell，命令另起一行：写成 "cd 目录 && 命令" 的话，&& 只管到
+		// 命令里第一个分号、换行或 ||，后半截会在家目录里照常执行。
 		b.WriteString("cd -- ")
 		b.WriteString(QuotePath(spec.Workdir))
-		b.WriteString(" && ")
+		b.WriteString(" || exit 1\n")
 	}
 	b.WriteString(spec.Command)
 	return b.String(), nil
