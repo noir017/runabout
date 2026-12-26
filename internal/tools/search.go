@@ -64,7 +64,7 @@ func (t *searchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - glob 用来限定文件范围，例如 "*.go"、"**/*.{ts,tsx}"、"!vendor/**"。
 - files_only=true 只列出命中的文件名，适合先摸清范围。
 - context_lines 输出命中行前后各 N 行上下文。
-- 默认最多返回 %d 条，超出会提示收窄条件。
+- 默认最多返回 %d 条，超出会提示收窄条件；很长的行只给命中附近的一段。
 - 默认跳过 .git、node_modules、vendor 等目录；hidden=true 时也搜隐藏文件。%s`,
 			engineDoc, t.d.Cfg.Tools.Search.MaxResults, remoteDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
@@ -218,7 +218,7 @@ func (t *searchTool) searchWithRipgrep(ctx context.Context, target targetInfo, g
 	}
 	// 多要一条用于判断"是否还有更多结果"；拿够就结束 rg，不让它把整棵树搜完。
 	lines, full := collectLines(stdout, max+1, rgOutputBudget, func(line string) bool {
-		return !searchLineDenied(line, a.FilesOnly, guard.IsReadDenied)
+		return !searchLineDenied(line, a, guard.IsReadDenied)
 	})
 	if full {
 		stop()
@@ -445,8 +445,26 @@ func (t *searchTool) emptyResult(target targetInfo, a searchArgs, root, engine s
 // formatMatches 拼结果；more 表示上游还有没读完的输出（行数没超 max 也算截断）。
 func (t *searchTool) formatMatches(target targetInfo, a searchArgs, root string, lines []string, max int, more bool, engine string) *mcp.CallToolResult {
 	truncated := more || len(lines) > max
-	if truncated {
-		lines = lines[:max]
+	lines = lines[:min(len(lines), max)]
+	// 压缩过的 js、单行 JSON 一行就能上百万字节：长行只留命中附近，整次再按字节封顶。
+	fsCfg := t.d.Cfg.Tools.FS
+	re, _ := a.goRegexp()
+	where, size, byteLimited := make([]string, 0, len(lines)), 0, false
+	for i, line := range lines {
+		at, body := line, 0
+		if ps := linePaths(line, a); len(ps) > 0 && !a.FilesOnly {
+			body = ps[0][1]
+			at = line[:body-1]
+		}
+		line = clipAround(line, body, fsCfg.MaxLineChars, re)
+		if size += len(line) + 1; i > 0 && fsCfg.MaxOutputBytes > 0 && size > fsCfg.MaxOutputBytes {
+			lines, truncated, byteLimited = lines[:i], true, true
+			break
+		}
+		lines[i] = line
+		if at != "--" {
+			where = append(where, at)
+		}
 	}
 	var sb strings.Builder
 	labelText := "条匹配"
@@ -457,14 +475,17 @@ func (t *searchTool) formatMatches(target targetInfo, a searchArgs, root string,
 	if strings.Contains(engine, "回退") {
 		sb.WriteString("；回退模式下 glob、context_lines 等参数可能不生效")
 	}
-	if truncated {
+	if byteLimited {
+		fmt.Fprintf(&sb, "，结果太长，已截断到约 %d 字节；请收窄 pattern / glob / path，或先用 files_only=true 看有哪些文件", fsCfg.MaxOutputBytes)
+	} else if truncated {
 		fmt.Fprintf(&sb, "，已截断到前 %d 条；请收窄 pattern / glob / path 再搜", max)
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(strings.Join(lines, "\n"))
 
 	meta := map[string]any{
-		"matches": lines, "count": len(lines),
+		// 只给位置（路径:行号），正文在上面，不再重复一份。
+		"matches": where, "count": len(lines),
 		"truncated": truncated, "root": root, "engine": engine,
 	}
 	if target.labeled {
@@ -538,17 +559,23 @@ func (t *searchTool) searchRemote(ctx context.Context, target targetInfo, guard 
 				a.Glob != "" && !matchGlobFilter(a.Glob, rel, path.Base(p))
 		}
 	}
+	stdout := res.Stdout
+	if res.Truncated {
+		// 太多了，中间被省略：省略处前后的行都不完整，认不出是哪个文件的，只用前面完整的部分。
+		stdout, _, _ = strings.Cut(stdout, "\n…（中间省略 ")
+		stdout = stdout[:strings.LastIndexByte(stdout, '\n')+1]
+	}
 	var lines []string
-	for _, line := range splitNonEmpty(res.Stdout) {
-		if !searchLineDenied(line, a.FilesOnly, drop) {
+	for _, line := range splitNonEmpty(stdout) {
+		if !searchLineDenied(line, a, drop) {
 			lines = append(lines, line)
 		}
 	}
 	note := bad.note(guard.IsReadDeniedLiteral)
-	if len(lines) == 0 {
+	if len(lines) == 0 && !res.Truncated {
 		return withNote(t.emptyResult(target, a, root, engine), note), nil
 	}
-	return withNote(t.formatMatches(target, a, root, lines, max, false, engine), note), nil
+	return withNote(t.formatMatches(target, a, root, lines, max, res.Truncated, engine), note), nil
 }
 
 // withNote 把 note 接在正文后面。
@@ -559,21 +586,41 @@ func withNote(res *mcp.CallToolResult, note string) *mcp.CallToolResult {
 	return res
 }
 
-var searchLinePathRE = regexp.MustCompile(`^(.+?)[:\-]\d+[:\-]`)
+var (
+	hitLineRE     = regexp.MustCompile(`^(.+?):\d+:`)
+	contextLineRE = regexp.MustCompile(`^(.+?)-\d+-`)
+)
 
-// searchLineDenied 判断一行搜索输出该不该剔除：从行里取出文件路径交给 denied。
-// 用来挡掉黑名单文件，避免从父目录搜索时绕过敏感路径限制。
-func searchLineDenied(line string, filesOnly bool, denied func(string) bool) bool {
+// linePaths 从一行结果里取文件路径，返回每种可能的读法里路径和行号各到哪里为止。
+// 命中行是 路径:行号:正文；要了上下文时还有 路径-行号-正文，两种写法光看一行分不清，都给出来。
+func linePaths(line string, a searchArgs) (out [][2]int) {
+	if a.FilesOnly {
+		return [][2]int{{len(line), len(line)}}
+	}
+	res := []*regexp.Regexp{hitLineRE}
+	if a.ContextLines > 0 {
+		res = []*regexp.Regexp{contextLineRE, hitLineRE}
+	}
+	for _, re := range res {
+		if m := re.FindStringSubmatchIndex(line); m != nil {
+			out = append(out, [2]int{m[3], m[1]})
+		}
+	}
+	return out
+}
+
+// searchLineDenied 判断一行搜索输出该不该剔除：从行里取出文件路径交给 denied，
+// 用来挡掉黑名单文件，避免从父目录搜索时绕过敏感路径限制。有一种读法不该露出就剔除。
+func searchLineDenied(line string, a searchArgs, denied func(string) bool) bool {
 	if denied == nil || line == "--" {
 		return false
 	}
-	p := line
-	if !filesOnly {
-		if m := searchLinePathRE.FindStringSubmatch(line); m != nil {
-			p = m[1]
+	for _, p := range linePaths(line, a) {
+		if denied(line[:p[0]]) {
+			return true
 		}
 	}
-	return denied(p)
+	return false
 }
 
 // remoteSearchScript 优先 rg，其次支持 --exclude-dir 等参数的 GNU/BSD grep，最后是

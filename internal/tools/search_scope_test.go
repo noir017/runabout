@@ -84,6 +84,38 @@ func TestSearchToleratesUnreadableDir(t *testing.T) {
 	}
 }
 
+// 单行上百万字节：只留命中附近一段；整次结果按字节封顶；结构化结果只给位置。
+func TestSearchCapsLongLines(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("汉x", 100_000) + "needle" + strings.Repeat("y字", 100_000)
+	mustWrite(t, filepath.Join(dir, "app.min.js"), long+"\n")
+	many := t.TempDir()
+	for i := range 40 {
+		mustWrite(t, filepath.Join(many, fmt.Sprintf("f%02d.txt", i)), "needle "+strings.Repeat("z", 1000)+"\n")
+	}
+	for _, s := range searchSetups(t) {
+		t.Run(s.name, func(t *testing.T) {
+			s.d.Cfg.Tools.FS.MaxLineChars = 2000
+			s.d.Cfg.Tools.FS.MaxOutputBytes = 16000
+			meta, out, isErr := s.search(t, map[string]any{"pattern": "needle", "path": dir})
+			if isErr || len(out) > 4000 || !strings.Contains(out, "xneedley") || strings.Contains(out, "\uFFFD") {
+				t.Errorf("应只留命中附近（得到 %d 字节）: %.300s", len(out), out)
+			}
+			has(t, out, "app.min.js:1:", "本行共 800006 字节")
+			if got := fmt.Sprint(meta["matches"]); len(got) > 300 || !strings.Contains(got, "app.min.js:1") {
+				t.Errorf("structuredContent 只该有位置: %.300s", got)
+			}
+			meta, out, _ = s.search(t, map[string]any{"pattern": "needle", "path": many})
+			if len(out) > 17000 || meta["truncated"] != true || !strings.Contains(out, "已截断到约 16000 字节") {
+				t.Errorf("整次应按字节封顶（得到 %d 字节）: %.200s", len(out), out)
+			}
+			if n := len(meta["matches"].([]string)); n != meta["count"] || n < 10 || n >= 40 {
+				t.Errorf("位置条数应与返回的一致: %d %v", n, meta["count"])
+			}
+		})
+	}
+}
+
 // 命中比上限多就要说截断了；刚好等于上限不算。
 func TestSearchReportsTruncation(t *testing.T) {
 	dir := t.TempDir()
@@ -102,6 +134,25 @@ func TestSearchReportsTruncation(t *testing.T) {
 				meta, out, _ := s.search(t, map[string]any{"pattern": c.pattern, "path": dir, "max_results": c.max, "files_only": c.filesOnly})
 				if meta["truncated"] != c.want || strings.Contains(out, "已截断") != c.want || meta["count"] != c.max {
 					t.Errorf("%+v: truncated=%v count=%v %.120s", c, meta["truncated"], meta["count"], out)
+				}
+			}
+		})
+	}
+}
+
+// 目录名里带 -1- 之类的片段时，路径不能认错：位置要对，黑名单也要挡得住。
+func TestSearchLinePathWithNumbers(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "v-1-x", "ok.txt"), "needle\n")
+	mustWrite(t, filepath.Join(dir, "v-1-x", ".ssh", "id_rsa"), "needle secret\n")
+	for _, s := range searchSetups(t) {
+		t.Run(s.name, func(t *testing.T) {
+			for _, ctxLines := range []int{0, 1} {
+				meta, out, _ := s.search(t, map[string]any{"pattern": "needle", "path": dir, "hidden": true, "context_lines": ctxLines})
+				hasNot(t, out, "secret")
+				has(t, out, "ok.txt:1:needle")
+				if ctxLines == 0 && fmt.Sprint(meta["matches"]) != "["+filepath.Join(dir, "v-1-x", "ok.txt")+":1]" {
+					t.Errorf("位置不对: %v", meta["matches"])
 				}
 			}
 		})

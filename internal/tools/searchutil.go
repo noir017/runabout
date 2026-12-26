@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // 本文件是 search 和 glob 共用的小工具。
@@ -78,7 +79,41 @@ func (e searchErrors) note(hide func(string) bool) string {
 	return msg
 }
 
-// goRegexp 按 search 的参数编译一份 Go 正则。
+// clipAround 把超过 limit 字节的一行截短，留下第一处命中前后各一段。body 是行里正文的起点，
+// 之前的路径和行号总是保留。re 为 nil 或没命中（引擎的正则方言不同）时留开头。
+func clipAround(line string, body, limit int, re *regexp.Regexp) string {
+	if limit <= 0 || len(line)-body <= limit {
+		return line
+	}
+	head, text := line[:body], line[body:]
+	at := []int{0, 0}
+	if re != nil {
+		if m := re.FindStringIndex(text); m != nil {
+			at = m
+		}
+	}
+	start := max(0, at[0]-max(limit-(at[1]-at[0]), 0)/2)
+	end := min(len(text), start+limit)
+	start = max(0, end-limit)
+	for start > 0 && start < len(text) && !utf8.RuneStart(text[start]) {
+		start++
+	}
+	for end > start && end < len(text) && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	var sb strings.Builder
+	sb.WriteString(head)
+	if start > 0 {
+		fmt.Fprintf(&sb, "…（省略 %d 字节）…", start)
+	}
+	sb.WriteString(text[start:end])
+	if end < len(text) {
+		fmt.Fprintf(&sb, "…（省略 %d 字节，本行共 %d 字节）…", len(text)-end, len(text))
+	}
+	return sb.String()
+}
+
+// goRegexp 按 search 的参数编译一份 Go 正则，用来在长行里定位命中；编译不了返回 nil。
 func (a searchArgs) goRegexp() (*regexp.Regexp, error) {
 	expr := a.Pattern
 	if a.Literal {
