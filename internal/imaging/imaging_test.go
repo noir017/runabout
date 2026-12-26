@@ -233,3 +233,53 @@ func writeChunk(buf *bytes.Buffer, typ string, data []byte) {
 	binary.BigEndian.PutUint32(c[:], crc.Sum32())
 	buf.Write(c[:])
 }
+
+// withOrientation 在 JPEG 里插一段只写了方向的 EXIF。
+func withOrientation(jpg []byte, orientation byte) []byte {
+	exif := []byte("Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08" + // 大端 TIFF 头，IFD0 在偏移 8
+		"\x00\x01" + "\x01\x12\x00\x03\x00\x00\x00\x01\x00" + string([]byte{orientation}) + "\x00\x00" + // 一项：0x0112 SHORT
+		"\x00\x00\x00\x00")
+	n := len(exif) + 2
+	out := append([]byte{}, jpg[:2]...)
+	out = append(out, 0xFF, 0xE1, byte(n>>8), byte(n))
+	return append(append(out, exif...), jpg[2:]...)
+}
+
+// 竖拍的手机照片压缩后要是竖的，内容也转正；没触发压缩的原样返回，EXIF 还在。
+func TestProcessHonorsEXIFOrientation(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 400, 200))
+	for x := range 400 { // 左半红，右半蓝
+		for y := range 200 {
+			c := color.RGBA{R: 255, A: 255}
+			if x >= 200 {
+				c = color.RGBA{B: 255, A: 255}
+			}
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	photo := withOrientation(buf.Bytes(), 6) // 6：看的时候要顺时针转 90 度
+
+	res, err := Process(photo, Options{MaxEdge: 100, MaxBytes: 1 << 20, MaxPixels: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Width != 50 || res.Height != 100 || res.SourceWidth != 200 || res.SourceHeight != 400 {
+		t.Errorf("应是竖图: %dx%d（原图 %dx%d）", res.Width, res.Height, res.SourceWidth, res.SourceHeight)
+	}
+	got, _, err := image.Decode(bytes.NewReader(res.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _, b, _ := got.At(25, 10).RGBA(); r < b { // 顺时针转 90 度后，左边到了上面
+		t.Error("上半部分应是红色，方向转错了")
+	}
+
+	res, err = Process(photo, Options{MaxEdge: 1000, MaxBytes: 1 << 20, MaxPixels: 1 << 20})
+	if err != nil || res.Resized || !bytes.Equal(res.Data, photo) {
+		t.Errorf("没触发压缩的应原样返回: %v", err)
+	}
+}
