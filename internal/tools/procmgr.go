@@ -267,6 +267,15 @@ func (p *Proc) Signal(sig syscall.Signal) error {
 	return p.proc.Signal(sig)
 }
 
+// Lingering 在主进程已经结束、它留下的子进程还占着输出时返回主进程的退出码和 true。
+// 这时进程仍算在运行：输出继续收集，shell_kill 也还能结束那些子进程。
+func (p *Proc) Lingering() (int, bool) {
+	if p.proc == nil || !p.Running() {
+		return 0, false
+	}
+	return p.proc.Lingering()
+}
+
 // Wait 等待进程结束或超时。
 func (p *Proc) Wait(timeout time.Duration) bool {
 	select {

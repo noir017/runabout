@@ -307,6 +307,10 @@ agent 用很长的 `wait_ms` 轮询也能及时看到进展。
 - **所有子进程放进独立进程组**（`Setpgid`），超时和 `shell_kill` 都对**整个进程组**发信号。
   只杀父进程会留下一堆孤儿——`npm`、`make`、`docker compose` 全都会 fork。
   超时的处理是先 `SIGTERM`、留 3 秒清理时间、再 `SIGKILL`。
+- **`命令 &` 不算启动失败**：输出管道由 runabout 自己读，不交给标准库（它在主进程结束后会掐断管道）。
+  前台命令的主进程一结束，最多再等 3 秒就按它的退出码返回，并注明还有后台子进程；管道继续读、内容丢弃，
+  所以留下的程序再输出也不会被 SIGPIPE 杀掉（runabout 自己退出时除外）。后台任务里则一直算运行中，
+  输出接着收，`shell_kill` 连同留下的子进程一起结束。
 - **前台超时默认转后台而不是杀掉**（`tools.shell.background_on_timeout`）。网页端常不传
   `timeout_ms`，长命令被默认 2 分钟杀掉后只能从头再跑。前台命令的进程同样用独立 context
   启动，超时时 `fleet.Spec.Detach` 把仍在运行的进程交给 `ProcManager` 登记，返回进程 id 和

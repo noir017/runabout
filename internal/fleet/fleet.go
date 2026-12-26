@@ -73,6 +73,9 @@ type Result struct {
 	Canceled bool
 	// Detached 表示超时后进程交给了 Spec.Detach，仍在运行；ExitCode 无意义。
 	Detached bool
+	// Lingering 表示主进程已经结束（ExitCode 有效），但它用 & 留下的子进程还占着输出。
+	// 子进程继续运行，之后的输出不再收集。
+	Lingering bool
 }
 
 // Process 是一个已启动、尚未结束的进程。
@@ -81,8 +84,10 @@ type Process interface {
 	// Out 是 MergeStderr 时的合并输出；交给 Spec.Detach 的进程是 stdout 与 stderr
 	// 按到达顺序合并的一份；其余情况是 stdout。
 	Out() *CapWriter
-	// Wait 等进程结束，可以多次调用。
+	// Wait 等进程结束、输出读完，可以多次调用。
 	Wait() (int, error)
+	// Lingering 在主进程已经结束、它留下的子进程还占着输出时返回主进程的退出码和 true。
+	Lingering() (int, bool)
 	Signal(syscall.Signal) error
 }
 

@@ -42,8 +42,8 @@ func NewLocal(shellPath string, shellEnv map[string]string, stripEnv []string) *
 	return &Local{shell: shellPath, baseEnv: base, stripEnv: stripEnv}
 }
 
-func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, outputs) {
-	cmd := exec.CommandContext(ctx, l.shell, "-c", spec.Command)
+func (l *Local) command(spec Spec) *exec.Cmd {
+	cmd := exec.Command(l.shell, "-c", spec.Command)
 	if spec.Workdir != "" {
 		cmd.Dir = spec.Workdir
 	}
@@ -53,22 +53,18 @@ func (l *Local) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, 
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)
 	}
-	return cmd, attachOutputs(cmd, spec, merge)
+	return cmd
 }
 
 func (l *Local) Run(ctx context.Context, spec Spec) (Result, error) {
-	// 进程的 context 独立于 ctx：超时后可能交给后台继续跑，由 runProcess 决定杀不杀。
-	pctx, stop := context.WithCancel(context.Background())
-	cmd, out := l.command(pctx, spec, false)
-	return runProcess(ctx, spec, cmd, out, stop)
+	return runProcess(ctx, spec, l.command(spec), newOutputs(spec, false), false)
 }
 
 func (l *Local) Start(ctx context.Context, spec Spec) (Process, error) {
-	pctx, stop := context.WithCancel(ctx)
-	cmd, out := l.command(pctx, spec, spec.MergeStderr)
-	p, err := startProcess(cmd, out, stop)
+	p, err := startProcess(l.command(spec), newOutputs(spec, spec.MergeStderr), false)
 	if err != nil {
 		return nil, err
 	}
+	p.stopWith(ctx)
 	return p, nil
 }

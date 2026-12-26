@@ -46,22 +46,22 @@ func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH
 	}
 }
 
-func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, outputs, error) {
+func (s *SSH) command(spec Spec) (*exec.Cmd, error) {
 	remote, err := BuildRemoteCommand(spec)
 	if err != nil {
-		return nil, outputs{}, err
+		return nil, err
 	}
 	args := make([]string, 0, len(s.prefix)+3)
 	args = append(args, s.prefix[1:]...)
 	args = append(args, "--", spec.SSH, remote)
-	cmd := exec.CommandContext(ctx, s.prefix[0], args...)
+	cmd := exec.Command(s.prefix[0], args...)
 	// 远端 export 走命令字符串；本地只带 tools.shell.env，不把调用方的 env 泄漏给 ssh 本身。
 	cmd.Env = mergeEnv(s.stripEnv, s.baseEnv, nil)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)
 	}
-	return cmd, attachOutputs(cmd, spec, merge), nil
+	return cmd, nil
 }
 
 func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
@@ -81,14 +81,11 @@ func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
 }
 
 func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
-	// 进程的 context 独立于 ctx：超时后可能交给后台继续跑，由 runProcess 决定杀不杀。
-	pctx, stop := context.WithCancel(context.Background())
-	cmd, out, err := s.command(pctx, spec, false)
+	cmd, err := s.command(spec)
 	if err != nil {
-		stop()
 		return Result{}, err
 	}
-	res, runErr := runProcess(ctx, spec, cmd, out, stop)
+	res, runErr := runProcess(ctx, spec, cmd, newOutputs(spec, false), true)
 	if runErr != nil || res.Detached {
 		return res, runErr
 	}
@@ -100,16 +97,15 @@ func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
 }
 
 func (s *SSH) Start(ctx context.Context, spec Spec) (Process, error) {
-	pctx, stop := context.WithCancel(ctx)
-	cmd, out, err := s.command(pctx, spec, spec.MergeStderr)
-	if err != nil {
-		stop()
-		return nil, err
-	}
-	p, err := startProcess(cmd, out, stop)
+	cmd, err := s.command(spec)
 	if err != nil {
 		return nil, err
 	}
+	p, err := startProcess(cmd, newOutputs(spec, spec.MergeStderr), true)
+	if err != nil {
+		return nil, err
+	}
+	p.stopWith(ctx)
 	return p, nil
 }
 

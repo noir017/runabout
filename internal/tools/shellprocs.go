@@ -144,6 +144,9 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	var sb strings.Builder
 	if running {
 		fmt.Fprintf(&sb, "%s进程 %s 仍在运行（已 %s）\n", targetPrefix, p.ID, time.Since(p.Started).Round(time.Second))
+		if code, ok := p.Lingering(); ok {
+			fmt.Fprintf(&sb, "命令本身已经结束（exit_code=%d），还在运行的是它用 & 留下的后台子进程\n", code)
+		}
 	} else {
 		fmt.Fprintf(&sb, "%s进程 %s 已结束，exit_code=%d\n", targetPrefix, p.ID, code)
 		if runErr != nil {

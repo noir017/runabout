@@ -379,6 +379,10 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 	case res.TimedOut:
 		fmt.Fprintf(&sb, "\n⚠️ 命令超时（%s）已被终止；下次可调大 timeout_ms", timeout)
 	}
+	if res.Lingering {
+		sb.WriteString("\n⚠️ 命令本身已经结束，它用 & 留下的后台子进程还在运行，之后的输出不再收集。" +
+			"要看后续输出、或要能结束它们，请改用 run_in_background=true，或把输出重定向到文件。不需要重跑这条命令。")
+	}
 	if res.Truncated {
 		localTarget := t.d.spillReadTarget(cc.Principal, target)
 		var notices []string
@@ -411,6 +415,9 @@ func (t *shellTool) runForeground(cc *mcp.CallContext, a shellArgs, target targe
 		"timed_out":   res.TimedOut,
 		"workdir":     workdir,
 		"truncated":   res.Truncated,
+	}
+	if res.Lingering {
+		meta["background_children"] = true
 	}
 	if target.labeled {
 		meta["target"] = target.name
