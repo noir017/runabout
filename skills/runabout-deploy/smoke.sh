@@ -95,10 +95,11 @@ esac
 
 # ---------- 4. 未授权挑战 ----------
 head_ "4. 未授权时的 401 挑战"
+# 用 tools/list 探：开了 auth.allow_unauthenticated_initialize 时，initialize 本来就返回 200。
 resp=$($CURL -D - -o /dev/null -X POST "$BASE/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' 2>/dev/null)
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' 2>/dev/null)
 code=$(printf '%s' "$resp" | sed -n '1s@.*[[:space:]]\([0-9][0-9][0-9]\).*@\1@p' | head -1)
 if [ "$code" = "401" ]; then
   ok "POST /mcp 无令牌 -> 401"
