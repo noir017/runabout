@@ -52,7 +52,7 @@ func TestDenyPathsConfigAndWebBridge(t *testing.T) {
 	cfg := config.Default()
 	cfg.Policy.DenyPaths = []string{"~/.fleetherd/web-bridge/**", "/srv/secrets/**"}
 	cfg.Policy.TargetDenyPaths = map[string][]string{
-		"uniagent": {"~/.ant-browser/cookies/**"},
+		"boxa": {"~/.ant-browser/cookies/**"},
 	}
 	g := NewPathGuard(cfg.Policy, "/work")
 
@@ -73,12 +73,12 @@ func TestDenyPathsConfigAndWebBridge(t *testing.T) {
 
 	// target 专属 deny_paths 仅对该 target 生效。
 	if _, err := g.ForTarget("other").CheckReadLiteral("/home/user/.ant-browser/cookies/db"); err != nil {
-		t.Errorf("非目标机器不应命中 uniagent 专属黑名单: %v", err)
+		t.Errorf("非目标机器不应命中 boxa 专属黑名单: %v", err)
 	}
-	if _, err := g.ForTarget("uniagent").CheckReadLiteral("/home/user/.ant-browser/cookies/db"); err == nil {
-		t.Error("uniagent 应命中专属黑名单")
+	if _, err := g.ForTarget("boxa").CheckReadLiteral("/home/user/.ant-browser/cookies/db"); err == nil {
+		t.Error("boxa 应命中专属黑名单")
 	}
-	if !g.ForTarget("uniagent").IsReadDeniedLiteral("~/.ant-browser/cookies/db") {
+	if !g.ForTarget("boxa").IsReadDeniedLiteral("~/.ant-browser/cookies/db") {
 		t.Error("IsReadDeniedLiteral 应命中 ~/ 形式的专属黑名单")
 	}
 }

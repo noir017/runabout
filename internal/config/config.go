@@ -148,7 +148,7 @@ type Fleet struct {
 	// local 不会出现在 target 枚举与 servers 列表中，纯远端网关模式也不依赖本机 bash。
 	ExposeLocal *bool `yaml:"expose_local,omitempty"`
 	// LocalName 是本机在 target 枚举与 servers 里的名字，留空为 local。
-	// runabout 直接装在某台机器上时，可以用那台机器自己的名字（例如 uniagent），
+	// runabout 直接装在某台机器上时，可以用那台机器自己的名字（例如 boxa），
 	// 客户端原来写的 target 不用改；local 仍作为它的别名被接受。
 	LocalName string `yaml:"local_name,omitempty"`
 	// LocalDesc 是本机在 servers 里的用途说明，留空用内置说明。
@@ -409,7 +409,7 @@ type Policy struct {
 	// 与内置规则做并集合并，不会覆盖默认黑名单。
 	// 这里和其它几份黑名单一样：写目录名就连里面的东西一起挡，写坏的通配拒绝启动。
 	DenyPaths []string `yaml:"deny_paths,omitempty"`
-	// TargetDenyPaths 按 target 机器名追加的敏感路径黑名单（键为 target 名，如 uniagent）。
+	// TargetDenyPaths 按 target 机器名追加的敏感路径黑名单（键为 target 名，如 boxa）。
 	TargetDenyPaths map[string][]string `yaml:"target_deny_paths,omitempty"`
 	// ExtraShellRules 追加到内置 shell 规则之后。
 	ExtraShellRules []ShellRule `yaml:"extra_shell_rules"`

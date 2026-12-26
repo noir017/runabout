@@ -81,7 +81,7 @@ auth:
   static_tokens: []
   #  - name: "curl-debug"
   #    token: "……"
-  #    allowed_targets: ["uniagent"]
+  #    allowed_targets: ["boxa"]
 
   # 可选：按 OAuth client_id 或 client_name 限制客户端可访问的 target 白名单。
   # 留空表示不限制；配置后 tools/list、servers 与工具调用均只暴露并放行白名单机器。
@@ -249,7 +249,7 @@ policy:
 
   # 可选：按 target 机器名追加的敏感路径黑名单。
   target_deny_paths: {}
-  #  uniagent:
+  #  boxa:
   #    - "~/.ant-browser/cookies/**"
 
   # 按 id 关掉内置 shell 规则（用 `runabout check-policy` 看 id）。

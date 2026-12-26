@@ -5,7 +5,7 @@
 #
 # 产物（直接是可执行文件，不打包）：
 #   runabout-linux-amd64、runabout-linux-arm64、SHA256SUMS
-# 下载方按 SHA256SUMS 校验后放进 PATH 即可；uniagent 的 ua-tools 就是这么装的。
+# 下载方按 SHA256SUMS 校验后放进 PATH 即可。
 # 纯 Go、CGO_ENABLED=0，交叉编译即可，不需要分架构 runner。
 
 name: Release

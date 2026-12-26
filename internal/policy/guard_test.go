@@ -239,7 +239,7 @@ func TestDenyPathsAndRedirectBlocking(t *testing.T) {
 	cfg := config.Default()
 	cfg.Policy.DenyPaths = []string{"~/.fleetherd/web-bridge/**"}
 	cfg.Policy.TargetDenyPaths = map[string][]string{
-		"uniagent": {"/opt/private/token.json"},
+		"boxa": {"/opt/private/token.json"},
 	}
 	g, err := NewShellGuard(cfg.Policy, []string{"runabout"})
 	if err != nil {
@@ -269,8 +269,8 @@ func TestDenyPathsAndRedirectBlocking(t *testing.T) {
 	if v := g.InspectForTarget("other", "cat /opt/private/token.json"); v.Action != ActionAllow {
 		t.Errorf("非目标机器不应拦截: %s", v.Action)
 	}
-	if v := g.InspectForTarget("uniagent", "cat /opt/private/token.json"); v.Action != ActionDeny {
-		t.Errorf("uniagent 应拒绝读取专属黑名单: %s", v.Action)
+	if v := g.InspectForTarget("boxa", "cat /opt/private/token.json"); v.Action != ActionDeny {
+		t.Errorf("boxa 应拒绝读取专属黑名单: %s", v.Action)
 	}
 }
 
