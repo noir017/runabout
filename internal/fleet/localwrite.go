@@ -28,7 +28,7 @@ func (LocalFS) Replace(_ context.Context, path string, old, data []byte) error {
 	if at := mountedAlone(path); at != "" {
 		return &RefusedError{Reason: fmt.Sprintf("%s 被单独挂载到了 %s（多半是容器），改名替换后那边看到的仍是旧内容", path, at)}
 	}
-	tmp, err := stageLike(filepath.Dir(path), data, st)
+	tmp, err := stageLike(filepath.Dir(path), data, path, st)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,7 @@ func (LocalFS) Move(_ context.Context, src, dst string, old, data []byte) error 
 	} else if err := refuseHardLinked(src, lst); err != nil {
 		return err
 	}
-	tmp, err := stageLike(filepath.Dir(dst), data, st)
+	tmp, err := stageLike(filepath.Dir(dst), data, src, st)
 	if err != nil {
 		return err
 	}
@@ -89,8 +89,8 @@ func refuseHardLinked(path string, st os.FileInfo) error {
 	return nil
 }
 
-// stageLike 写好临时文件，并照着 like 设好属主、属组和权限；设不成就拒绝。
-func stageLike(dir string, data []byte, like os.FileInfo) (string, error) {
+// stageLike 写好临时文件，并照着原文件 from（状态是 like）设好属主、属组、ACL 和权限；设不成就拒绝。
+func stageLike(dir string, data []byte, from string, like os.FileInfo) (string, error) {
 	return stage(dir, data, func(f *os.File) error {
 		st, err := f.Stat()
 		if err != nil {
@@ -104,7 +104,10 @@ func stageLike(dir string, data []byte, like os.FileInfo) (string, error) {
 					want.Uid, want.Gid, have.Uid, have.Gid)}
 			}
 		}
-		// 放在 chown 之后：chown 会清掉 setuid / setgid。
+		if err := copyXattrs(from, f.Name()); err != nil {
+			return err
+		}
+		// 放在最后：chown 会清掉 setuid / setgid，去掉 ACL 会改动属组的权限位。
 		return f.Chmod(like.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky))
 	})
 }

@@ -712,7 +712,7 @@ func TestLocalReplaceKeepsOwner(t *testing.T) {
 		t.Skip(err)
 	}
 	var refused *RefusedError
-	if _, err := stageLike(dir, []byte("x"), root); !errors.As(err, &refused) {
+	if _, err := stageLike(dir, []byte("x"), "/etc/passwd", root); !errors.As(err, &refused) {
 		t.Errorf("保不住属主时应拒绝，得到 %v", err)
 	}
 	if es, _ := os.ReadDir(dir); len(es) != 1 {
