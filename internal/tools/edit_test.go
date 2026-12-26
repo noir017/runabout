@@ -172,13 +172,13 @@ func TestEditRejectsNoopAndDeniedPath(t *testing.T) {
 	}
 }
 
-func TestEditRemoteKeepsInode(t *testing.T) {
+// 远端写回是"临时文件加改名"：inode 会换，但内容、权限和提示都要对，不留临时文件。
+func TestEditRemoteReplacesWhole(t *testing.T) {
 	d, dir := newFleetDeps(t, config.Fleet{})
 	f := filepath.Join(dir, "app.conf")
 	if err := os.WriteFile(f, []byte("port=80\nhost=x\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	before := inode(t, f)
 	out, isErr := call(t, &editTool{d: d}, map[string]any{
 		"target": "web1", "path": f, "old_string": "port=80", "new_string": "port=8080",
 	})
@@ -191,9 +191,10 @@ func TestEditRemoteKeepsInode(t *testing.T) {
 	if got := readFile(t, f); got != "port=8080\nhost=x\n" {
 		t.Errorf("内容不对: %q", got)
 	}
-	if after := inode(t, f); after != before {
-		t.Errorf("远端写回必须原地覆盖：inode %d -> %d", before, after)
+	if st, _ := os.Stat(f); st.Mode().Perm() != 0o640 {
+		t.Errorf("权限变成了 %o", st.Mode().Perm())
 	}
+	onlyFiles(t, dir, "app.conf")
 }
 
 func TestEditSnippetElidesLongChanges(t *testing.T) {

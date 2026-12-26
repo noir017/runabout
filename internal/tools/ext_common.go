@@ -68,17 +68,17 @@ func (d *Deps) runExtensionArgv(
 		Workdir:        workdir,
 		Env:            env,
 		MaxOutputBytes: maxOutput,
-		Spill:          d.extensionSpillConfig(env),
+		Spill:          d.extensionSpillConfig(cc.Principal, env),
 	})
 	return target, res, err
 }
 
 // extensionSpillConfig 仅在未注入敏感环境变量（如轮次令牌）时启用超限落盘，避免令牌意外落盘。
-func (d *Deps) extensionSpillConfig(env map[string]string) fleet.SpillConfig {
+func (d *Deps) extensionSpillConfig(p mcp.Principal, env map[string]string) fleet.SpillConfig {
 	if len(env) > 0 {
 		return fleet.SpillConfig{}
 	}
-	return d.spillConfig("ext")
+	return d.spillConfig(p, "ext")
 }
 
 // scrubSecret 从输出或错误信息中抹除明文密钥，防止任何情况下泄露给模型或日志。

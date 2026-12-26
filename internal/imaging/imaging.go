@@ -98,12 +98,15 @@ func Process(data []byte, opt Options) (*Result, error) {
 		return res, nil
 	}
 
-	src, _, err := image.Decode(bytes.NewReader(data))
+	// 手机照片常常横着存，靠 EXIF 里的方向告诉看图软件要转。重新编码会丢掉 EXIF，
+	// 所以先按它转正；宽高可能因此对调。
+	src, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
 	if err != nil {
 		return nil, fmt.Errorf("解码图片失败: %w", err)
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
+	res.SourceWidth, res.SourceHeight = w, h
 	tw, th := w, h
 	if longEdge := max(w, h); longEdge > opt.MaxEdge {
 		scale := float64(opt.MaxEdge) / float64(longEdge)

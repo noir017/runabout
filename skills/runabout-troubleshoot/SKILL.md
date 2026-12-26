@@ -136,8 +136,8 @@ docker compose logs --tail=30
 3. 没配 `approval_check` 时，`approval: true` 的机器不会被探测，显示"未探测"是预期行为。
 4. 用 `shell target=<机器> command='true'` 单独试一条，报错比总览更直接。
 
-远端后台任务被 `shell_kill` 后，远端进程可能还在跑 —— kill 只断开本地 ssh。用
-`shell target=<机器>` 跑 `ps` 确认。
+`shell_kill`、超时、客户端断开都会到远端去终止命令。返回里说"可能还在运行"时，是没能连回去确认：
+按给出的远端进程号，用 `shell target=<机器>` 跑 `ps -p <进程号>` 看过再决定要不要重跑。
 
 ### 工具调用被拦
 

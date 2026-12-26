@@ -2,27 +2,23 @@ package tools
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
-func (d *Deps) spillConfig(prefix string) fleet.SpillConfig {
+// spillConfig 是一次执行的落盘设置。落盘文件在本机，p 用不了本机时读不到它，就不落盘。
+func (d *Deps) spillConfig(p mcp.Principal, prefix string) fleet.SpillConfig {
+	if !d.localUsableFor(p) {
+		return fleet.SpillConfig{}
+	}
 	return fleet.SpillConfig{
 		Dir:      d.SpillDir,
 		Prefix:   prefix,
 		MaxBytes: d.Cfg.Tools.Shell.MaxSpillBytes,
 	}
-}
-
-// spillReadTarget 返回供模型用 read/search 查阅落盘文件的本机 target 名。
-// 仅当命令在远端执行且本机对当前调用方可用时返回非空串，提示模型落盘文件在本机。
-func (d *Deps) spillReadTarget(p mcp.Principal, target targetInfo) string {
-	if target.remote && d.fleetEnabled() && d.localUsableFor(p) {
-		return d.fleetOrLocal().LocalName()
-	}
-	return ""
 }
 
 // previewBytes 返回 shell 输出超限后返回给调用方的字节数。没配预览，或调用方读不到本机
@@ -35,10 +31,16 @@ func (d *Deps) previewBytes(p mcp.Principal, remote bool) int {
 	return min(cfg.PreviewBytes, cfg.MaxOutputBytes)
 }
 
-// spillNotice 拼出超限落盘提示。info.Path 为空时返回空串，由调用方退回纯截断提示。
-func (d *Deps) spillNotice(stream string, info fleet.SpillInfo, localTarget string, running bool) string {
-	if info.Path == "" {
+// spillNotice 拼出超限落盘提示。没有落盘文件、或 p 读不到时返回空串，由调用方退回纯截断提示
+// （后台任务可能是别的凭据起的，它读得到不等于 p 也读得到）。remote 表示命令在远端执行，
+// 要提醒文件在本机。
+func (d *Deps) spillNotice(p mcp.Principal, stream string, info fleet.SpillInfo, remote, running bool) string {
+	if info.Path == "" || !d.localUsableFor(p) {
 		return ""
+	}
+	localTarget := ""
+	if remote && d.fleetEnabled() {
+		localTarget = d.fleetOrLocal().LocalName()
 	}
 	var sb strings.Builder
 	sb.WriteString("⚠️ ")
@@ -47,6 +49,10 @@ func (d *Deps) spillNotice(stream string, info fleet.SpillInfo, localTarget stri
 		sb.WriteByte(' ')
 	}
 	sb.WriteString("输出过长，已省略中间部分；")
+	if _, err := os.Stat(info.Path); err != nil {
+		sb.WriteString("落盘的完整输出已经被清理，找不回来了。")
+		return sb.String()
+	}
 	loc := info.Path
 	if localTarget != "" {
 		loc = fmt.Sprintf("本机（target=%s） %s", localTarget, info.Path)

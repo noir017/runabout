@@ -35,8 +35,6 @@ type Proc struct {
 
 	// Origin 是起它的那次调用，结束时进审计。
 	Origin *mcp.CallContext
-	// Remote 表示它跑在远端，本机这头只是一条 ssh。
-	Remote bool
 
 	proc fleet.Process
 	out  *capWriter
@@ -46,8 +44,7 @@ type Proc struct {
 	audited sync.Once
 
 	mu       sync.Mutex
-	signaled bool // 由 Signal 发过信号
-	cursor   int  // shell_output 已读到的绝对字节偏移，受 mu 保护
+	cursor   int // shell_output 已读到的绝对字节偏移，受 mu 保护
 	finished bool
 	ended    time.Time
 	exitCode int
@@ -203,8 +200,12 @@ func (m *ProcManager) Remove(id string) {
 	delete(m.procs, id)
 }
 
-// killGrace 是 KillAll 发 SIGTERM 后留给进程收尾的时间，到点还在的强杀。
-const killGrace = 3 * time.Second
+// 服务退出时最多等 killAllWait：结束远端进程要另开 ssh，机器连不上时不能一直等。
+// 其中 killGrace 是发 TERM 之后留给进程收尾的时间，到点还在的强杀。
+const (
+	killAllWait = 5 * time.Second
+	killGrace   = 3 * time.Second
+)
 
 // KillAll 在服务退出时结束所有后台进程，并等它们真的退出：发完信号就走，
 // 来不及退的会变成孤儿继续跑。
@@ -212,21 +213,24 @@ func (m *ProcManager) KillAll() {
 	m.mu.Lock()
 	m.stopping = true
 	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), killAllWait)
+	defer cancel()
+	grace := time.Now().Add(killGrace)
 	var running []*Proc
 	for _, p := range m.List() {
-		if p.Running() && p.Signal(syscall.SIGTERM) == nil {
-			running = append(running, p)
+		if !p.Running() {
+			continue
 		}
+		running = append(running, p)
+		go func() {
+			_ = p.Signal(syscall.SIGTERM)
+			if !p.Wait(ctx, time.Until(grace)) && ctx.Err() == nil {
+				_ = p.Signal(syscall.SIGKILL)
+			}
+		}()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), killGrace)
-	defer cancel()
 	for _, p := range running {
-		if !p.Wait(ctx, killGrace) {
-			_ = p.Signal(syscall.SIGKILL)
-		}
-	}
-	for _, p := range running {
-		if !p.Wait(context.Background(), time.Second) {
+		if !p.Wait(ctx, killAllWait) {
 			p.recordEnd(nil, "停机时没等到它退出，可能还在执行")
 		}
 	}
@@ -254,18 +258,21 @@ func (p *Proc) recordEnd(exitCode *int, msg string) {
 	})
 }
 
-// endMessage 说明任务怎么结束的。远端任务被发过信号、或 ssh 以 255 退出时，断开的只是连接。
-func (p *Proc) endMessage(code int, err error) string {
-	msg := ""
+// endMessage 说明任务怎么结束的。ssh 退出不等于远端命令停了，下落见 fleet.Fate。
+func (p *Proc) endMessage(err error) string {
+	var parts []string
 	if err != nil {
-		msg = err.Error()
+		parts = append(parts, err.Error())
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.Remote && (p.signaled || code == 255) {
-		msg += "；只断开了连接，命令可能还在远端执行"
+	switch fate := p.Fate(); {
+	case fate.State == fleet.RemoteNotStarted:
+		parts = append(parts, "没有在远端开始执行")
+	case fate.State == fleet.RemoteStopped:
+		parts = append(parts, "远端命令已经停止")
+	case fate.MaybeRunning():
+		parts = append(parts, "连接已断开，"+stillRunning(p.Target, fate))
 	}
-	return msg
+	return strings.Join(parts, "；")
 }
 
 // Running 报告进程是否仍在运行。
@@ -301,7 +308,7 @@ func (p *Proc) watch(log *slog.Logger, cleanup func()) {
 		}
 		code, err := p.proc.Wait()
 		// 先写审计再宣布结束：等它结束的人（停机流程）看到时，记录已经在了。
-		p.recordEnd(&code, p.endMessage(code, err))
+		p.recordEnd(&code, p.endMessage(err))
 		p.markDone(code, err)
 		log.Info("后台任务结束", "id", p.ID, "target", p.Target, "exit", code, "dur", time.Since(p.Started))
 	}()
@@ -342,10 +349,35 @@ func (p *Proc) Signal(sig syscall.Signal) error {
 	if p.proc == nil {
 		return fmt.Errorf("进程尚未启动")
 	}
-	p.mu.Lock()
-	p.signaled = true
-	p.mu.Unlock()
 	return p.proc.Signal(sig)
+}
+
+// Fate 是远端命令的下落，见 fleet.Fate。
+func (p *Proc) Fate() fleet.Fate {
+	if p.proc == nil {
+		return fleet.Fate{}
+	}
+	return p.proc.Fate()
+}
+
+// Recheck 在远端命令可能还在跑时连回去再看一眼。
+func (p *Proc) Recheck() fleet.Fate {
+	if p.proc == nil {
+		return fleet.Fate{}
+	}
+	return p.proc.Recheck()
+}
+
+// Connecting 报告命令是不是还没有在远端开始执行。
+func (p *Proc) Connecting() bool { return p.proc != nil && p.Running() && !p.proc.Begun() }
+
+// Lingering 在主进程已经结束、它留下的子进程还占着输出时返回主进程的退出码和 true。
+// 这时进程仍算在运行：输出继续收集，shell_kill 也还能结束那些子进程。
+func (p *Proc) Lingering() (int, bool) {
+	if p.proc == nil || !p.Running() {
+		return 0, false
+	}
+	return p.proc.Lingering()
 }
 
 // Wait 等待进程结束；timeout 到期或 ctx 结束就不等了，返回进程是否已经结束。

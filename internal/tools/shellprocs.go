@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
@@ -34,8 +35,15 @@ func (t *shellListTool) Call(cc *mcp.CallContext, _ json.RawMessage) (*mcp.CallT
 	fmt.Fprintf(&sb, "共 %d 个后台任务：\n", len(procs))
 	for _, p := range procs {
 		running, code, runErr, ended := p.Status()
-		state := "running"
-		if !running {
+		state, fate := "running", p.Fate()
+		switch {
+		case p.Connecting():
+			state = "connecting"
+		case !running && fate.State == fleet.RemoteNotStarted:
+			state = "not_started"
+		case !running && fate.MaybeRunning():
+			state = "disconnected" // 连接没了，远端也许还在跑
+		case !running:
 			state = fmt.Sprintf("exited(%d)", code)
 		}
 		elapsed := time.Since(p.Started)
@@ -60,6 +68,7 @@ func (t *shellListTool) Call(cc *mcp.CallContext, _ json.RawMessage) (*mcp.CallT
 		if t.d.fleetEnabled() {
 			item["target"] = p.Target
 		}
+		fateMeta(item, fate)
 		if !running {
 			item["exit_code"] = code
 			if runErr != nil {
@@ -145,23 +154,41 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if t.d.fleetEnabled() {
 		targetPrefix = "[" + p.Target + "] "
 	}
+	fate := p.Fate()
+	wasLost := !running && fate.MaybeRunning()
+	if wasLost {
+		fate = p.Recheck()
+	}
 	var sb strings.Builder
-	if running {
+	switch {
+	case p.Connecting():
+		fmt.Fprintf(&sb, "%s进程 %s 还没有在远端开始执行（没连上，或在等审批），已等 %s\n", targetPrefix, p.ID, time.Since(p.Started).Round(time.Second))
+	case running:
 		fmt.Fprintf(&sb, "%s进程 %s 仍在运行（已 %s）\n", targetPrefix, p.ID, time.Since(p.Started).Round(time.Second))
-	} else {
+		if code, ok := p.Lingering(); ok {
+			fmt.Fprintf(&sb, "命令本身已经结束（exit_code=%d），还在运行的是它用 & 留下的后台子进程\n", code)
+		}
+	case fate.State == fleet.RemoteNotStarted:
+		fmt.Fprintf(&sb, "%s进程 %s 没有在远端开始执行，ssh 已经退出\n", targetPrefix, p.ID)
+	case fate.MaybeRunning():
+		fmt.Fprintf(&sb, "%s进程 %s 的连接已经断开，之后的输出收不到了。%s\n", targetPrefix, p.ID, stillRunning(p.Target, fate))
+	case wasLost:
+		fmt.Fprintf(&sb, "%s进程 %s 的连接早先断开了，命令现在已经不在远端运行；断开之后的输出和真正的退出码不得而知\n", targetPrefix, p.ID)
+	default:
 		fmt.Fprintf(&sb, "%s进程 %s 已结束，exit_code=%d\n", targetPrefix, p.ID, code)
+		if s := lostNote(p.Target, fate); s != "" {
+			fmt.Fprintf(&sb, "⚠️ %s\n", s)
+		}
 		if runErr != nil {
 			fmt.Fprintf(&sb, "错误: %v\n", runErr)
 		}
 	}
-	spill := p.out.SpillInfo()
-	if spill.Path != "" && !complete {
-		localTarget := ""
-		if remote && t.d.localUsableFor(cc.Principal) {
-			localTarget = t.d.fleetOrLocal().LocalName()
-		}
-		sb.WriteString(t.d.spillNotice("", spill, localTarget, running))
-		sb.WriteByte('\n')
+	var spill fleet.SpillInfo
+	if t.d.localUsableFor(cc.Principal) {
+		spill = p.out.SpillInfo()
+	}
+	if n := t.d.spillNotice(cc.Principal, "", spill, remote, running); n != "" && !complete {
+		sb.WriteString(n + "\n")
 	}
 	sb.WriteString("\n")
 	sb.WriteString(section("output", out))
@@ -183,6 +210,7 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if t.d.fleetEnabled() {
 		meta["target"] = p.Target
 	}
+	fateMeta(meta, fate)
 	return mcp.Text(sb.String()).WithStructured(meta), nil
 }
 
@@ -208,7 +236,7 @@ func (t *shellKillTool) Definition() mcp.ToolDef {
 		Name:  "shell_kill",
 		Title: "结束后台任务",
 		Description: "给后台进程发信号并结束它。默认 TERM（留机会清理），必要时用 KILL 强杀。" +
-			"信号发给整个进程组，子进程一起结束。",
+			"信号发给整个进程组，子进程一起结束；远端机器上的也一样，没能送到时会说明。",
 		InputSchema: schema(map[string]any{
 			"process_id": strProp("shell 返回的后台进程 id（8 位十六进制，写唯一前缀也行）"),
 			"signal":     enumProp("信号，默认 TERM", "TERM", "KILL", "INT", "HUP", "QUIT", "USR1", "USR2"),
@@ -240,11 +268,15 @@ func (t *shellKillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Cal
 	if !ok {
 		return mcp.ToolError("不支持的信号 %q", a.Signal), nil
 	}
-	if !p.Running() {
+	lost := !p.Running() && p.Fate().MaybeRunning()
+	if !p.Running() && !lost {
 		_, code, _, _ := p.Status()
 		return mcp.Textf("进程 %s 已经结束了（exit_code=%d），无需再发信号。", p.ID, code), nil
 	}
 	if err := p.Signal(sig); err != nil {
+		if fate := p.Fate(); lost && fate.MaybeRunning() {
+			return mcp.ToolError("发送信号失败: %v\n%s", err, stillRunning(p.Target, fate)), nil
+		}
 		return mcp.ToolError("发送信号失败: %v", err), nil
 	}
 	stopped := p.Wait(cc.Ctx, 3*time.Second)
@@ -256,10 +288,18 @@ func (t *shellKillTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.Cal
 		p.Command, p.Workdir, "SIG"+name)
 
 	msg := fmt.Sprintf("已向进程 %s 发送 SIG%s。", p.ID, name)
-	if stopped {
+	fate := p.Fate()
+	switch {
+	case fate.State == fleet.RemoteNotStarted:
+		msg = fmt.Sprintf("进程 %s 还没有在远端开始执行，已取消，命令没有执行。", p.ID)
+	case fate.State == fleet.RemoteUnknown:
+		return mcp.ToolError("没能确认进程 %s 停了没有，已断开它的连接。%s", p.ID, stillRunning(p.Target, fate)), nil
+	case stopped && !lost:
 		_, code, _, _ := p.Status()
 		msg += fmt.Sprintf("进程已退出，exit_code=%d。", code)
-	} else {
+	case fate.State == fleet.RemoteStopped:
+		msg += "远端进程已经停止。"
+	default:
 		msg += "进程 3 秒内未退出；如需强制结束可再用 signal=KILL。"
 	}
 	return mcp.Textf("%s", msg), nil

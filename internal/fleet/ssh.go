@@ -3,7 +3,9 @@ package fleet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,10 +27,18 @@ type SSH struct {
 	keyRaceBackoffs []time.Duration
 }
 
+// plainSSH 是没有自己定制时的 ssh_command。
+var plainSSH = []string{"ssh", "-o", "BatchMode=yes"}
+
+// keepAlive 让断了网的连接在两分钟内结束，不然后台任务会一直显示在运行，还占着名额。
+// 只加给没有定制过的 ssh_command。不加 ConnectTimeout：它对 ProxyCommand 也计时，审批卡在
+// ProxyCommand 里的机器会还没批就断开；连不上由 runabout 自己的超时来管。
+var keepAlive = []string{"-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"}
+
 // NewSSH 构造 ssh 执行器。stripEnv 是不从 runabout 自身环境继承给本地 ssh 进程的变量名前缀。
 func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH {
-	if len(prefix) == 0 {
-		prefix = []string{"ssh", "-o", "BatchMode=yes"}
+	if len(prefix) == 0 || slices.Equal(prefix, plainSSH) {
+		prefix = append(slices.Clone(plainSSH), keepAlive...)
 	}
 	base := make(map[string]string, len(defaultEnv)+len(shellEnv))
 	for k, v := range defaultEnv {
@@ -46,22 +56,24 @@ func NewSSH(prefix []string, shellEnv map[string]string, stripEnv []string) *SSH
 	}
 }
 
-func (s *SSH) command(ctx context.Context, spec Spec, merge bool) (*exec.Cmd, outputs, error) {
-	remote, err := BuildRemoteCommand(spec)
-	if err != nil {
-		return nil, outputs{}, err
-	}
-	args := make([]string, 0, len(s.prefix)+3)
-	args = append(args, s.prefix[1:]...)
-	args = append(args, "--", spec.SSH, remote)
-	cmd := exec.CommandContext(ctx, s.prefix[0], args...)
+// command 拼出在 host 上执行 remote 这条命令的本地 ssh。
+func (s *SSH) command(host, remote string) *exec.Cmd {
+	args := append(slices.Clone(s.prefix[1:]), "--", host, remote)
+	cmd := exec.Command(s.prefix[0], args...)
 	// 远端 export 走命令字符串；本地只带 tools.shell.env，不把调用方的 env 泄漏给 ssh 本身。
 	cmd.Env = mergeEnv(s.stripEnv, s.baseEnv, nil)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if spec.Stdin != "" {
-		cmd.Stdin = strings.NewReader(spec.Stdin)
+	return cmd
+}
+
+// tracked 是 command 加上开始标记，返回的 remoteProc 跟踪它在远端的下落。
+func (s *SSH) tracked(spec Spec) (*exec.Cmd, *remoteProc, error) {
+	remote, err := BuildRemoteCommand(spec)
+	if err != nil {
+		return nil, nil, err
 	}
-	return cmd, attachOutputs(cmd, spec, merge), nil
+	r, mark := newRemoteProc(s, spec)
+	return s.command(spec.SSH, mark+remote), r, nil
 }
 
 func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
@@ -81,42 +93,54 @@ func (s *SSH) Run(ctx context.Context, spec Spec) (Result, error) {
 }
 
 func (s *SSH) runOnce(ctx context.Context, spec Spec) (Result, error) {
-	// 进程的 context 独立于 ctx：超时后可能交给后台继续跑，由 runProcess 决定杀不杀。
-	pctx, stop := context.WithCancel(context.Background())
-	cmd, out, err := s.command(pctx, spec, false)
+	cmd, r, err := s.tracked(spec)
 	if err != nil {
-		stop()
 		return Result{}, err
 	}
-	res, runErr := runProcess(ctx, spec, cmd, out, stop)
-	if runErr != nil || res.Detached {
+	res, runErr := runProcess(ctx, spec, cmd, newOutputs(spec, false), r)
+	if runErr != nil || res.Detached || res.Remote.State != RemoteNotStarted {
 		return res, runErr
 	}
-	// ssh 自己失败时退出码是 255，和远端命令的退出码区分开。
-	if res.ExitCode == 255 && looksLikeConnectError(res.Stderr) {
+	switch {
+	case res.TimedOut:
+		return res, &ConnectError{Host: spec.SSH, Detail: notStartedDetail(res, r.ask)}
+	case res.ExitCode == 255 && looksLikeConnectError(res.Stderr):
 		return res, &ConnectError{Host: spec.SSH, Detail: strings.TrimSpace(res.Stderr)}
 	}
 	return res, nil
 }
 
 func (s *SSH) Start(ctx context.Context, spec Spec) (Process, error) {
-	pctx, stop := context.WithCancel(ctx)
-	cmd, out, err := s.command(pctx, spec, spec.MergeStderr)
-	if err != nil {
-		stop()
-		return nil, err
-	}
-	p, err := startProcess(cmd, out, stop)
+	cmd, r, err := s.tracked(spec)
 	if err != nil {
 		return nil, err
 	}
+	p, err := startProcess(cmd, newOutputs(spec, spec.MergeStderr), r)
+	if err != nil {
+		return nil, err
+	}
+	p.stopWith(ctx)
 	return p, nil
+}
+
+// notStartedDetail 说明超时前命令还没在远端开始。
+// sure 表示命令要等回应才执行，没开始就一定没执行。
+func notStartedDetail(res Result, sure bool) string {
+	msg := fmt.Sprintf("超时：等了 %s 还没连上（机器不在线、网络不通，或还在等审批），已断开", res.Duration.Round(time.Millisecond))
+	if sure {
+		msg += "；命令没有执行"
+	}
+	if s := strings.TrimSpace(res.Stderr); s != "" {
+		msg += "\n" + s
+	}
+	return msg
 }
 
 func looksLikeConnectError(stderr string) bool {
 	for _, k := range []string{
 		"ssh:", "Connection ", "Connection refused", "Permission denied",
 		"Host key verification failed", "Could not resolve hostname",
+		"Timeout, server ", "client_loop: ", "Broken pipe",
 	} {
 		if strings.Contains(stderr, k) {
 			return true

@@ -56,6 +56,13 @@ type Spec struct {
 	// ctx 被取消（而不是超时）时不调用，直接杀掉。Process.Out 是 stdout 与 stderr
 	// 按到达顺序合并的输出，从进程启动起算。
 	Detach func(Process) bool
+	// Repeatable 表示多执行一遍也无妨，例如只读命令、写之前会核对内容的脚本。别的远端命令
+	// 要先和 runabout 一问一答才开始执行（见 startMark），这类命令省掉这个来回。
+	Repeatable bool
+
+	// reconnect 报告现在能不能另开一条 ssh 去查、去终止远端命令，由 Fleet 填；nil 表示能。
+	// 要审批的机器没有现成授权时不能：那会再弹一次审批。
+	reconnect func(context.Context) bool
 }
 
 // Result 是一次前台执行的结果。
@@ -73,6 +80,11 @@ type Result struct {
 	Canceled bool
 	// Detached 表示超时后进程交给了 Spec.Detach，仍在运行；ExitCode 无意义。
 	Detached bool
+	// Lingering 表示主进程已经结束（ExitCode 有效），但它用 & 留下的子进程还占着输出。
+	// 子进程继续运行，之后的输出不再收集。
+	Lingering bool
+	// Remote 是远端命令的下落：ssh 是我们断开的，或自己中途断了时才有内容。
+	Remote Fate
 }
 
 // Process 是一个已启动、尚未结束的进程。
@@ -81,8 +93,16 @@ type Process interface {
 	// Out 是 MergeStderr 时的合并输出；交给 Spec.Detach 的进程是 stdout 与 stderr
 	// 按到达顺序合并的一份；其余情况是 stdout。
 	Out() *CapWriter
-	// Wait 等进程结束，可以多次调用。
+	// Wait 等进程结束、输出读完，可以多次调用。
 	Wait() (int, error)
+	// Lingering 在主进程已经结束、它留下的子进程还占着输出时返回主进程的退出码和 true。
+	Lingering() (int, bool)
+	// Fate 是远端命令的下落，含义同 Result.Remote；本机进程恒为零值。
+	Fate() Fate
+	// Recheck 在远端命令可能还在跑时连回去再看一眼，返回最新的下落。
+	Recheck() Fate
+	// Begun 报告命令是否已经开始执行；远端命令在连上之前返回 false。
+	Begun() bool
 	Signal(syscall.Signal) error
 }
 
@@ -208,8 +228,7 @@ func (f *Fleet) Run(ctx context.Context, spec Spec) (Result, error) {
 	if h.Local {
 		return f.local.Run(ctx, spec)
 	}
-	spec.SSH = h.SSH
-	return f.ssh.Run(ctx, spec)
+	return f.ssh.Run(ctx, f.overSSH(h, spec))
 }
 
 // Start 在 target 上启动一个不等待的进程。
@@ -222,8 +241,15 @@ func (f *Fleet) Start(ctx context.Context, spec Spec) (Process, error) {
 	if h.Local {
 		return f.local.Start(ctx, spec)
 	}
+	return f.ssh.Start(ctx, f.overSSH(h, spec))
+}
+
+func (f *Fleet) overSSH(h Host, spec Spec) Spec {
 	spec.SSH = h.SSH
-	return f.ssh.Start(ctx, spec)
+	if h.Approval {
+		spec.reconnect = func(ctx context.Context) bool { return f.ApprovalAllowed(ctx, h.Name) }
+	}
+	return spec
 }
 
 // ApprovalAllowed 执行 approval_check 判断某台需审批的机器当前是否已授权。
@@ -284,9 +310,11 @@ func BuildRemoteCommand(spec Spec) (string, error) {
 		b.WriteString("; ")
 	}
 	if spec.Workdir != "" {
+		// 进不去就退出整个 shell，命令另起一行：写成 "cd 目录 && 命令" 的话，&& 只管到
+		// 命令里第一个分号、换行或 ||，后半截会在家目录里照常执行。
 		b.WriteString("cd -- ")
 		b.WriteString(QuotePath(spec.Workdir))
-		b.WriteString(" && ")
+		b.WriteString(" || exit 1\n")
 	}
 	b.WriteString(spec.Command)
 	return b.String(), nil

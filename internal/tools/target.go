@@ -198,17 +198,11 @@ func (d *Deps) resolveTargetFor(p mcp.Principal, name string) (targetInfo, error
 // fsFor 返回目标机器上的文件操作层与路径守卫。
 func (d *Deps) fsFor(t targetInfo) (fleet.FS, *policy.PathGuard) {
 	guard := d.Paths.ForTarget(t.name)
+	limit := max(d.Cfg.Tools.FS.MaxReadBytes, d.Cfg.Tools.FS.MaxImageBytes, d.Cfg.Tools.FS.MaxImageSourceBytes)
 	if !t.remote {
-		return fleet.LocalFS{}, guard
+		return fleet.LocalFS{MaxBytes: limit}, guard
 	}
-	limit := d.Cfg.Tools.FS.MaxReadBytes
-	if d.Cfg.Tools.FS.MaxImageBytes > limit {
-		limit = d.Cfg.Tools.FS.MaxImageBytes
-	}
-	if d.Cfg.Tools.FS.MaxImageSourceBytes > limit {
-		limit = d.Cfg.Tools.FS.MaxImageSourceBytes
-	}
-	return &fleet.RemoteFS{Runner: d.fleetOrLocal(), Target: t.name, MaxBytes: limit}, guard
+	return &fleet.RemoteFS{Runner: d.fleetOrLocal(), Target: t.name, MaxBytes: limit, Timeout: d.Cfg.Tools.Shell.DefaultTimeout}, guard
 }
 
 // remoteJoin 把相对路径接到 base 下。~ 开头的路径把 ~ 后面的部分锚定到根，
@@ -263,13 +257,48 @@ func targetError(target string, err error) string {
 	return fmt.Sprintf("[%s] %v", target, err)
 }
 
+// remoteStateNames 是下落在 structuredContent 里的写法。
+var remoteStateNames = map[fleet.RemoteState]string{
+	fleet.RemoteNotStarted: "not_started", fleet.RemoteStopped: "stopped",
+	fleet.RemoteRunning: "running", fleet.RemoteUnknown: "unknown",
+}
+
+// fateMeta 把远端命令的下落写进 structuredContent，没什么可说的就不写。
+func fateMeta(meta map[string]any, f fleet.Fate) {
+	if name := remoteStateNames[f.State]; name != "" {
+		meta["remote_state"] = name
+		if f.PID > 0 {
+			meta["remote_pid"] = f.PID
+		}
+	}
+}
+
+// stillRunning 说明远端命令还在跑或可能还在跑，以及重试之前怎么确认。
+func stillRunning(target string, f fleet.Fate) string {
+	pid := ""
+	if f.PID > 0 {
+		pid = fmt.Sprintf("（远端进程号 %d）", f.PID)
+	}
+	msg := fmt.Sprintf("命令还在 [%s] 上运行%s", target, pid)
+	if f.State != fleet.RemoteRunning {
+		msg = fmt.Sprintf("命令可能还在 [%s] 上运行%s，没能确认：%s", target, pid, f.Detail)
+	}
+	msg += "。别急着重跑，那样可能执行两遍；先在那台机器上确认"
+	if f.PID > 0 {
+		msg += fmt.Sprintf("，例如 ps -p %d", f.PID)
+	}
+	return msg + "。"
+}
+
 func connectHint() string {
 	return "先用 servers 看它在不在线。"
 }
 
+// isConnectError 报告是不是机器连不上或没有响应，这时换个文件再试也没用。
 func isConnectError(err error) bool {
 	var ce *fleet.ConnectError
-	return errors.As(err, &ce)
+	var te *fleet.TimeoutError
+	return errors.As(err, &ce) || errors.As(err, &te)
 }
 
 func resultHeader(target string, exit int, dur string, workdir string) string {
@@ -327,6 +356,28 @@ func resolveWritePath(d *Deps, t targetInfo, guard *policy.PathGuard, p string) 
 		return resolveRemotePath(d, t, guard, p, true)
 	}
 	return guard.CheckWrite(p)
+}
+
+// resolveEntryPath 返回 p 这个名字本身的路径：上级目录解开软链，最后一级保留原样。
+// 删除和改名动的是名字，p 是软链时不能落到它指向的文件上。abs 是 resolveWritePath 的结果，
+// 那里已经按解开后的路径查过黑名单，这里再查一遍名字本身的。
+func resolveEntryPath(t targetInfo, guard *policy.PathGuard, p, abs string) (string, error) {
+	if t.remote {
+		return abs, nil // 远端路径本来就没解开过
+	}
+	p = strings.TrimRight(p, "/")
+	dir, base := ".", p
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		dir, base = p[:i+1], p[i+1:]
+	}
+	if base == "" || base == "." || base == ".." || p == "~" {
+		return abs, nil
+	}
+	dir, err := guard.Resolve(dir)
+	if err != nil {
+		return "", err
+	}
+	return guard.CheckWriteLiteral(path.Join(dir, base))
 }
 
 func resolveRemotePath(d *Deps, t targetInfo, guard *policy.PathGuard, p string, write bool) (string, error) {

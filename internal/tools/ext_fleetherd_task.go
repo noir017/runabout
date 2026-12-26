@@ -148,7 +148,11 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		return mcp.ToolError("%s", scrubSecret(err.Error(), secretToken)), nil
 	}
 	if res.TimedOut {
-		return mcp.ToolError("%sfleetherd_task %s 执行超时（%s）", label(target), action, cfg.Timeout), nil
+		msg := fmt.Sprintf("%sfleetherd_task %s 执行超时（%s）", label(target), action, cfg.Timeout)
+		if res.Remote.MaybeRunning() {
+			msg += "。" + stillRunning(target.name, res.Remote)
+		}
+		return mcp.ToolError("%s", msg), nil
 	}
 	stdout := scrubSecret(strings.TrimRight(res.Stdout, "\n"), secretToken)
 	stderr := scrubSecret(strings.TrimRight(res.Stderr, "\n"), secretToken)
@@ -163,7 +167,7 @@ func (t *fleetherdTaskTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp
 		return mcp.ToolError("%sfleetherd_task %s 失败：%s", label(target), action, msg), nil
 	}
 	if res.Truncated {
-		if n := t.d.spillNotice("", res.StdoutSpill, t.d.spillReadTarget(cc.Principal, target), false); n != "" {
+		if n := t.d.spillNotice(cc.Principal, "", res.StdoutSpill, target.remote, false); n != "" {
 			stdout += "\n\n" + n
 		} else {
 			stdout += "\n\n⚠️ 输出过长，已省略中间部分"
@@ -230,7 +234,7 @@ func (t *fleetherdTaskTool) loadBridgeMapping(cc *mcp.CallContext, target target
 	// 仅 fleetherd_task 内部直接经 fleet.FS 读取映射文件（绕过对模型生效的 PathGuard）。
 	var fsys fleet.FS
 	if target.remote {
-		fsys = &fleet.RemoteFS{Runner: t.d.fleetOrLocal(), Target: target.name, MaxBytes: 64 << 10}
+		fsys = &fleet.RemoteFS{Runner: t.d.fleetOrLocal(), Target: target.name, MaxBytes: 64 << 10, Timeout: t.d.Cfg.Tools.Shell.DefaultTimeout}
 	} else {
 		fsys = fleet.LocalFS{}
 	}

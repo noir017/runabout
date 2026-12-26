@@ -57,8 +57,8 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 
 这种拆分是有意设计的：
 
-- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），只返回头尾共 `tools.shell.preview_bytes`（默认 8000 字节）的预览和文件路径，其余用 `read` / `search` 查；没能落盘时头尾仍给足 `max_output_bytes`。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
-- `shell_output` + `shell_kill` 补全长任务的生命周期管理；`shell_output` 带 `only_new=true` 与 `wait_ms` 时，一旦有新输出（短暂稳定后）就会提前返回，不必等满整个等待时间。两者都只看得到凭据有权访问的机器上的任务（`allowed_targets`）。
+- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），只返回头尾共 `tools.shell.preview_bytes`（默认 8000 字节）的预览和文件路径，其余用 `read` / `search` 查；没能落盘，或凭据用不了本机、读不到落盘文件（例如纯远端网关）而不落盘时，头尾仍给足 `max_output_bytes`。落盘文件再大也能用 `read` 带 `offset`/`limit` 分段读，任务还在跑时不会被清理。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
+- `shell_output` + `shell_kill` 补全长任务的生命周期管理；`shell_output` 带 `only_new=true` 与 `wait_ms` 时，一旦有新输出（短暂稳定后）就会提前返回，不必等满整个等待时间。两者都只看得到凭据有权访问的机器上的任务（`allowed_targets`）。对远端机器，`shell_kill`、超时和客户端断开都会到那台机器上终止命令，不只是断开 ssh；没能确认时会写明可能还在运行，并给出远端进程号。超时前一直没连上的命令按"没有执行"返回，不转成后台任务。
 - `read` + `edit` / `apply_patch` 提供比无限制写文件更安全的编辑流程：`edit` 贴合多数非 OpenAI 模型的训练格式，`apply_patch` 覆盖多处、多文件、重命名和删除的原子改动。
 - `search` + `glob` 提供代码库导航，无需额外增加目录列举工具。
 
@@ -110,9 +110,11 @@ fleet:
 
 **自定义本机名**：本机在 `target` 里默认叫 `local`。runabout 直接装在某台机器上、而客户端原来是经 SSH 操作这台机器时，可以用 `local_name` 沿用原来的名字（`local_desc` 是它在 `servers` 里的说明），客户端写的 `target` 不用改；`local` 仍作为本机的别名被接受，配置里写 `local` 的地方（`default_target`、`allowed_targets`、`target_deny_paths`、扩展的 `target`）也一样。
 
+远端读写文件的每一步以 `tools.shell.default_timeout` 为限，机器卡住时会报错返回，不会一直挂着。`ssh_command` 保持默认值时自动加上断线检测（`ServerAliveInterval=30`、`ServerAliveCountMax=4`），自己定制过的原样使用。没有默认加 `ConnectTimeout`：它对 `ProxyCommand` 也计时，审批卡在那里的机器会还没批就断开。
+
 标了 `approval: true` 的机器只有在 `approval_check` 退出 0 时才探测，否则跳过探测并显示"未探测"。runabout 不实现审批，审批由 SSH 层阻塞等待。
 
-远端文件写回是原地覆盖（`cat > 文件`），inode 不变；多文件补丁写到一半断线无法回滚，结果里会列出已写入和未写入的文件。远端路径黑名单按字面匹配，不解析符号链接。
+写文件要么整份写成，要么原文件不变，本机和远端都是：新内容先写进同目录的临时文件，核对无误再改名换上去，断线或磁盘写满都不会损坏原文件。inode 会变；没法这样替换的文件（被单独挂进容器、有硬链接、保不住属主或权限、所在目录不可写）会拒绝并说明原因。文件在读取之后被别人改过也会拒绝写入。多文件补丁写到一半断线无法回滚，结果里会列出已写入和未写入的文件。远端路径黑名单按字面匹配，不解析符号链接。
 
 ## 上游 MCP 透传
 

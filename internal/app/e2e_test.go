@@ -20,7 +20,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -744,7 +743,7 @@ func TestSessionTermination(t *testing.T) {
 }
 
 // fleetHarness 配两台假机器：web1 直连，nas 需审批。ssh_command 指向桩脚本，
-// 桩脚本把远端命令放在本机执行，所以 inode 这类语义和真远端一致。
+// 桩脚本把远端命令放在本机执行，所以文件权限这类语义和真远端一致。
 func fleetHarness(t *testing.T) *harness {
 	t.Helper()
 	stub := filepath.Join(t.TempDir(), "stub-ssh")
@@ -815,11 +814,6 @@ func TestFleetOverMCP(t *testing.T) {
 		t.Fatalf("远端 read 失败: %s", out)
 	}
 
-	before, err := os.Stat(remoteFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inoBefore := before.Sys().(*syscall.Stat_t).Ino
 	patch := "*** Begin Patch\n*** Update File: " + remoteFile + "\n@@\n-world\n+世界\n*** End Patch"
 	out, isErr = h.callTool("apply_patch", map[string]any{"target": "web1", "patch": patch})
 	if isErr {
@@ -829,8 +823,8 @@ func TestFleetOverMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ino := after.Sys().(*syscall.Stat_t).Ino; ino != inoBefore {
-		t.Errorf("远端写回后 inode 变了：%d -> %d", inoBefore, ino)
+	if after.Mode().Perm() != 0o640 {
+		t.Errorf("远端写回后权限变了：%o", after.Mode().Perm())
 	}
 	data, err := os.ReadFile(remoteFile)
 	if err != nil {

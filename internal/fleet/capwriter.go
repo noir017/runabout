@@ -141,6 +141,7 @@ func (w *CapWriter) EnsureSpill() bool {
 	w.openSpillLocked()
 	if w.closed {
 		w.closeSpillFileLocked()
+		liveSpills.Delete(w.spillPath)
 	}
 	return w.spillPath != ""
 }
@@ -172,6 +173,7 @@ func (w *CapWriter) writeSpillLocked(chunk []byte) {
 		w.spillCapped = false
 		w.closeSpillFileLocked()
 		if path != "" {
+			liveSpills.Delete(path)
 			_ = os.Remove(path)
 		}
 		return
@@ -194,6 +196,7 @@ func (w *CapWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
+	liveSpills.Delete(w.spillPath)
 	if w.spillFile == nil {
 		return nil
 	}
@@ -210,6 +213,7 @@ func (w *CapWriter) DiscardSpill() {
 	w.spillDisabled = true
 	w.closeSpillFileLocked()
 	if w.spillPath != "" {
+		liveSpills.Delete(w.spillPath)
 		_ = os.Remove(w.spillPath)
 		w.spillPath = ""
 	}

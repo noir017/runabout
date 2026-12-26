@@ -3,13 +3,16 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
 )
 
@@ -65,7 +68,7 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - raw=true 时不加行号，适合需要原样内容的场景。
 - 图片（png/jpg/gif/webp/bmp）会以图像形式返回；长边超过 %d 像素或处理后超过 %s 时自动缩小并转成 JPEG。%s%s
 - 服务端启用视觉描述时，图片后还会附一段文字说明。
-- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file。
+- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file；管道、设备等特殊文件不读。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
 			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, props, "path"),
@@ -110,6 +113,9 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if st.IsDir {
 		return mcp.ToolError("%s%s 是目录，请用 list_dir", label(target), abs), nil
 	}
+	if st.Special != "" {
+		return mcp.ToolError("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special), nil
+	}
 	fs := t.d.Cfg.Tools.FS
 	head, headErr := fsys.ReadHead(cc.Ctx, abs, 512)
 	mime, isImg := sniffImageMime(head)
@@ -125,6 +131,8 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 			return mcp.ToolError("%s图片 %s 有 %s，超过原始大小上限 %s；请先用 shell 里的图像工具缩小后再读",
 				label(target), abs, humanBytes(st.Size), humanBytes(int64(fs.MaxImageSourceBytes))), nil
 		}
+	} else if st.Size > int64(fs.MaxReadBytes) && (a.Offset > 0 || a.Limit > 0) {
+		return t.readPart(cc, target, fsys, abs, st.Size, a), nil
 	} else if st.Size > int64(fs.MaxReadBytes) {
 		return mcp.ToolError("%s文件 %s 有 %s，超过单次读取上限 %s；请用 offset/limit 分段读，"+
 			"或用 shell 里的 sed -n / rg 定位后再读",
@@ -143,8 +151,7 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		return t.readImage(cc, label(target), abs, mime, data, auditTarget(target), a.ImageURL), nil
 	}
 	if isBinary(data) {
-		return mcp.ToolError("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
-			label(target), abs, humanBytes(st.Size), abs, abs), nil
+		return mcp.ToolError("%s", binaryNote(target, abs, st.Size, data)), nil
 	}
 
 	offset := a.Offset
@@ -156,7 +163,7 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		limit = fs.DefaultLines
 	}
 
-	text, meta := formatLines(string(data), offset, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
+	text, meta := formatLines(string(data), 0, offset, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
 	meta["path"] = abs
 	meta["size_bytes"] = st.Size
 	if target.labeled {
@@ -179,9 +186,53 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	return mcp.Text(header.String() + "\n\n" + text).WithStructured(meta), nil
 }
 
-// formatLines 按行切片并可选加行号。累计超过 maxBytes（<= 0 不限）就停在上一个整行，
+// readPart 分段读超过 max_read_bytes 的文件：只取要的那几行，不把整个文件读进来。
+func (t *readTool) readPart(cc *mcp.CallContext, target targetInfo, fsys fleet.FS, abs string, size int64, a readArgs) *mcp.CallToolResult {
+	fs := t.d.Cfg.Tools.FS
+	offset, limit := max(a.Offset, 1), a.Limit
+	if limit <= 0 {
+		limit = fs.DefaultLines
+	}
+	// 多要一行，用来判断后面还有没有。
+	data, err := fsys.ReadLines(cc.Ctx, abs, offset, limit+1, fs.MaxReadBytes)
+	switch {
+	case isConnectError(err):
+		return mcp.ToolError("%s", targetError(target.name, err))
+	case err != nil:
+		return mcp.ToolError("%s读取 %s 失败：%v", label(target), abs, err)
+	case len(data) == 0:
+		return mcp.ToolError("%s%s（%s）没有第 %d 行，文件没有这么长", label(target), abs, humanBytes(size), offset)
+	case isBinary(data):
+		return mcp.ToolError("%s", binaryNote(target, abs, size, data))
+	}
+	capped := len(data) >= fs.MaxReadBytes
+	if i := bytes.LastIndexByte(data, '\n'); capped && i >= 0 {
+		data = data[:i+1] // 最后一行没取全，留给下一段
+	}
+	text, meta := formatLines(string(data), offset-1, 1, limit, fs.MaxLineChars, fs.MaxOutputBytes, a.Raw)
+	more := meta["truncated_lines"] == true || capped
+	meta["truncated_lines"] = more
+	meta["path"], meta["size_bytes"] = abs, size
+	if target.labeled {
+		meta["target"] = target.name
+	}
+	header := fmt.Sprintf("%s%s（%s）\n显示第 %v-%v 行", label(target), abs, humanBytes(size), meta["start_line"], meta["end_line"])
+	if more {
+		delete(meta, "total_lines") // 没读到末尾，不知道一共多少行
+		if meta["byte_limited"] == true {
+			header += fmt.Sprintf("（单次最多返回约 %d 字节）", fs.MaxOutputBytes)
+		}
+		header += fmt.Sprintf("；还有内容未显示，可继续用 offset=%v 读取", meta["next_offset"])
+	} else {
+		header += "，已到文件末尾"
+	}
+	return mcp.Text(header + "\n\n" + text).WithStructured(meta)
+}
+
+// formatLines 按行切片并可选加行号。content 前面还有 skipped 行没包含在内，行号从那之后算起；
+// offset 是相对 content 的。累计超过 maxBytes（<= 0 不限）就停在上一个整行，
 // 至少返回一行，保证按 next_offset 续读总能往前走。
-func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw bool) (string, map[string]any) {
+func formatLines(content string, skipped, offset, limit, maxLineChars, maxBytes int, raw bool) (string, map[string]any) {
 	lines := strings.Split(content, "\n")
 	// 末尾换行会产生一个空元素，不算作一行。
 	if n := len(lines); n > 0 && lines[n-1] == "" {
@@ -205,7 +256,7 @@ func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw 
 			ln = truncate(ln, maxLineChars) + fmt.Sprintf("[本行共 %d 字符，已截断]", len(ln))
 		}
 		if !raw {
-			ln = fmt.Sprintf("%6d\t%s", start+i+1, ln)
+			ln = fmt.Sprintf("%6d\t%s", skipped+start+i+1, ln)
 		}
 		if maxBytes > 0 && i > 0 && sb.Len()+len(ln)+1 > maxBytes {
 			end = start + i
@@ -216,11 +267,11 @@ func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw 
 		sb.WriteString("\n")
 	}
 	meta := map[string]any{
-		"total_lines":     total,
-		"start_line":      start + 1,
-		"end_line":        end,
+		"total_lines":     skipped + total,
+		"start_line":      skipped + start + 1,
+		"end_line":        skipped + end,
 		"truncated_lines": end < total,
-		"next_offset":     end + 1,
+		"next_offset":     skipped + end + 1,
 	}
 	if byteLimited {
 		meta["byte_limited"] = true
@@ -229,6 +280,37 @@ func formatLines(content string, offset, limit, maxLineChars, maxBytes int, raw 
 		return "(空文件)", meta
 	}
 	return strings.TrimRight(sb.String(), "\n"), meta
+}
+
+// binaryNote 说明为什么不能按文本显示，以及改用什么看。
+func binaryNote(target targetInfo, abs string, size int64, data []byte) string {
+	if looksLikeGBK(data) {
+		return fmt.Sprintf("%s%s（%s）不是 UTF-8 文本，像是 GBK 编码。请用 shell 转码后查看：iconv -f GB18030 -t UTF-8 -- %s",
+			label(target), abs, humanBytes(size), fleet.QuotePath(abs))
+	}
+	return fmt.Sprintf("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
+		label(target), abs, humanBytes(size), abs, abs)
+}
+
+// looksLikeGBK 报告 data 的开头是不是全由 ASCII 文本和 GBK 双字节组成。
+func looksLikeGBK(data []byte) bool {
+	data = data[:min(len(data), 8192)]
+	pairs := 0
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '\t' || c == '\n' || c == '\r' || c >= 0x20 && c < 0x7F:
+		case c < 0x81 || c == 0xFF:
+			return false
+		case i+1 == len(data): // 正好截在一个字中间
+		default:
+			i++
+			if d := data[i]; d < 0x40 || d == 0x7F || d == 0xFF {
+				return false
+			}
+			pairs++
+		}
+	}
+	return pairs > 0
 }
 
 // isBinary 用"含 NUL 字节或大量非法 UTF-8"来判断二进制。
@@ -331,25 +413,24 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		}
 	}
 
-	existed := false
-	var oldSize int64
-	if st, err := os.Stat(abs); err == nil {
-		existed = true
-		oldSize = st.Size()
-		mode = st.Mode().Perm()
+	unlock, err := t.d.files.lock(cc.Ctx, t.d.fleetOrLocal().LocalName(), abs)
+	if err != nil {
+		return mcp.ToolError("等待 %s 的其它改动时调用已结束，没有改动", abs), nil
 	}
-
-	if a.Append {
-		f, err := os.OpenFile(abs, os.O_APPEND|os.O_CREATE|os.O_WRONLY, mode)
-		if err != nil {
-			return mcp.ToolError("打开 %s 失败: %v", abs, err), nil
-		}
-		defer f.Close()
-		if _, err := f.WriteString(a.Content); err != nil {
-			return mcp.ToolError("追加写入失败: %v", err), nil
-		}
-	} else if err := atomicWrite(abs, []byte(a.Content), mode); err != nil {
-		return mcp.ToolError("写入 %s 失败: %v", abs, err), nil
+	defer unlock()
+	fsys := fleet.LocalFS{NewFileMode: mode, MaxBytes: max(t.d.Cfg.Tools.FS.MaxReadBytes, t.d.Cfg.Tools.FS.MaxWriteBytes)}
+	old, err := fsys.ReadFile(cc.Ctx, abs)
+	existed, oldSize := err == nil, int64(len(old))
+	switch content := []byte(a.Content); {
+	case existed && a.Append:
+		err = fsys.Replace(cc.Ctx, abs, old, append(slices.Clone(old), content...))
+	case existed:
+		err = fsys.Replace(cc.Ctx, abs, old, content)
+	case errors.Is(err, os.ErrNotExist):
+		err = fsys.Create(cc.Ctx, abs, content)
+	}
+	if err != nil {
+		return mcp.ToolError("写入 %s 失败：%s", abs, writeFailure(err)), nil
 	}
 
 	action := "创建"
@@ -371,30 +452,4 @@ func (t *writeTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToo
 		"path": abs, "bytes": len(a.Content), "lines": lines,
 		"existed": existed, "old_size": oldSize, "append": a.Append,
 	}), nil
-}
-
-// atomicWrite 先写同目录临时文件再 rename，避免写坏原文件。
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

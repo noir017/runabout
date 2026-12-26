@@ -350,3 +350,35 @@ func TestCapWriterSpillConcurrent(t *testing.T) {
 		t.Fatalf("并发落盘字节数不一致: info=%+v fileLen=%d", info, len(got))
 	}
 }
+
+// 任务还在跑、输出安静了一阵：清理旧文件时不能把它的落盘文件删掉；任务结束后照常清理。
+func TestSpillCleanupSparesLiveFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := SpillConfig{Dir: dir, MaxBytes: 1 << 10, MaxFiles: 3}
+	live := NewCapWriterWithSpill(10, cfg)
+	_, _ = live.Write([]byte(strings.Repeat("a", 2000))) // 到了单文件上限，但任务还没结束
+	path := live.SpillInfo().Path
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	churn := func() {
+		for range 5 {
+			w := NewCapWriterWithSpill(10, cfg)
+			_, _ = w.Write([]byte(strings.Repeat("b", 100)))
+			_ = w.Close()
+		}
+	}
+	churn()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("任务还在跑，落盘文件却被清理了: %v", err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) > 3 {
+		t.Errorf("还在写的也占名额，总数不应超过 3，得到 %d", len(es))
+	}
+	_ = live.Close()
+	churn()
+	if _, err := os.Stat(path); err == nil {
+		t.Error("任务结束后应照常清理")
+	}
+}

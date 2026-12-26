@@ -64,7 +64,7 @@ func (t *searchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - glob 用来限定文件范围，例如 "*.go"、"**/*.{ts,tsx}"、"!vendor/**"。
 - files_only=true 只列出命中的文件名，适合先摸清范围。
 - context_lines 输出命中行前后各 N 行上下文。
-- 默认最多返回 %d 条，超出会提示收窄条件。
+- 默认最多返回 %d 条，超出会提示收窄条件；很长的行只给命中附近的一段。
 - 默认跳过 .git、node_modules、vendor 等目录；hidden=true 时也搜隐藏文件。%s`,
 			engineDoc, t.d.Cfg.Tools.Search.MaxResults, remoteDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
@@ -91,8 +91,11 @@ func (t *searchTool) ripgrep() string {
 	if !cfg.UseRipgrep {
 		return ""
 	}
-	if cfg.RipgrepPath != "" {
-		return cfg.RipgrepPath
+	if p := cfg.RipgrepPath; p != "" {
+		if abs, err := filepath.Abs(p); err == nil && strings.Contains(p, "/") {
+			return abs // rg 在搜索起点里运行，相对路径会找错地方
+		}
+		return p
 	}
 	if p, err := exec.LookPath("rg"); err == nil {
 		return p
@@ -134,15 +137,23 @@ func (t *searchTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTo
 	if target.remote {
 		return t.searchRemote(cc.Ctx, target, guard, a, abs, max)
 	}
-	if _, err := os.Stat(abs); err != nil {
+	st, err := os.Stat(abs)
+	if err != nil {
 		return mcp.ToolError("搜索起点 %s 不可用: %v", abs, err), nil
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real // rg 按真实路径匹配 glob
 	}
 
 	ctx, cancel := context.WithTimeout(cc.Ctx, cfg.Timeout)
 	defer cancel()
 
 	if rg := t.ripgrep(); rg != "" {
-		res, err := t.searchWithRipgrep(ctx, target, guard, rg, a, abs, max)
+		dir := abs
+		if !st.IsDir() {
+			dir = filepath.Dir(abs)
+		}
+		res, err := t.searchWithRipgrep(ctx, target, guard, rg, a, abs, dir, max)
 		if err == nil {
 			return res, nil
 		}
@@ -186,12 +197,16 @@ func rgSearchArgs(a searchArgs, ignoreDirs []string, max int) []string {
 // rgOutputBudget 是读 rg 输出的字节上限，防超长行（压缩过的 js 之类）撑爆内存。
 const rgOutputBudget = 4 << 20
 
-func (t *searchTool) searchWithRipgrep(ctx context.Context, target targetInfo, guard *policy.PathGuard, rg string, a searchArgs, root string, max int) (*mcp.CallToolResult, error) {
+// searchWithRipgrep 在 dir（起点所在目录）里运行 rg：它的 --glob 相对自己的当前目录匹配，
+// 不是相对传入的起点。在别处运行的话，src/**/*.ts 什么都匹配不到，从 node_modules 里面
+// 起搜时排除规则还会把整个起点排掉。
+func (t *searchTool) searchWithRipgrep(ctx context.Context, target targetInfo, guard *policy.PathGuard, rg string, a searchArgs, root, dir string, max int) (*mcp.CallToolResult, error) {
 	args := append(rgSearchArgs(a, t.d.Cfg.Tools.Search.IgnoreDirs, max), root)
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := exec.CommandContext(runCtx, rg, args...)
+	cmd.Dir = dir
 	errOut := newCapWriter(64 << 10)
 	cmd.Stderr = errOut
 	stdout, err := cmd.StdoutPipe()
@@ -203,13 +218,14 @@ func (t *searchTool) searchWithRipgrep(ctx context.Context, target targetInfo, g
 	}
 	// 多要一条用于判断"是否还有更多结果"；拿够就结束 rg，不让它把整棵树搜完。
 	lines, full := collectLines(stdout, max+1, rgOutputBudget, func(line string) bool {
-		return !searchLineDenied(line, a.FilesOnly, guard.IsReadDenied)
+		return !searchLineDenied(line, a, guard.IsReadDenied)
 	})
 	if full {
 		stop()
 	}
 	err = cmd.Wait()
 	timedOut := !full && ctx.Err() != nil
+	bad := parseSearchErrors(errOut.String(), root)
 
 	var ee *exec.ExitError
 	switch {
@@ -221,13 +237,15 @@ func (t *searchTool) searchWithRipgrep(ctx context.Context, target targetInfo, g
 	case errors.As(err, &ee) && ee.ExitCode() == 1:
 		// rg 用退出码 1 表示"没有匹配"。
 		return t.emptyResult(target, a, root, "ripgrep"), nil
+	case len(lines) > 0 || bad.fatal == "" && len(bad.paths) > 0:
+		// 只是有些地方读不了，搜到的照样算数。
 	default:
 		return nil, fmt.Errorf("%v: %s", err, truncate(errOut.String(), 300))
 	}
 	if len(lines) == 0 {
-		return t.emptyResult(target, a, root, "ripgrep"), nil
+		return withNote(t.emptyResult(target, a, root, "ripgrep"), bad.note(guard.IsReadDenied)), nil
 	}
-	res := t.formatMatches(target, a, root, lines, max, full, "ripgrep")
+	res := withNote(t.formatMatches(target, a, root, lines, max, full, "ripgrep"), bad.note(guard.IsReadDenied))
 	if timedOut {
 		res.Content = append(res.Content, mcp.TextContent("\n⚠️ 搜索超时，结果可能不完整；请缩小 path 范围或加上 glob 过滤"))
 	}
@@ -255,14 +273,7 @@ func collectLines(r io.Reader, limit, budget int, keep func(string) bool) (lines
 }
 
 func (t *searchTool) searchNative(ctx context.Context, target targetInfo, guard *policy.PathGuard, a searchArgs, root string, max int) (*mcp.CallToolResult, error) {
-	expr := a.Pattern
-	if a.Literal {
-		expr = regexp.QuoteMeta(expr)
-	}
-	if a.CaseInsensitive {
-		expr = "(?i)" + expr
-	}
-	re, err := regexp.Compile(expr)
+	re, err := a.goRegexp()
 	if err != nil {
 		return mcp.ToolError("正则 %q 无法编译: %v（如果本来就是要搜字面量，请设 literal=true）",
 			a.Pattern, err), nil
@@ -271,12 +282,16 @@ func (t *searchTool) searchNative(ctx context.Context, target targetInfo, guard 
 	ignore := ignoreDirSet(cfg.IgnoreDirs)
 
 	var lines []string
-	seenFiles := map[string]bool{}
+	var bad searchErrors
 	stopped := false
 
 	walkFn := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil // 权限不足之类跳过即可
+			if path == root {
+				return err
+			}
+			bad.paths = append(bad.paths, path) // 权限不足之类，跳过它接着搜
+			return nil
 		}
 		if ctx.Err() != nil {
 			stopped = true
@@ -305,20 +320,16 @@ func (t *searchTool) searchNative(ctx context.Context, target targetInfo, guard 
 		if info, err := d.Info(); err == nil && cfg.MaxFileBytes > 0 && info.Size() > cfg.MaxFileBytes {
 			return nil
 		}
-		hits, err := grepFile(path, re, a.ContextLines, max-len(lines))
-		if err != nil {
+		// 多要一条，才知道后面还有没有；够了就不再往下找。
+		hits, err := grepFile(path, re, a.ContextLines, max+1-len(lines))
+		if err != nil && len(hits) == 0 {
+			bad.paths = append(bad.paths, path)
 			return nil
 		}
-		for _, h := range hits {
-			if a.FilesOnly {
-				if !seenFiles[path] {
-					seenFiles[path] = true
-					lines = append(lines, path)
-				}
-				break
-			}
-			lines = append(lines, h)
+		if a.FilesOnly && len(hits) > 0 {
+			hits = []string{path}
 		}
+		lines = append(lines, hits...)
 		if len(lines) > max {
 			stopped = true
 			return filepath.SkipAll
@@ -337,10 +348,13 @@ func (t *searchTool) searchNative(ctx context.Context, target targetInfo, guard 
 		return mcp.ToolError("遍历 %s 失败: %v", root, err), nil
 	}
 
+	var res *mcp.CallToolResult
 	if len(lines) == 0 {
-		return t.emptyResult(target, a, root, "内置引擎"), nil
+		res = t.emptyResult(target, a, root, "内置引擎")
+	} else {
+		res = t.formatMatches(target, a, root, lines, max, false, "内置引擎")
 	}
-	res := t.formatMatches(target, a, root, lines, max, false, "内置引擎")
+	res = withNote(res, bad.note(guard.IsReadDenied))
 	if stopped && ctx.Err() != nil {
 		res.Content = append(res.Content, mcp.TextContent("\n⚠️ 搜索超时，结果可能不完整；请缩小 path 范围或加上 glob 过滤"))
 	}
@@ -431,8 +445,26 @@ func (t *searchTool) emptyResult(target targetInfo, a searchArgs, root, engine s
 // formatMatches 拼结果；more 表示上游还有没读完的输出（行数没超 max 也算截断）。
 func (t *searchTool) formatMatches(target targetInfo, a searchArgs, root string, lines []string, max int, more bool, engine string) *mcp.CallToolResult {
 	truncated := more || len(lines) > max
-	if truncated {
-		lines = lines[:max]
+	lines = lines[:min(len(lines), max)]
+	// 压缩过的 js、单行 JSON 一行就能上百万字节：长行只留命中附近，整次再按字节封顶。
+	fsCfg := t.d.Cfg.Tools.FS
+	re, _ := a.goRegexp()
+	where, size, byteLimited := make([]string, 0, len(lines)), 0, false
+	for i, line := range lines {
+		at, body := line, 0
+		if ps := linePaths(line, a); len(ps) > 0 && !a.FilesOnly {
+			body = ps[0][1]
+			at = line[:body-1]
+		}
+		line = clipAround(line, body, fsCfg.MaxLineChars, re)
+		if size += len(line) + 1; i > 0 && fsCfg.MaxOutputBytes > 0 && size > fsCfg.MaxOutputBytes {
+			lines, truncated, byteLimited = lines[:i], true, true
+			break
+		}
+		lines[i] = line
+		if at != "--" {
+			where = append(where, at)
+		}
 	}
 	var sb strings.Builder
 	labelText := "条匹配"
@@ -443,14 +475,17 @@ func (t *searchTool) formatMatches(target targetInfo, a searchArgs, root string,
 	if strings.Contains(engine, "回退") {
 		sb.WriteString("；回退模式下 glob、context_lines 等参数可能不生效")
 	}
-	if truncated {
+	if byteLimited {
+		fmt.Fprintf(&sb, "，结果太长，已截断到约 %d 字节；请收窄 pattern / glob / path，或先用 files_only=true 看有哪些文件", fsCfg.MaxOutputBytes)
+	} else if truncated {
 		fmt.Fprintf(&sb, "，已截断到前 %d 条；请收窄 pattern / glob / path 再搜", max)
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(strings.Join(lines, "\n"))
 
 	meta := map[string]any{
-		"matches": lines, "count": len(lines),
+		// 只给位置（路径:行号），正文在上面，不再重复一份。
+		"matches": where, "count": len(lines),
 		"truncated": truncated, "root": root, "engine": engine,
 	}
 	if target.labeled {
@@ -469,7 +504,7 @@ func (t *searchTool) searchRemote(ctx context.Context, target targetInfo, guard 
 
 	script := t.remoteSearchScript(a, root, max)
 	res, err := t.d.fleetOrLocal().Run(ctx, fleet.Spec{
-		Target: target.name, Command: script, MaxOutputBytes: 4 << 20,
+		Target: target.name, Command: script, MaxOutputBytes: 4 << 20, Repeatable: true,
 	})
 	if err != nil {
 		return mcp.ToolError("%s", targetError(target.name, err)), nil
@@ -478,6 +513,10 @@ func (t *searchTool) searchRemote(ctx context.Context, target targetInfo, guard 
 		return mcp.ToolError("%s搜索超时（%s），请缩小 path 或收窄条件", label(target), timeout), nil
 	}
 	m := parseRemoteMarkers(res.Stderr)
+	if m.root != "" {
+		root = m.root
+	}
+	bad := parseSearchErrors(res.Stderr, root)
 	engine := "grep -rnE（远端回退）"
 	if m.engine == "rg" {
 		engine = "ripgrep（远端）"
@@ -487,27 +526,32 @@ func (t *searchTool) searchRemote(ctx context.Context, target targetInfo, guard 
 	if code == 0 && m.hasExit {
 		code = m.listExit
 	}
-	switch code {
-	case 0, 141: // 141：head 收够行数后 grep 吃到 SIGPIPE（rg 这种情况自己退 0）
-	case 1:
-		return t.emptyResult(target, a, root, engine), nil
+	switch {
+	case code == 0, code == 141: // 141：head 收够行数后 grep 吃到 SIGPIPE（rg 这种情况自己退 0）
+	case code == 1 && bad.root == "": // 老 grep 读不了起点也只退 1
+		return withNote(t.emptyResult(target, a, root, engine), bad.note(guard.IsReadDeniedLiteral)), nil
+	case res.Stdout != "", bad.fatal == "" && len(bad.paths) > 0:
+		// 只是有些地方读不了，搜到的照样算数。
 	default:
-		return mcp.ToolError("%s搜索失败（exit=%d）：%s", label(target), code, remoteStderrDetail(res.Stderr)), nil
+		why := bad.root
+		if why == "" {
+			why = bad.fatal
+		}
+		if why == "" {
+			why = remoteStderrDetail(res.Stderr)
+		}
+		return mcp.ToolError("%s搜索失败（exit=%d）：%s", label(target), code, why), nil
 	}
 
 	drop := guard.IsReadDeniedLiteral
 	if m.engine != "rg" {
 		// grep 不认 glob 语法，老 grep 连目录排除都没有：在这里按 rg 的口径补过滤。
-		expanded := m.root
-		if expanded == "" {
-			expanded = root
-		}
 		ignore := ignoreDirSet(t.d.Cfg.Tools.Search.IgnoreDirs)
 		drop = func(p string) bool {
 			if guard.IsReadDeniedLiteral(p) {
 				return true
 			}
-			rel, err := filepath.Rel(expanded, p)
+			rel, err := filepath.Rel(root, p)
 			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
 				return false // 起点就是这个文件，或者换算不出相对路径：不额外过滤
 			}
@@ -515,33 +559,68 @@ func (t *searchTool) searchRemote(ctx context.Context, target targetInfo, guard 
 				a.Glob != "" && !matchGlobFilter(a.Glob, rel, path.Base(p))
 		}
 	}
+	stdout := res.Stdout
+	if res.Truncated {
+		// 太多了，中间被省略：省略处前后的行都不完整，认不出是哪个文件的，只用前面完整的部分。
+		stdout, _, _ = strings.Cut(stdout, "\n…（中间省略 ")
+		stdout = stdout[:strings.LastIndexByte(stdout, '\n')+1]
+	}
 	var lines []string
-	for _, line := range splitNonEmpty(res.Stdout) {
-		if !searchLineDenied(line, a.FilesOnly, drop) {
+	for _, line := range splitNonEmpty(stdout) {
+		if !searchLineDenied(line, a, drop) {
 			lines = append(lines, line)
 		}
 	}
-	if len(lines) == 0 {
-		return t.emptyResult(target, a, root, engine), nil
+	note := bad.note(guard.IsReadDeniedLiteral)
+	if len(lines) == 0 && !res.Truncated {
+		return withNote(t.emptyResult(target, a, root, engine), note), nil
 	}
-	return t.formatMatches(target, a, root, lines, max, false, engine), nil
+	return withNote(t.formatMatches(target, a, root, lines, max, res.Truncated, engine), note), nil
 }
 
-var searchLinePathRE = regexp.MustCompile(`^(.+?)[:\-]\d+[:\-]`)
+// withNote 把 note 接在正文后面。
+func withNote(res *mcp.CallToolResult, note string) *mcp.CallToolResult {
+	if note != "" {
+		res.Content[0].Text += note
+	}
+	return res
+}
 
-// searchLineDenied 判断一行搜索输出该不该剔除：从行里取出文件路径交给 denied。
-// 用来挡掉黑名单文件，避免从父目录搜索时绕过敏感路径限制。
-func searchLineDenied(line string, filesOnly bool, denied func(string) bool) bool {
+var (
+	hitLineRE     = regexp.MustCompile(`^(.+?):\d+:`)
+	contextLineRE = regexp.MustCompile(`^(.+?)-\d+-`)
+)
+
+// linePaths 从一行结果里取文件路径，返回每种可能的读法里路径和行号各到哪里为止。
+// 命中行是 路径:行号:正文；要了上下文时还有 路径-行号-正文，两种写法光看一行分不清，都给出来。
+func linePaths(line string, a searchArgs) (out [][2]int) {
+	if a.FilesOnly {
+		return [][2]int{{len(line), len(line)}}
+	}
+	res := []*regexp.Regexp{hitLineRE}
+	if a.ContextLines > 0 {
+		res = []*regexp.Regexp{contextLineRE, hitLineRE}
+	}
+	for _, re := range res {
+		if m := re.FindStringSubmatchIndex(line); m != nil {
+			out = append(out, [2]int{m[3], m[1]})
+		}
+	}
+	return out
+}
+
+// searchLineDenied 判断一行搜索输出该不该剔除：从行里取出文件路径交给 denied，
+// 用来挡掉黑名单文件，避免从父目录搜索时绕过敏感路径限制。有一种读法不该露出就剔除。
+func searchLineDenied(line string, a searchArgs, denied func(string) bool) bool {
 	if denied == nil || line == "--" {
 		return false
 	}
-	p := line
-	if !filesOnly {
-		if m := searchLinePathRE.FindStringSubmatch(line); m != nil {
-			p = m[1]
+	for _, p := range linePaths(line, a) {
+		if denied(line[:p[0]]) {
+			return true
 		}
 	}
-	return denied(p)
+	return false
 }
 
 // remoteSearchScript 优先 rg，其次支持 --exclude-dir 等参数的 GNU/BSD grep，最后是
@@ -558,7 +637,7 @@ func (t *searchTool) remoteSearchScript(a searchArgs, root string, max int) stri
 			b.WriteString(" ")
 			b.WriteString(fleet.Quote(arg))
 		}
-		fmt.Fprintf(&b, " %s; printf 'list-exit=%%d\\n' \"$?\" >&2; }", rootArg)
+		b.WriteString(` "$root"; printf 'list-exit=%d\n' "$?" >&2; }`)
 		if capped {
 			fmt.Fprintf(&b, " | head -n %d", max+1)
 		}
@@ -566,7 +645,14 @@ func (t *searchTool) remoteSearchScript(a searchArgs, root string, max int) stri
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "printf 'root=%%s\\n' %s >&2\n", rootArg)
+	// 先进到起点所在的目录，并把起点换成真实路径：rg 的 --glob 相对它的当前目录匹配。
+	// 进不去的不管，后面的命令自己会报错。
+	fmt.Fprintf(&b, "root=%s\n", rootArg)
+	b.WriteString(`if [ -d "$root" ]; then cd -- "$root" && root=$(pwd -P)
+elif [ -e "$root" ]; then dir=${root%/*}; cd -- "${dir:-/}" && dir=$(pwd -P) && root=${dir%/}/${root##*/}
+fi
+`)
+	b.WriteString("printf 'root=%s\\n' \"$root\" >&2\n")
 	b.WriteString("if command -v rg >/dev/null 2>&1; then\n")
 	b.WriteString(run("rg", append([]string{"rg"}, rgSearchArgs(a, ignoreDirs, max)...), true))
 	// 拿 /dev/null 试一下参数认不认：0/1 是正常的有无匹配，2 是参数不支持。
@@ -587,7 +673,7 @@ func grepSearchArgs(a searchArgs, root string, ignoreDirs []string, extended boo
 	if a.FilesOnly {
 		argv = append(argv, "-l")
 	} else {
-		argv = append(argv, "-n")
+		argv = append(argv, "-n", "-H") // -H：起点是单个文件时也带上路径
 	}
 	if a.Literal {
 		argv = append(argv, "-F")

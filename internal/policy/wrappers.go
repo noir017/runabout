@@ -23,6 +23,8 @@ type optSpec struct {
 	assigns  bool            // 命令之前可以有 NAME=值
 	operands int             // 选项之后、命令之前的位置参数个数（timeout 的时长）
 	script   string          // 值本身是一段命令行的选项（env -S）
+	tail     bool            // 位置参数之后可以写 -c 脚本（flock 文件 -c 脚本）
+	shell    bool            // 剩下的词拼起来交给 sh -c（watch）
 }
 
 // wrapperSpecs 是前缀命令：它们不改变"真正要执行什么"，判定风险时应剥掉。
@@ -52,6 +54,13 @@ var wrapperSpecs = map[string]optSpec{
 		long: set(`null open-tty interactive no-run-if-empty verbose exit show-limits
 			eof replace max-lines help version`),
 		longVals: set(`arg-file delimiter max-args max-procs max-chars process-slot-var`)},
+	"flock": {flags: "sxenuoFhV", values: "wE", operands: 1, tail: true,
+		long:     set(`shared exclusive nonblock nb unlock close no-fork verbose help version`),
+		longVals: set(`timeout wait conflict-exit-code`)},
+	"watch": {flags: "bcegprtwxhv", values: "nq", attached: "d", shell: true,
+		long: set(`beep color no-color differences errexit chgexit precise no-rerun no-title no-wrap
+			no-linewrap exec help version`),
+		longVals: set(`interval equexit shotsdir`)},
 	"busybox": {flags: "s", long: set(`help install list list-full`)},
 	"toybox":  {long: set(`help version`)},
 	// runuser -u 用户 [--] 命令；不带 -u 时用法同 su，-c 的内容由 suScript 取。
@@ -74,6 +83,29 @@ var (
 	containerExecSpec = optSpec{flags: "ditTl", values: "euw", operands: 1,
 		long:     set(`detach interactive latest no-TTY no-tty privileged tty help`),
 		longVals: set(`detach-keys env env-file index preserve-fds user workdir`)}
+	// docker / podman run、create：两家的选项都收，漏写的会要求确认。
+	containerRunSpec = optSpec{flags: "ditPqT", values: "aceghlmnpuvw", operands: 1,
+		long: set(`detach disable-content-trust env-host help http-proxy init interactive no-healthcheck
+			no-hostname no-hosts no-TTY no-tty oom-kill-disable passwd privileged publish-all quiet
+			read-only read-only-tmpfs replace rm rmi rootfs sig-proxy tls-verify tty unsetenv-all
+			use-api-socket
+			build no-deps quiet-build quiet-pull remove-orphans service-ports use-aliases`),
+		longVals: set(`add-host annotation arch attach authfile blkio-weight blkio-weight-device cap-add
+			cap-drop cgroup-conf cgroup-parent cgroupns cgroups chrootdirs cidfile conmon-pidfile
+			cpu-count cpu-percent cpu-period cpu-quota cpu-rt-period cpu-rt-runtime cpu-shares cpus
+			cpuset-cpus cpuset-mems creds decryption-key detach-keys device device-cgroup-rule
+			device-read-bps device-read-iops device-write-bps device-write-iops dns dns-opt dns-option
+			dns-search domainname entrypoint env env-file env-from-file expose gidmap gpus group-add
+			group-entry health-cmd health-interval health-on-failure health-retries
+			health-start-interval health-start-period health-timeout hostname hostuser image-volume
+			init-ctr init-path io-maxbandwidth io-maxiops ip ip6 ipc isolation kernel-memory label
+			label-file link link-local-ip log-driver log-opt mac-address memory memory-reservation
+			memory-swap memory-swappiness mount name net net-alias network network-alias
+			oom-score-adj os passwd-entry personality pid pidfile pids-limit platform pod pod-id-file
+			preserve-fd preserve-fds publish pull requires restart retry retry-delay runtime sdnotify
+			seccomp-policy secret security-opt shm-size shm-size-systemd stop-signal stop-timeout
+			storage-opt subgidname subuidname sysctl systemd timeout tmpfs tz uidmap ulimit umask
+			unsetenv user userns uts variant volume volume-driver volumes-from workdir`)}
 )
 
 var numericOpt = regexp.MustCompile(`^-[-+]?[0-9]+$`)
@@ -82,7 +114,10 @@ var numericOpt = regexp.MustCompile(`^-[-+]?[0-9]+$`)
 type skipped struct {
 	next    int    // 第一个不属于它自己的词的下标
 	unknown string // 遇到的第一个不认识的选项
-	script  string // script 选项的值（env -S）
+	script  int    // script 选项的值（env -S）是第几个词，0 表示没有
+	inline  string // 值紧贴着选项写（-S脚本、--split-string=脚本）时，选项本身占的前缀
+	entry   int    // --entrypoint 的值是第几个词，0 表示没有
+	entryAt string // --entrypoint=值 写法里值之前的部分
 }
 
 // skip 跳过 argv[0] 自己的选项、赋值和位置参数。
@@ -91,12 +126,19 @@ func (s optSpec) skip(argv []string) skipped {
 	i := 1
 	// value 处理一个带值的选项：attached 是紧贴的值，没有就吃掉下一个词。
 	value := func(name, attached string, has bool) {
-		if !has && i+1 < len(argv) {
+		at, prefix := i, strings.TrimSuffix(argv[i], attached)
+		if !has {
+			if i+1 >= len(argv) {
+				return
+			}
 			i++
-			attached = argv[i]
+			at, prefix = i, ""
 		}
-		if s.script != "" && (name == s.script || name == "split-string") {
-			r.script = attached
+		switch {
+		case s.script != "" && (name == s.script || name == "split-string"):
+			r.script, r.inline = at, prefix
+		case name == "entrypoint":
+			r.entry, r.entryAt = at, prefix
 		}
 	}
 	unknown := func(a string) {
@@ -149,33 +191,45 @@ func (s optSpec) skip(argv []string) skipped {
 // peel 剥掉命令前面的 sudo/nice/env 之类，算出实际执行的 argv（总是原 argv 的后缀）。
 // 每剥一层至少少一个词，套多少层都会停。
 func (c *Cmd) peel() {
-	argv, unres, globs := c.Argv, c.Unresolved, c.Globs
-	for len(argv) > 1 {
+	at := 0 // 已经剥掉几个词
+	for len(c.Argv)-at > 1 {
+		argv, embeds := c.Argv[at:], c.embeds[at:]
 		name := baseName(argv[0])
 		spec, ok := wrapperSpecs[name]
 		if !ok {
 			break
 		}
 		r := spec.skip(argv)
-		argv, unres, globs = argv[r.next:], unres[r.next:], globs[r.next:]
 		if r.unknown != "" && c.unknownOpt == "" {
 			c.unknownOpt = name + " " + r.unknown
 		}
-		if r.script != "" {
+		if spec.shell {
+			if r.next < len(argv) {
+				c.scripts = append(c.scripts, strings.Join(embeds[r.next:], " "))
+			}
+			break
+		}
+		at += r.next
+		if r.script > 0 {
 			// env -S 把值拆成词，后面再接上剩余的参数。
-			c.scripts = append(c.scripts, r.script+" "+quoteArgs(argv))
+			c.scripts = append(c.scripts, strings.TrimPrefix(embeds[r.script], r.inline)+" "+quoteArgs(c.Argv[at:]))
+		}
+		if spec.tail && len(c.Argv)-at > 1 && in(c.Argv[at], "-c", "--command") {
+			c.scripts = append(c.scripts, c.embeds[at+1])
+			at = len(c.Argv)
 		}
 	}
-	c.effArgv, c.effUnres, c.effGlobs = argv, unres, globs
+	c.effArgv, c.effUnres, c.effGlobs = c.Argv[at:], c.Unresolved[at:], c.Globs[at:]
 }
 
-// innerCmd 取出 docker exec、chroot 之类要执行的内层命令，没有就返回 nil。
+// innerCmd 取出 docker exec、docker run、chroot 之类要执行的内层命令，没有就返回 nil。
 func (c *Cmd) innerCmd() *Cmd {
 	argv, unres := c.Effective()
 	if len(argv) < 2 {
 		return nil
 	}
 	var r skipped
+	entry, entryAt := 0, "" // --entrypoint 指定的程序，镜像名后面的词都是它的参数
 	switch name := baseName(argv[0]); name {
 	case "chroot":
 		r = chrootSpec.skip(argv)
@@ -201,13 +255,22 @@ func (c *Cmd) innerCmd() *Cmd {
 		} else if verb == "container" {
 			verb = step(optSpec{})
 		}
-		if verb != "exec" {
-			if r.unknown != "" && in("exec", argv[at:]...) && c.unknownOpt == "" {
+		var e skipped
+		switch verb {
+		case "exec":
+			e = containerExecSpec.skip(argv[at:])
+		case "run", "create":
+			e = containerRunSpec.skip(argv[at:])
+			if e.entry > 0 {
+				entry = at + e.entry
+				entryAt = e.entryAt
+			}
+		default:
+			if r.unknown != "" && (in("exec", argv[at:]...) || in("run", argv[at:]...)) && c.unknownOpt == "" {
 				c.unknownOpt = name + " " + r.unknown
 			}
 			return nil
 		}
-		e := containerExecSpec.skip(argv[at:])
 		r.next = at + e.next
 		if r.unknown == "" {
 			r.unknown = e.unknown
@@ -218,13 +281,24 @@ func (c *Cmd) innerCmd() *Cmd {
 	if r.unknown != "" && c.unknownOpt == "" {
 		c.unknownOpt = baseName(argv[0]) + " " + r.unknown
 	}
-	if r.next >= len(argv) {
+	inner := &Cmd{Depth: c.Depth + 1, Foreign: true, unknown: c.unknown}
+	take := func(i int, prefix string) {
+		inner.Argv = append(inner.Argv, strings.TrimPrefix(argv[i], prefix))
+		inner.embeds = append(inner.embeds, strings.TrimPrefix(c.effEmbeds()[i], prefix))
+		inner.Unresolved = append(inner.Unresolved, unres[i])
+		inner.Globs = append(inner.Globs, c.effGlobs[i])
+	}
+	if entry > 0 {
+		take(entry, entryAt)
+	}
+	for i := r.next; i < len(argv); i++ {
+		take(i, "")
+	}
+	if len(inner.Argv) == 0 {
 		return nil
 	}
-	return newCmd(&Cmd{
-		Argv: argv[r.next:], Unresolved: unres[r.next:], Globs: c.effGlobs[r.next:],
-		Text: strings.Join(argv[r.next:], " "), Depth: c.Depth + 1, Foreign: true,
-	})
+	inner.Text = strings.Join(inner.Argv, " ")
+	return newCmd(inner)
 }
 
 // suScript 取出 su / runuser 的 -c 内容。su 的选项可以写在用户名后面，所以逐个词找。

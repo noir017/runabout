@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -125,6 +126,7 @@ func createSpillFile(cfg SpillConfig) (*os.File, string, error) {
 		full := filepath.Join(cfg.Dir, name)
 		f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
+			liveSpills.Store(full, struct{}{})
 			return f, full, nil
 		}
 		if os.IsExist(err) {
@@ -135,7 +137,12 @@ func createSpillFile(cfg SpillConfig) (*os.File, string, error) {
 	return nil, "", fmt.Errorf("无法生成不冲突的落盘文件名")
 }
 
+// liveSpills 是还在收输出的落盘文件。清理只看修改时间的话，后台任务安静一阵，
+// 它的文件就会被当成旧的删掉，而返回里还写着"正在持续落盘至……"。
+var liveSpills sync.Map // 路径 → struct{}
+
 // CleanupSpillDir 清理 dir 下超过 maxAge、超过 maxFiles 或超过 maxTotalBytes 的旧 .log 落盘文件。
+// 还在收输出的文件不删，但照样占名额和容量。
 // 忽略单个文件的删除错误，避免并发清理或权限异常影响主流程。
 func CleanupSpillDir(dir string, maxAge time.Duration, maxFiles int, maxTotalBytes int64) {
 	entries, err := os.ReadDir(dir)
@@ -150,6 +157,7 @@ func CleanupSpillDir(dir string, maxAge time.Duration, maxFiles int, maxTotalByt
 		size    int64
 	}
 	var kept []fileItem
+	var totalBytes int64
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
 			continue
@@ -159,6 +167,11 @@ func CleanupSpillDir(dir string, maxAge time.Duration, maxFiles int, maxTotalByt
 			continue
 		}
 		full := filepath.Join(dir, e.Name())
+		if _, live := liveSpills.Load(full); live {
+			maxFiles = max(maxFiles-1, 0)
+			totalBytes += info.Size()
+			continue
+		}
 		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
 			_ = os.Remove(full)
 			continue
@@ -180,7 +193,6 @@ func CleanupSpillDir(dir string, maxAge time.Duration, maxFiles int, maxTotalByt
 		}
 		return kept[i].name > kept[j].name
 	})
-	var totalBytes int64
 	for idx, item := range kept {
 		overCount := maxFiles >= 0 && idx >= maxFiles
 		overBytes := maxTotalBytes > 0 && totalBytes+item.size > maxTotalBytes

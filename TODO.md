@@ -19,7 +19,8 @@
   - 为什么：list_dir 和 shell_list 没注册到 MCP，模型照提示调用只会失败
   - 出处：internal/tools/fs.go:111、internal/tools/shell.go:85、internal/tools/base.go:51
 
-- [ ] 远端 shell_kill 的返回里写明「只断开了 ssh，远端进程可能仍在运行」
+- [x] 远端 shell_kill 的返回里写明「只断开了 ssh，远端进程可能仍在运行」
+  - 已完成：改为真的到远端终止并确认，确认不了才写可能仍在运行
   - 为什么：现在调用方会以为远端进程已经结束
   - 出处：DESIGN.md:377
 
@@ -30,7 +31,8 @@
 
 ## P2
 
-- [ ] ssh 中途断开被误报成「连不上」：区分握手失败和中途断开；中途断开时保留已收到的输出，提示命令可能已部分执行；只读工具重试一次
+- [x] ssh 中途断开被误报成「连不上」：区分握手失败和中途断开；中途断开时保留已收到的输出，提示命令可能已部分执行
+  - 已完成：靠开始标记区分，断开后连回去查命令还在不在；「只读工具重试一次」没做
   - 为什么：连接错误只靠 stderr 子串判断，`"Connection "` 会命中会话中途断开时的「Connection to X closed by remote host」，于是返回「连不上」并丢掉已收到的 stdout；频率低，但会误导调用方
   - 出处：internal/fleet/ssh.go:96-97/118，internal/tools/shell.go:286
 
