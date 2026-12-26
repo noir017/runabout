@@ -70,6 +70,9 @@ func matchReadCredentials(c *Cmd, g *ShellGuard) (Action, string) {
 		}
 	}
 	name := c.Name()
+	if name == "ps" && psShowsEnviron(c.Args()) {
+		return ActionConfirm, "ps 的 e 选项会显示进程的环境变量，里面常有令牌（要看全部进程用 ps -e 或 ps aux）"
+	}
 	use := contentUses[name]
 	if name == "find" {
 		use = findUse(c)
@@ -277,6 +280,21 @@ func readsTree(c *Cmd, name string) bool {
 	}
 	return false
 }
+
+// psShowsEnviron 报告 ps 有没有带 BSD 写法（不带横线）的 e。-u deploy 里的 deploy 是值，不是选项。
+func psShowsEnviron(args []string) bool {
+	for i, a := range args {
+		first := i == 0 && psFlags.MatchString(a)
+		alone := in(a, "e", "ew", "eww", "ewww") && !(i > 0 && in(args[i-1], "-u", "-U", "-C", "-g", "-G", "-t", "-o"))
+		if first && strings.Contains(a, "e") || alone {
+			return true
+		}
+	}
+	return false
+}
+
+// psFlags 是 ps 连写的 BSD 选项。
+var psFlags = regexp.MustCompile(`^[aAcefghjlLmnNorStTuvwxXZ]+$`)
 
 // findUse 看 find 有没有带会读内容的 -exec；没带就只是列文件名。
 func findUse(c *Cmd) contentUse {

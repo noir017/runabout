@@ -215,3 +215,26 @@ func TestCopyFromRemoteHostIsInspected(t *testing.T) {
 		"rsync -av web1:/srv/app/dist/ ./dist/": ActionAllow,
 	})
 }
+
+// ps 的 BSD 选项 e 会带出进程的环境变量，和读 /proc/<pid>/environ 是一回事；-e、-ef 不是它。
+func TestPsShowingEnvironNeedsConfirm(t *testing.T) {
+	checkVerdicts(t, map[string]Action{
+		"ps e":                      ActionConfirm,
+		"ps auxe":                   ActionConfirm,
+		"ps eww 1234":               ActionConfirm,
+		"sudo ps axeww | grep app":  ActionConfirm,
+		"ps -p 1 e":                 ActionConfirm,
+		"ps -e":                     ActionAllow,
+		"ps -ef":                    ActionAllow,
+		"ps aux":                    ActionAllow,
+		"ps auxww":                  ActionAllow,
+		"ps axf":                    ActionAllow,
+		"ps -eo pid,etime,cmd":      ActionAllow,
+		"ps -u deploy":              ActionAllow,
+		"ps -C node -o pid,args":    ActionAllow,
+		"ps aux --sort=-rss | head": ActionAllow,
+		"ps axo pid,etime,args":     ActionAllow,
+		"ps o pid,comm p 1":         ActionAllow,
+		"ps -o etime= -p 1234":      ActionAllow,
+	})
+}
