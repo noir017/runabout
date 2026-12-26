@@ -414,7 +414,7 @@ func builtinCmdRules() []cmdRule {
 				}
 				// 有 -name / -mtime 之类收窄条件时，命中范围可控，只有搜索根本身
 				// 就危险（/、/etc、家目录）才拦；完全没有筛选条件则一律确认。
-				narrowed := false
+				narrowed := c.sourceNarrowed
 				for _, a := range args {
 					if in(a, "-name", "-iname", "-path", "-ipath", "-regex", "-iregex",
 						"-mtime", "-mmin", "-newer", "-size", "-samefile", "-links") {

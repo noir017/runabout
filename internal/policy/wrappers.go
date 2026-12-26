@@ -1,9 +1,11 @@
 package policy
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -228,12 +230,13 @@ func (c *Cmd) peel() {
 	c.effArgv, c.effUnres, c.effGlobs = c.Argv[at:], c.Unresolved[at:], c.Globs[at:]
 }
 
-// innerCmds 取出 c 直接拉起的内层命令：find -exec 后面的、sshpass 后面的、容器和 chroot 里的。
+// innerCmds 取出 c 直接拉起的内层命令：find -exec 后面的、sshpass 后面的、容器和 chroot 里的，
+// 以及 xargs 接上看得出来的参数之后的样子。
 func (c *Cmd) innerCmds() []*Cmd {
 	argv, _ := c.Effective()
+	out := c.xargsCmds()
 	switch c.Name() {
 	case "find":
-		var out []*Cmd
 		for i := 1; i < len(argv); i++ {
 			if !isFindExec(argv[i]) {
 				continue
@@ -245,17 +248,103 @@ func (c *Cmd) innerCmds() []*Cmd {
 				out = append(out, c.sub(from, i))
 			}
 		}
-		return out
 	case "sshpass":
 		if r := sshpassSpec.skip(argv); r.next < len(argv) {
-			return []*Cmd{c.sub(r.next, len(argv))}
+			out = append(out, c.sub(r.next, len(argv)))
 		}
 	default:
 		if inner := c.containerCmd(); inner != nil {
-			return []*Cmd{inner}
+			out = append(out, inner)
 		}
 	}
-	return nil
+	return out
+}
+
+// xargsCmds 把 xargs 的标准输入接到它要执行的命令上：写死的输入直接当参数，
+// 前面是 find 的，等于 find -exec。看不出输入是什么时返回空。
+func (c *Cmd) xargsCmds() []*Cmd {
+	own := c.Argv[:len(c.Argv)-len(c.effArgv)]
+	at := slices.IndexFunc(own, func(a string) bool { return baseName(a) == "xargs" })
+	if at < 0 || len(c.effArgv) == 0 {
+		return nil
+	}
+	repl := xargsReplace(own[at+1:])
+	var words []string
+	switch {
+	case c.source != nil:
+		words = []string{"{}"}
+	case repl != "": // -I 一行算一个
+		words = strings.FieldsFunc(c.stdin, func(r rune) bool { return r == '\n' || r == 0 })
+	default:
+		words = strings.FieldsFunc(c.stdin, func(r rune) bool { return unicode.IsSpace(r) || r == 0 })
+	}
+	if len(words) == 0 {
+		return nil
+	}
+	words = words[:min(len(words), maxBraceWords)]
+	k := c.sub(0, 0)
+	add := func(text string, unres, glob bool) {
+		k.Argv, k.embeds = append(k.Argv, text), append(k.embeds, text)
+		k.Unresolved, k.Globs = append(k.Unresolved, unres), append(k.Globs, glob)
+	}
+	addWord := func(pattern, w string) {
+		w = strings.ReplaceAll(pattern, cmp.Or(repl, pattern), strings.Trim(strings.TrimSpace(w), `"'`))
+		unres := false
+		for name := range c.unknown {
+			unres = unres || strings.Contains(w, "${"+name+"}")
+		}
+		add(w, unres, strings.ContainsAny(w, "*?["))
+	}
+	if c.source != nil {
+		for i, a := range c.source.effArgv {
+			add(a, c.source.effUnres[i], c.source.effGlobs[i])
+		}
+		add("-exec", false, false)
+		k.sourceNarrowed = c.sourceNarrowed
+	}
+	for i, a := range c.effArgv {
+		if repl == "" || !strings.Contains(a, repl) {
+			add(a, c.effUnres[i], c.effGlobs[i])
+			k.embeds[len(k.embeds)-1] = c.effEmbeds()[i]
+			continue
+		}
+		for _, w := range words {
+			addWord(a, w)
+		}
+	}
+	if repl == "" {
+		for _, w := range words {
+			addWord("{}", w)
+		}
+	}
+	if c.source != nil {
+		add(";", false, false)
+	}
+	k.Text = strings.Join(k.Argv, " ")
+	return []*Cmd{newCmd(k)}
+}
+
+// xargsReplace 从 xargs 自己的选项里找出 -I / -i / --replace 指定的占位符，没有就是空串。
+func xargsReplace(opts []string) string {
+	for i, a := range opts {
+		if long, val, _ := strings.Cut(a, "="); long == "--replace" {
+			return cmp.Or(val, "{}")
+		}
+		if strings.HasPrefix(a, "--") || !strings.HasPrefix(a, "-") {
+			continue
+		}
+		if at := strings.IndexAny(a, "Ii"); at > 0 {
+			switch rest := a[at+1:]; {
+			case rest != "":
+				return rest
+			case a[at] == 'i':
+				return "{}"
+			case i+1 < len(opts):
+				return opts[i+1]
+			}
+		}
+	}
+	return ""
 }
 
 func isFindExec(a string) bool { return in(a, "-exec", "-execdir", "-ok", "-okdir") }

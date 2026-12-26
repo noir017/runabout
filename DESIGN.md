@@ -112,11 +112,12 @@ e2e 测试里专门验了这一条。只绑命令不够：`rm -rf "$DIR"/` 换�
 
 - `eval "$CMD"`、`$(curl …)` 这类内容运行时才确定的命令，静态分析看不到。做法是把这类
   "证明不了安全"的情况归到 confirm（`eval-dynamic` 规则），而不是假装安全。
-- 凭据判定看不到运行时才有的路径：`cat "$f"`、`xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
+- 凭据判定看不到运行时才有的路径：`cat "$f"`、`cat 清单 | xargs cat`、`find ~ -name id_rsa -exec cat {} +`、
   远端的软链接，以及 `tar c ~`、`grep -r x ~` 这种从更上层目录扫下来的。
 - 只剥 `wrapperSpecs` 表里的前缀命令：`nsenter`、`systemd-run`、`kubectl exec` 之类后面跟的命令看不到。
 - `docker run -v /etc:/data … rm -rf /data` 按容器里的路径判定，不会换算成挂进去的宿主机目录。
-- 喂给 shell 的脚本只认写在命令里的：`-c`、`<<EOF`、`<<<`、`cat <<EOF |`。`echo … | bash`、`bash < 文件` 看不到。
+- 喂给 shell 的脚本、喂给 xargs 的参数只认写在命令里的：`-c`、`<<EOF`、`<<<`、`cat <<EOF |`、`echo … |`、
+  `printf … |`。`bash < 文件`、`ls | xargs rm -rf` 看不到要执行、要删的是什么，照常放行。`find … | xargs …` 按 `find -exec` 判。
 - 拿到 shell 的人可以写个脚本文件再执行，脚本内容不过规则。这不是漏洞而是设计：
   shell 按需求就是完整权限，拦截层的目标是**挡住误操作和顺手的灾难**，
   不是防御一个存心搞破坏的对手。真要防后者，需要的是容器隔离和只读挂载，不是命令过滤。

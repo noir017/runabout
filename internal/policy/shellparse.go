@@ -38,8 +38,11 @@ type Cmd struct {
 	embeds []string
 	// unknown 是 embeds 和 stdin 里那些看不出取值的变量名。
 	unknown map[string]bool
-	// stdin 是此处文档、此处字符串给的标准输入，没有就是空。
+	// stdin 是写死在命令里的标准输入（此处文档、此处字符串、前一段的 echo），没有就是空。
 	stdin string
+	// source 是用管道给它喂文件名的 find；中间隔着 grep、head 之类时 sourceNarrowed 为 true。
+	source         *Cmd
+	sourceNarrowed bool
 	// dynamic 表示它要执行的脚本里有一处连命令是什么都看不出来。
 	dynamic bool
 	// tooDeep 表示它里面还有脚本，但套得太深没有再看。
@@ -233,20 +236,20 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 
 	// 只从最外层的管道节点开始展开，避免嵌套管道被重复登记。
 	innerPipes := map[*syntax.BinaryCmd]bool{}
-	piped := map[*syntax.Stmt]string{} // 前一段用管道送来的、能静态确定的标准输入
+	fed := map[*syntax.Stmt]pipeInput{}
 	syntax.Walk(file, func(node syntax.Node) bool {
 		if b, ok := node.(*syntax.BinaryCmd); ok && isPipe(b.Op) && !innerPipes[b] {
 			stmts := flattenPipe(b, innerPipes)
 			if len(stmts) > 1 {
 				pl := &Pipeline{}
+				var in pipeInput
 				for _, st := range stmts {
-					pl.Cmds = append(pl.Cmds, buildCmd(st, src, ctx, vars))
+					fed[st] = in
+					k := buildCmd(st, src, ctx, vars)
+					in = in.through(k)
+					pl.Cmds = append(pl.Cmds, k)
 				}
 				sc.Pipelines = append(sc.Pipelines, pl)
-				// cat <<EOF | bash 和 bash <<EOF 是一回事。
-				if first := pl.Cmds[0]; first.stdin != "" && first.Name() == "cat" && len(first.Args()) == 0 {
-					piped[stmts[1]] = first.stdin
-				}
 			}
 		}
 		return true
@@ -262,9 +265,7 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 			if len(c.Argv) == 0 && len(c.Redirects) == 0 {
 				return true
 			}
-			if c.stdin == "" {
-				c.stdin = piped[st]
-			}
+			fed[st].into(c)
 			sc.addCmd(c, home)
 			ctx.chdir(c)
 			return true
@@ -307,6 +308,86 @@ func parseBash(src string) (file *syntax.File, text string, err error) {
 		return stErr == nil
 	})
 	return file, src, err
+}
+
+// pipeInput 是管道里前一段送来的东西里，不用执行就看得出来的部分。
+type pipeInput struct {
+	text     string          // 写死的输出：echo、printf、cat <<EOF
+	unknown  map[string]bool // text 里那些看不出取值的变量名
+	files    *Cmd            // 列出文件名的 find
+	narrowed bool            // files 之后又被 grep、head 之类筛过
+}
+
+// through 返回经过 c 这一段之后还看得出来的部分。
+func (in pipeInput) through(c *Cmd) pipeInput {
+	in.into(c)
+	own := pipeInput{text: c.stdin, unknown: c.unknown}
+	switch c.Name() {
+	case "echo", "printf":
+		own.text = c.printed()
+	case "cat":
+		if len(c.Args()) > 0 {
+			return pipeInput{}
+		}
+	case "tee", "sort", "uniq":
+		own.files, own.narrowed = c.source, c.sourceNarrowed
+	case "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "cut":
+		return pipeInput{files: c.source, narrowed: true}
+	case "find":
+		return pipeInput{files: c}
+	default:
+		return pipeInput{}
+	}
+	return own
+}
+
+// into 把送来的东西记到读它的命令上；命令自己写了标准输入的，以自己的为准。
+func (in pipeInput) into(c *Cmd) {
+	if c.stdin != "" {
+		return
+	}
+	c.stdin, c.source, c.sourceNarrowed = in.text, in.files, in.narrowed
+	for name := range in.unknown {
+		c.unknown[name] = true
+	}
+}
+
+// printed 是 echo、printf 会输出的文本，看不出取值的部分写成变量引用。
+func (c *Cmd) printed() string {
+	args := c.effEmbeds()[1:]
+	escapes := c.Name() == "printf"
+	if escapes && len(args) > 0 {
+		args = []string{fillFormat(args[0], args[1:])}
+	}
+	for !escapes && len(args) > 0 && in(args[0], "-e", "-n", "-ne", "-en", "-E") {
+		if args = args[1:]; strings.Contains(c.effEmbeds()[1], "e") {
+			escapes = true
+		}
+	}
+	text := strings.Join(args, " ")
+	if escapes {
+		return decodeEscapes(text)
+	}
+	return text
+}
+
+// fillFormat 把 args 依次填进 printf 格式里的 %s；参数比占位多时整个格式再来一遍。
+func fillFormat(format string, args []string) string {
+	pieces := strings.Split(format, "%s")
+	if len(pieces) == 1 {
+		return format
+	}
+	var sb strings.Builder
+	for first := true; first || len(args) > 0 && sb.Len() < maxBraceBytes; first = false {
+		for i, p := range pieces {
+			sb.WriteString(p)
+			if i < len(pieces)-1 && len(args) > 0 {
+				sb.WriteString(args[0])
+				args = args[1:]
+			}
+		}
+	}
+	return sb.String()
 }
 
 func isPipe(op syntax.BinCmdOperator) bool {
@@ -458,11 +539,15 @@ func singleQuoted(q *syntax.SglQuoted) string {
 	if !q.Dollar {
 		return q.Value
 	}
-	s, _, err := expand.Format(nil, q.Value, nil)
-	if err != nil {
-		return q.Value
+	s, _, _ := strings.Cut(decodeEscapes(q.Value), "\x00") // bash 遇到 NUL 就截断
+	return s
+}
+
+// decodeEscapes 还原 \n、\t、\x41、\101 这些写法。
+func decodeEscapes(s string) string {
+	if out, _, err := expand.Format(nil, s, nil); err == nil {
+		return out
 	}
-	s, _, _ = strings.Cut(s, "\x00") // bash 遇到 NUL 就截断
 	return s
 }
 
