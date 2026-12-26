@@ -620,21 +620,30 @@ func nestedScripts(c *Cmd) []string {
 		}
 		return out
 	case "ssh":
-		// ssh [选项] host 命令...：把尾部命令也过一遍规则，免得一条 ssh 就把
-		// 远端机器清空。选项的参数无法精确区分，这里按"跳过 - 开头及其值"处理。
-		i := 1
-		for i < len(argv) && strings.HasPrefix(argv[i], "-") {
-			if len(argv[i]) == 2 && strings.ContainsAny(argv[i][1:], "bcDeFiJLlmOopQRSWw") {
-				i++
-			}
-			i++
+		at, unknown := sshCommandAt(argv)
+		if at >= len(argv) {
+			return nil
 		}
-		i++ // host
-		if i < len(argv) {
-			return []string{strings.Join(embeds[i:], " ")}
+		if unknown != "" && c.unknownOpt == "" {
+			c.unknownOpt = "ssh " + unknown
 		}
+		return []string{strings.Join(embeds[at:], " ")}
 	}
 	return nil
+}
+
+// sshCommandAt 返回 ssh 的远端命令从第几个词开始（没有就是 len(argv)），以及遇到的不认识的选项。
+// 主机名后面还可以接着写选项：ssh web1 -t top。
+func sshCommandAt(argv []string) (at int, unknown string) {
+	before := sshSpec.skip(argv)
+	if before.next >= len(argv) {
+		return len(argv), before.unknown
+	}
+	after := sshSpec.skip(argv[before.next:])
+	if unknown = before.unknown; unknown == "" {
+		unknown = after.unknown
+	}
+	return before.next + after.next, unknown
 }
 
 // shellScriptAt 返回 sh / bash 的 -c 脚本是第几个词，没有就是 0。-c 之后还可以有别的选项，

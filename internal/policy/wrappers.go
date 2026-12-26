@@ -73,6 +73,9 @@ var suSpec = optSpec{flags: "flmpPhV", values: "cgGsuw", dash: true,
 	longVals: set(`command session-command group supp-group shell user
 		whitelist-environment`)}
 
+// sshSpec 是 ssh 的选项，1 和 2 是早年的协议版本。
+var sshSpec = optSpec{flags: "1246AaCfGgKkMNnqsTtVvXxYy", values: "BbcDEeFIiJLlmOoPpQRSWw"}
+
 // 容器和 chroot 里的命令：先跳过这些选项，才轮到容器名（新根目录）和真正的命令。
 var (
 	chrootSpec = optSpec{operands: 1, long: set(`skip-chdir help version`), longVals: set(`userspec groups`)}
