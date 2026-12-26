@@ -22,6 +22,11 @@ func (LocalFS) Replace(_ context.Context, path string, old, data []byte) error {
 	if !st.Mode().IsRegular() {
 		return ErrConflict
 	}
+	// 改名只看目录的权限，只读文件也换得掉；没有权限写它的人不该借此改动它。
+	const writable = 2 // W_OK
+	if err := syscall.Access(path, writable); errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		return fmt.Errorf("没有写 %s 的权限: %w", path, err)
+	}
 	if err := refuseHardLinked(path, st); err != nil {
 		return err
 	}

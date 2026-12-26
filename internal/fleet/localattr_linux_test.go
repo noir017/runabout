@@ -93,3 +93,21 @@ func TestLocalReplaceDoesNotInheritDefaultACL(t *testing.T) {
 		t.Errorf("权限变成了 %v", st.Mode())
 	}
 }
+
+// 没有写权限的文件不能靠"临时文件加改名"绕过去，和远端一致。
+func TestLocalReplaceRespectsReadOnlyFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受权限位约束")
+	}
+	f := filepath.Join(t.TempDir(), "ro.txt")
+	if err := os.WriteFile(f, []byte("old\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	err := (LocalFS{}).Replace(context.Background(), f, []byte("old\n"), []byte("new\n"))
+	if !errors.Is(err, os.ErrPermission) {
+		t.Errorf("只读文件应报没有权限，实际 %v", err)
+	}
+	if data, _ := os.ReadFile(f); string(data) != "old\n" {
+		t.Errorf("只读文件被改成了 %q", data)
+	}
+}
