@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 )
@@ -525,6 +526,17 @@ func builtinCmdRules() []cmdRule {
 			},
 		},
 		{
+			id:     remoteCode.id,
+			reason: remoteCode.reason,
+			hint:   remoteCode.hint,
+			match: func(c *Cmd, g *ShellGuard) (Action, string) {
+				if c.runsDownload() {
+					return ActionConfirm, c.Text
+				}
+				return ActionAllow, ""
+			},
+		},
+		{
 			id:     "redirect-danger",
 			reason: "重定向写入设备或关键文件",
 			hint:   "确认 > 右边的目标；写块设备等于抹盘，写 /etc/passwd 会破坏登录",
@@ -596,30 +608,33 @@ func worstOne(target string, unresolved bool, home string) Action {
 	return act
 }
 
+// remoteCode 是"下载即执行"规则的说明，管道和 bash <(curl …) 两种写法共用。
+var remoteCode = struct{ id, reason, hint string }{
+	id:     "remote-pipe-shell",
+	reason: "把网络下载的内容直接交给解释器执行",
+	hint: "先 curl -o /tmp/x.sh 落盘、看一眼内容再执行；管道直跑等于闭眼运行陌生代码。" +
+		"只是处理下载的数据的话，把代码写在参数里（python3 -c '…'、node -e '…'）即可",
+}
+
 func builtinPipeRules() []pipeRule {
 	return []pipeRule{
 		{
-			id:     "remote-pipe-shell",
-			reason: "把网络下载的内容直接交给解释器执行",
-			hint: "先 curl -o /tmp/x.sh 落盘、看一眼内容再执行；管道直跑等于闭眼运行陌生代码。" +
-				"只是处理下载的数据的话，把代码写在参数里（python3 -c '…'、node -e '…'）即可",
+			id:     remoteCode.id,
+			reason: remoteCode.reason,
+			hint:   remoteCode.hint,
 			match: func(p *Pipeline, g *ShellGuard) (Action, string) {
-				fetchers := map[string]bool{"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "httpie": true}
-				fetchIdx := -1
-				for i, c := range p.Cmds {
-					if fetchers[c.Name()] {
-						fetchIdx = i
-						break
-					}
-				}
-				if fetchIdx < 0 {
+				from := slices.IndexFunc(p.Cmds, func(c *Cmd) bool {
+					return c.runs(g.home, fetchers...) ||
+						slices.ContainsFunc(c.parts, func(k *Cmd) bool { return k.runs(g.home, fetchers...) })
+				})
+				if from < 0 {
 					return ActionAllow, ""
 				}
 				// 代码来自参数或脚本文件（python3 -c、node -e、bash ./x.sh）时，
 				// 管道进去的只是数据；只拦会把标准输入当代码执行的解释器。
-				for _, c := range p.Cmds[fetchIdx+1:] {
-					if pipeInterpreters[c.Name()] && readsCodeFromStdin(c) {
-						return ActionConfirm, p.Cmds[fetchIdx].Text + " | … | " + c.Name()
+				for _, c := range p.Cmds[from+1:] {
+					if c.runsPipedCode(g.home) {
+						return ActionConfirm, p.Cmds[from].Text + " | … | " + cmp.Or(c.Name(), c.Text)
 					}
 				}
 				return ActionAllow, ""

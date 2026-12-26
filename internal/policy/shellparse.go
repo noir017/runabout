@@ -40,6 +40,10 @@ type Cmd struct {
 	unknown map[string]bool
 	// stdin 是写死在命令里的标准输入（此处文档、此处字符串、前一段的 echo），没有就是空。
 	stdin string
+	// parts 是管道里的一段写成 ( … )、{ …; }、while 之类时，里面的各条命令。
+	parts []*Cmd
+	// downloaded 与 Argv 对应：这个词是 $(curl …)、<(curl …) 之类取回来的内容。
+	downloaded []bool
 	// source 是用管道给它喂文件名的 find；中间隔着 grep、head 之类时 sourceNarrowed 为 true。
 	source         *Cmd
 	sourceNarrowed bool
@@ -246,6 +250,14 @@ func parseInto(sc *Script, src, home string, ctx scope) {
 				for _, st := range stmts {
 					fed[st] = in
 					k := buildCmd(st, src, ctx, vars)
+					if _, simple := st.Cmd.(*syntax.CallExpr); !simple {
+						syntax.Walk(st, func(node syntax.Node) bool {
+							if part, ok := node.(*syntax.Stmt); ok && part != st {
+								k.parts = append(k.parts, buildCmd(part, src, ctx, vars))
+							}
+							return true
+						})
+					}
 					in = in.through(k)
 					pl.Cmds = append(pl.Cmds, k)
 				}
@@ -427,6 +439,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 			}
 		}
 		for _, w := range ce.Args {
+			fetched := downloads(w)
 			words, ok := expandBraces(w)
 			if !ok {
 				// 展开结果太多或看不准，按"整个词都看不出来"处理。
@@ -434,6 +447,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 				c.embeds = append(c.embeds, c.unknownRef(""))
 				c.Unresolved = append(c.Unresolved, true)
 				c.Globs = append(c.Globs, false)
+				c.downloaded = append(c.downloaded, fetched)
 				continue
 			}
 			for _, w := range words {
@@ -449,6 +463,7 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 				}
 				c.Unresolved = append(c.Unresolved, !ok)
 				c.Globs = append(c.Globs, hasGlob(w, lit))
+				c.downloaded = append(c.downloaded, fetched)
 			}
 		}
 	}
@@ -466,6 +481,20 @@ func buildCmd(st *syntax.Stmt, src string, ctx scope, vars *varScope) *Cmd {
 		c.Redirects = append(c.Redirects, Redir{Op: r.Op.String(), Target: lit, Unresolved: !ok, Glob: hasGlob(r.Word, lit)})
 	}
 	return newCmd(c)
+}
+
+// downloads 报告一个词里有没有 $(curl …)、<(wget …) 这样从网上取内容的替换。
+func downloads(w *syntax.Word) bool {
+	found := false
+	syntax.Walk(w, func(node syntax.Node) bool {
+		if ce, ok := node.(*syntax.CallExpr); ok {
+			found = found || slices.ContainsFunc(ce.Args, func(a *syntax.Word) bool {
+				return in(baseName(a.Lit()), fetchers...)
+			})
+		}
+		return true
+	})
+	return found
 }
 
 func nodeText(n syntax.Node, src string) string {

@@ -2,12 +2,13 @@ package policy
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // pipeInterpreters 是"标准输入里来的内容可能被当成代码执行"的解释器。
 var pipeInterpreters = map[string]bool{
-	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true,
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true,
 	"python": true, "python3": true, "perl": true, "ruby": true, "node": true, "php": true,
 }
 
@@ -33,7 +34,7 @@ func readsCodeFromStdin(c *Cmd) bool {
 	name := baseName(argv[0])
 	var reads, loop bool
 	switch name {
-	case "sh", "bash", "zsh", "dash", "ksh":
+	case "sh", "bash", "zsh", "dash", "ksh", "ash":
 		reads = shellReadsStdin(args, aunres)
 	case "python", "python3":
 		reads = pythonReadsStdin(args, aunres)
@@ -47,6 +48,62 @@ func readsCodeFromStdin(c *Cmd) bool {
 		return false
 	}
 	return reads || argsRunStdin(name, args, loop)
+}
+
+// fetchers 是从网上取内容的命令。
+var fetchers = []string{"curl", "wget", "fetch", "aria2c", "http", "httpie"}
+
+// runsPipedCode 报告管道里的 c 会不会把标准输入当代码执行，包括隔着 ssh、docker exec
+// 或 ( … ) 才轮到的解释器。
+func (c *Cmd) runsPipedCode(home string) bool {
+	if pipeInterpreters[c.Name()] && readsCodeFromStdin(c) || runsStdinScript(c) {
+		return true
+	}
+	if slices.ContainsFunc(c.parts, func(k *Cmd) bool { return k.runsPipedCode(home) }) {
+		return true
+	}
+	sc := &Script{}
+	sc.addCmd(c, home)
+	return slices.ContainsFunc(sc.Cmds[1:], func(k *Cmd) bool {
+		// 内层的 bash -c 已经另外展开，这里只看真的去读标准输入的。
+		return runsStdinScript(k) || k.Name() != "" && !isShell(k.Name()) && readsCodeFromStdin(k)
+	})
+}
+
+func isShell(name string) bool { return in(name, "sh", "bash", "zsh", "dash", "ksh", "ash") }
+
+// codeFlags 是各解释器后面跟代码的短选项。
+var codeFlags = map[string]string{"python": "c", "python3": "c", "node": "ep", "perl": "eE", "ruby": "e", "php": "r"}
+
+// codeArg 返回解释器要执行的代码（-c / -e 的值，或脚本文件）是第几个词，没有就是 0。
+func codeArg(argv []string) int {
+	name := baseName(argv[0])
+	if isShell(name) {
+		if at := shellScriptAt(argv); at > 0 {
+			return at
+		}
+	}
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			return i
+		}
+		short := !strings.HasPrefix(a, "--") && strings.ContainsAny(a[len(a)-1:], codeFlags[name])
+		if (short || in(a, "--eval", "--print", "--run")) && i+1 < len(argv) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// runsDownload 报告解释器要执行的代码是不是直接取自网上：bash <(curl …)、python3 -c "$(curl …)"。
+func (c *Cmd) runsDownload() bool {
+	if len(c.effArgv) < 2 || !pipeInterpreters[c.Name()] {
+		return false
+	}
+	at := codeArg(c.effArgv)
+	own := len(c.Argv) - len(c.effArgv)
+	return at > 0 && own+at < len(c.downloaded) && c.downloaded[own+at]
 }
 
 // 代码参数里的保守启发式。curl … | python3 -c "exec(sys.stdin.read())"、
