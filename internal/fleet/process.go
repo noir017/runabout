@@ -435,8 +435,8 @@ func (p *process) terminate() {
 	p.hangUp()
 }
 
-// hangUp 结束本机的进程（远端命令则是断开它的 ssh）并等它退出：先 TERM，
-// killGrace 后还没退出就 KILL。
+// hangUp 结束本机的进程（远端命令则是断开它的 ssh）并等它退出：先 TERM，killGrace 后
+// 组里还有进程就 KILL。只看主进程不够：它退了，不理 TERM 的子进程可能还在。
 func (p *process) hangUp() {
 	select {
 	case <-p.done:
@@ -448,12 +448,26 @@ func (p *process) hangUp() {
 	} else {
 		_ = p.Signal(syscall.SIGTERM)
 	}
+	deadline := time.Now().Add(killGrace)
 	select {
 	case <-p.exited:
 	case <-time.After(killGrace):
-		_ = p.cmd.Process.Kill()
-		<-p.exited
 	}
+	// settled 等到组里没有进程了，或者过了 until。
+	settled := func(until time.Time) bool {
+		for syscall.Kill(-p.Pid(), 0) == nil {
+			if p.remote != nil || time.Now().After(until) {
+				return false
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return true
+	}
+	if !settled(deadline) {
+		_ = syscall.Kill(-p.Pid(), syscall.SIGKILL)
+		settled(time.Now().Add(500 * time.Millisecond)) // KILL 也要一会儿才生效
+	}
+	<-p.exited
 	select {
 	case <-p.done:
 	case <-time.After(200 * time.Millisecond): // 管道里剩下的读完就够，不等跑掉的子进程

@@ -122,3 +122,28 @@ func TestSignalGivesUpOnDetachedDaemon(t *testing.T) {
 		t.Error("守护进程不该被带走")
 	}
 }
+
+// 超时终止要收拾干净整组：不理 TERM 的、主进程先退了剩下的，都不能留；
+// 肯收尾的给它时间收尾。
+func TestTimeoutKillsWholeGroup(t *testing.T) {
+	shorten(t, &killGrace, 600*time.Millisecond)
+	f := New(config.Fleet{}, config.ShellCfg{Path: "/bin/bash"})
+	for name, cmd := range map[string]string{
+		"整组不理 TERM": `trap '' TERM; sh -c 'echo $$ > pid; sleep 60; :'; :`,
+		"主进程先退":     `sh -c 'trap "" TERM; echo $$ > pid; sleep 60; :' > /dev/null 2>&1 & wait`,
+		"收尾要一点时间":   `sh -c 'trap "sleep 0.2; echo ok > cleaned; exit" TERM; echo $$ > pid; while :; do sleep 0.05; done' & wait`,
+	} {
+		dir := t.TempDir()
+		res, err := f.Run(withTimeout(t, 500*time.Millisecond), Spec{Target: "local", Command: cmd, Workdir: dir})
+		if err != nil || !res.TimedOut {
+			t.Fatalf("%s: %+v %v", name, res, err)
+		}
+		if pid := readPid(t, filepath.Join(dir, "pid")); alive(pid) {
+			t.Errorf("%s: 说已终止，进程 %d 还在", name, pid)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "cleaned")); name == "收尾要一点时间" && err != nil {
+			t.Errorf("%s: 没等它收尾就杀了", name)
+		}
+	}
+}
