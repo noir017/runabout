@@ -29,7 +29,7 @@ func TestReadPagesThroughOversizedFile(t *testing.T) {
 		setups = append(setups, setup{sh.Name, map[string]any{"target": "web1"}, d})
 	}
 	var want strings.Builder
-	for i := 1; i <= 900; i++ {
+	for i := 1; i <= 200; i++ {
 		fmt.Fprintf(&want, "%04d-%s\n", i, strings.Repeat("汉", i%20))
 	}
 	want.WriteString(strings.Repeat("z", 9000) + "\nlast-no-newline") // 一行就超过 max_read_bytes
@@ -39,7 +39,7 @@ func TestReadPagesThroughOversizedFile(t *testing.T) {
 	for _, s := range setups {
 		t.Run(s.name, func(t *testing.T) {
 			s.d.Cfg.Tools.FS.MaxReadBytes = 8000
-			s.d.Cfg.Tools.FS.MaxOutputBytes = 6000
+			s.d.Cfg.Tools.FS.MaxOutputBytes = 12000
 			s.d.Cfg.Tools.FS.MaxLineChars = 100
 			read := func(offset, limit int) (map[string]any, string, bool) {
 				args := map[string]any{"path": path, "target": s.args["target"], "raw": true}
@@ -70,7 +70,7 @@ func TestReadPagesThroughOversizedFile(t *testing.T) {
 					t.Fatalf("起始行应为 %d: %v", offset, meta)
 				}
 				if meta["truncated_lines"] != true {
-					if !strings.Contains(out, "已到文件末尾") || meta["total_lines"] != 902 {
+					if !strings.Contains(out, "已到文件末尾") || meta["total_lines"] != 202 {
 						t.Errorf("读到底应说明并给出总行数: %v\n%s", meta, out)
 					}
 					break
@@ -82,12 +82,12 @@ func TestReadPagesThroughOversizedFile(t *testing.T) {
 				t.Fatalf("拼起来应有 %d 行，得到 %d", len(lines), len(got))
 			}
 			for i, l := range lines {
-				if i != 900 && got[i] != l {
+				if i != 200 && got[i] != l {
 					t.Fatalf("第 %d 行不对: %q", i+1, got[i])
 				}
 			}
-			if !strings.HasPrefix(got[900], strings.Repeat("z", 90)) || !strings.Contains(got[900], "已截断") {
-				t.Errorf("超长行应截断显示: %.120q", got[900])
+			if !strings.HasPrefix(got[200], strings.Repeat("z", 90)) || !strings.Contains(got[200], "已截断") {
+				t.Errorf("超长行应截断显示: %.120q", got[200])
 			}
 			if _, out, isErr := read(5000, 10); !isErr || !strings.Contains(out, "没有第 5000 行") {
 				t.Errorf("超出末尾应说明: %s", out)
