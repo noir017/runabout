@@ -26,7 +26,8 @@ const (
 	// retryMaxDelay 是退避的上限。
 	retryMaxDelay = time.Minute
 	// maxInstructionsPerUpstream 限制单个上游追加到说明里的文本长度。
-	maxInstructionsPerUpstream = 8 << 10
+	maxInstructionsPerUpstream = 40 << 10
+	instructionsTruncated      = "\n…（上游使用说明过长，已截断）"
 	// defaultFirstWait 是第一批客户端最多等上游首次拉取多久，见 WaitFirst。
 	defaultFirstWait = 3 * time.Second
 )
@@ -374,7 +375,7 @@ func (m *Manager) Instructions() string {
 			continue
 		}
 		if len(text) > maxInstructionsPerUpstream {
-			text = truncateUTF8(text, maxInstructionsPerUpstream) + "…"
+			text = truncatedInstructions(text)
 			m.log.Warn("上游 instructions 超过长度上限，已截断",
 				"upstream", ep.cfg.Name, "limit", maxInstructionsPerUpstream)
 		}
@@ -386,6 +387,11 @@ func (m *Manager) Instructions() string {
 		b.WriteString(text)
 	}
 	return b.String()
+}
+
+// 截断提示也算在上限内，项目级与全局上游采用同一口径。
+func truncatedInstructions(text string) string {
+	return truncateUTF8(text, maxInstructionsPerUpstream-len(instructionsTruncated)) + instructionsTruncated
 }
 
 // truncateUTF8 按字节截断但保证不切开一个 UTF-8 字符。

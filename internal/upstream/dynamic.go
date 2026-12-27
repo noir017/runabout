@@ -256,7 +256,7 @@ func (p *ProjectPool) ListTools(ctx context.Context, workdir, server string, gat
 	}
 	text := strings.TrimSpace(cli.Instructions())
 	if len(text) > maxInstructionsPerUpstream {
-		text = truncateUTF8(text, maxInstructionsPerUpstream) + "…"
+		text = truncatedInstructions(text)
 		p.log.Warn("项目 MCP 的 instructions 超过长度上限，已截断",
 			"server", server, "limit", maxInstructionsPerUpstream)
 	}

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/noir017/runabout/internal/config"
 )
@@ -355,4 +356,46 @@ func TestProjectPoolKeepsRunningCalls(t *testing.T) {
 			t.Error("用完之后应能回收")
 		}
 	})
+}
+
+func TestProjectPoolInstructionsLimit(t *testing.T) {
+	const limit = 40 << 10
+	// 中文末尾恰好落在边界上。再加一个字节，截断时仍要保留完整字符。
+	exact := "a" + strings.Repeat("章", (limit-1)/3)
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"aboveOldLimit", strings.Repeat("章", 3400)},
+		{"exact", exact},
+		{"over", exact + "!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFake()
+			fake.instructions = tc.text
+			srv := httptest.NewServer(fake)
+			defer srv.Close()
+			root := t.TempDir()
+			cfg := `{"mcpServers":{"demo":{"type":"http","url":"` + srv.URL + `"}}}`
+			if err := os.WriteFile(filepath.Join(root, ".mcp.json"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pool := NewProjectPool(config.ProjectMCP{Enabled: true, AllowedRoots: []string{root}, Timeout: 10 * time.Second}, nil, nil)
+			defer pool.Close()
+			list, err := pool.ListTools(context.Background(), root, "demo", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := list.Instructions
+			if len(tc.text) <= limit {
+				if got != tc.text {
+					t.Fatalf("上限内的说明应原样返回，输入 %d 字节，得到 %d 字节", len(tc.text), len(got))
+				}
+				return
+			}
+			prefix, marked := strings.CutSuffix(got, instructionsTruncated)
+			if !marked || !utf8.ValidString(got) || !strings.HasPrefix(tc.text, prefix) || len(got) > limit || len(got) < limit-2 {
+				t.Fatalf("超限时应按 UTF-8 边界截断并附提示，得到 %d 字节", len(got))
+			}
+		})
+	}
 }

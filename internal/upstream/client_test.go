@@ -1315,8 +1315,10 @@ func TestManagerInstructionsTruncated(t *testing.T) {
 	}
 
 	got := m.Instructions()
-	if !strings.Contains(got, "…") {
-		t.Error("超长说明应带截断标记")
+	const limit = 40 << 10
+	want := strings.Repeat("长", (limit-len(instructionsTruncated))/len("长")) + instructionsTruncated
+	if !strings.HasSuffix(got, want) {
+		t.Error("超长说明应保留接近 40 KiB 的正文并带截断标记")
 	}
 	if !utf8.ValidString(got) {
 		t.Error("截断后的说明必须是合法 UTF-8")
