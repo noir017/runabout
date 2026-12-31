@@ -29,7 +29,8 @@
   - 约束：大小判断必须在远端先做；否则非图片的大文件会按图片原始大小上限整段传回，才在本地被拒
   - 出处：internal/tools/fs.go:100-136，internal/fleet/fs.go:135/165/183
 
-- [ ] 网页 agent 跑不了要会话身份的 fleetherd 命令，当不了迭代插件的验收者（需你定：在哪一侧补）
+- [x] 网页 agent 跑不了要会话身份的 fleetherd 命令，当不了迭代插件的验收者
+  - 已完成：在 fleetherd 侧补（4.8.0）：外部 MCP 新增受信专用的 `plugins` 工具（`tools`、`actions`、`call`，带调用方自己托管的话题），审核结论和内置迭代交活也放开了；runabout 不改代码，部署时在 upstreams 的 `tools` 里加上 `plugins`、`iterate` 即可
   - 现象：fleetherd 迭代插件让网页 agent 验收时，它交不了结论：shell 里没有 `FLEETHERD_*` 会话变量，`fleetherd plugin-call iteration tool.verify …` 走不通；上游转来的 fleetherd 工具（sessions、tasks、iterate 等）里也没有调插件工具的入口。它只能把结论写在回复里请别人代交，迭代就停在「待验收」
   - 为什么：shell 按设计剥掉 `FLEETHERD_`、`TALKCODE_` 前缀（进程环境里那份是重启时的会话，早已失效），runabout 也不知道一次调用属于 fleetherd 的哪个会话
   - 可选：上游工具补一个转发插件调用的入口，带调用方自己的话题（和 fleetherd_sessions 带话题的做法一样，要 fleetherd 外部 MCP 先有这个工具）；或 shell 按调用带的话题向网关换一份短期会话 token 注入环境
