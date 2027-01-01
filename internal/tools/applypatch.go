@@ -60,7 +60,7 @@ func (t *applyPatchTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 一个 Update File 段落里可以有多个 @@ 块；一个补丁里可以同时改多个文件。
 - 需要重命名：在 Update File 下一行写 *** Move to: 新路径，内容不变就不用写差异块；新路径已有文件时报错。
 - 路径是软链时，删除和重命名只动链接本身，不动它指向的文件。
-- 改动前建议先 read 目标区域，确保上下文抄得准确。
+- 上下文行和 "-" 行只能照抄刚读到的原文，不要凭印象写。要改文件开头的 import，先读开头；可以用 read 的 files 和目标段一起读。
 - dry_run=true 只校验补丁能不能套上，不实际写盘。
 - 全部文件要么一起成功、要么一起不动：任何一个文件套不上，整个补丁都不会落盘。` + targetDoc,
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
