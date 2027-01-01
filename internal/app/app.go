@@ -42,7 +42,7 @@ const singleInstructions = `这是一台 Linux 服务器上的基础工具集，
 
 工具分工：
 - shell：执行任意 bash 命令。长任务用 run_in_background=true，再配合 shell_output / shell_kill。
-- read / edit / apply_patch：读文件和改文件。read 默认带行号；edit 把一段原文换成新文本，改一处用它；
+- read / edit / apply_patch：读文件和改文件。read 默认带行号，要看几个文件或几段时用 files 一次读完；edit 把一段原文换成新文本，改一处用它；
   apply_patch 靠上下文定位，一次改多处、多个文件。
 - search：按内容搜正则。glob：按文件名模式找文件。
 

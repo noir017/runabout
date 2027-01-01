@@ -64,6 +64,11 @@ type FS interface {
 	// 累计超过 maxBytes 就停，最后一行可能不完整。
 	ReadLines(ctx context.Context, path string, from, n, maxBytes int) ([]byte, error)
 
+	// StatMany、ReadParts 是 Stat、ReadLines 的成批版本，远端各只用一条 ssh。结果与参数一一对应；
+	// 返回 error 表示整批都没做成（多半是连不上），单个文件的问题记在各自的 Err 里。
+	StatMany(ctx context.Context, paths []string) ([]StatResult, error)
+	ReadParts(ctx context.Context, parts []Part) ([]PartData, error)
+
 	// 下面三个写入都是"整份写成，或者原样不动"；说不准时返回 *UncertainError。
 	// old 是先前读到的内容，动手前再核对一次，对不上返回 ErrConflict。
 
@@ -305,6 +310,11 @@ func (r *RemoteFS) Stat(ctx context.Context, path string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
+	return parseStat(path, res)
+}
+
+// parseStat 解读 statScript 的输出和退出码。
+func parseStat(path string, res Result) (FileInfo, error) {
 	switch res.ExitCode {
 	case 0:
 	case 90:
@@ -364,9 +374,12 @@ func (r *RemoteFS) ReadHead(ctx context.Context, path string, n int) ([]byte, er
 	return []byte(res.Stdout), nil
 }
 
+// linesScript 输出文件 $1 从第 $2 行起的最多 $3 行，不超过 $4 字节。
+const linesScript = `exec < "$1" || exit 1; tail -n "+$2" | head -n "$3" | head -c "$4"`
+
 func (r *RemoteFS) ReadLines(ctx context.Context, path string, from, n, maxBytes int) ([]byte, error) {
-	script := fmt.Sprintf(`exec < "$1" || exit 1; tail -n +%d | head -n %d | head -c %d`, from, n, maxBytes)
-	res, err := r.runBinary(ctx, shScript(script, QuotePath(path)), "", maxBytes)
+	res, err := r.runBinary(ctx, shScript(linesScript, QuotePath(path),
+		strconv.Itoa(from), strconv.Itoa(n), strconv.Itoa(maxBytes)), "", maxBytes)
 	if err != nil {
 		return nil, err
 	}
