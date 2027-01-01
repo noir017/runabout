@@ -107,7 +107,7 @@ tools:
   shell:
     path: "/bin/bash"
     default_timeout: 2m    # 远端读写文件的每一步（一条 ssh）也以它为限
-    max_timeout: 1h
+    max_timeout: 1h        # 一次调用最多等多久：前台命令的 timeout_ms 和 shell_output 的 wait_ms 都以它为上限
     # 默认工作目录，留空则用进程启动目录。
     default_workdir: "/workspace"
     # 单次命令的输出（stdout 与 stderr 合计）在这个字节数以内原样返回，超过才截断。

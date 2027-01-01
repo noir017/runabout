@@ -84,6 +84,9 @@ func (t *shellListTool) Call(cc *mcp.CallContext, _ json.RawMessage) (*mcp.CallT
 
 type shellOutputTool struct{ d *Deps }
 
+// webCallLimit 是网页端一次调用大约能挂多久，超过就会被客户端或链路断开。
+const webCallLimit = 5 * time.Minute
+
 type shellOutputArgs struct {
 	ProcessID string `json:"process_id"`
 	OnlyNew   bool   `json:"only_new"`
@@ -92,23 +95,35 @@ type shellOutputArgs struct {
 }
 
 func (t *shellOutputTool) Definition() mcp.ToolDef {
+	// 和前台命令一样，max_timeout 管的是一次调用最多挂多久。
+	maxWait := t.d.Cfg.Tools.Shell.MaxTimeout
+	webDoc := ""
+	if maxWait > webCallLimit {
+		webDoc = "\n- 网页端一次调用约 5 分钟就会被客户端或链路断开，wait_ms 别超过 240000。"
+	}
 	return mcp.ToolDef{
 		Name:  "shell_output",
 		Title: "读取后台任务输出",
-		Description: `读取后台进程（shell 的 run_in_background）已捕获的 stdout+stderr。
+		Description: fmt.Sprintf(`读取后台进程（shell 的 run_in_background）已捕获的 stdout+stderr。
 
 - only_new=true 只返回上一次带 only_new 的读取之后新增的部分，适合轮询长任务。
 - tail_lines 只看最后 N 行。
-- wait_ms 可以先等一会儿再读（最长 60000 毫秒），省得空轮询。进程结束会提前返回；
-  only_new=true 时有了新输出（约 1 秒内不再增加）也会提前返回，wait_ms 可以放心设大。`,
+- wait_ms 可以先等一会儿再读（最长 %d 毫秒，即 %s），等长任务时一次设大些，不要反复短等。进程结束会提前返回；
+  only_new=true 时有了新输出（约 1 秒内不再增加）也会提前返回。
+- 等待中连接断开或调用被取消，进程照常运行，还没给出的输出留到下次读。%s`, maxWait.Milliseconds(), maxWait, webDoc),
 		InputSchema: schema(map[string]any{
 			"process_id": strProp("shell 返回的后台进程 id（8 位十六进制，写唯一前缀也行）"),
 			"only_new":   boolProp("只返回自上一次带 only_new 的读取以来的新增输出"),
 			"tail_lines": intProp("只返回最后 N 行", 1, 10000),
-			"wait_ms":    intProp("读取前先等待的毫秒数（进程结束、或 only_new 时有了新输出会提前返回）", 0, 60000),
+			"wait_ms":    intProp("读取前先等待的毫秒数（进程结束、或 only_new 时有了新输出会提前返回）", 0, int(maxWait.Milliseconds())),
 		}, "process_id"),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.Ptr(true)},
 	}
+}
+
+// waitFor 是 wait_ms 实际等多久，超过上限的按上限算。
+func (t *shellOutputTool) waitFor(ms int) time.Duration {
+	return time.Duration(min(int64(ms), t.d.Cfg.Tools.Shell.MaxTimeout.Milliseconds())) * time.Millisecond
 }
 
 func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -120,16 +135,21 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}
-	if wait := time.Duration(a.WaitMS) * time.Millisecond; wait > 0 {
+	if wait := t.waitFor(a.WaitMS); wait > 0 {
 		if a.OnlyNew {
 			p.WaitNew(cc.Ctx, wait)
 		} else {
 			p.Wait(cc.Ctx, wait)
 		}
-		// 调用被叫停时不读输出：only_new 一读就推进游标，这段就没人收得到了。
-		if cause := mcp.StopCause(cc.Ctx); cause != nil {
-			return nil, cause
-		}
+	}
+	// 连接断过的远端命令要连回去看一眼，可能花上几秒，得在取输出之前做完。
+	wasLost := !p.Running() && p.Fate().MaybeRunning()
+	if wasLost {
+		p.Recheck()
+	}
+	// 调用被叫停时不读输出：only_new 一读就推进游标，这段就没人收得到了。
+	if cause := mcp.StopCause(cc.Ctx); cause != nil {
+		return nil, cause
 	}
 
 	remote := t.d.fleetEnabled() && p.Target != t.d.fleetOrLocal().LocalName()
@@ -155,10 +175,6 @@ func (t *shellOutputTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.C
 		targetPrefix = "[" + p.Target + "] "
 	}
 	fate := p.Fate()
-	wasLost := !running && fate.MaybeRunning()
-	if wasLost {
-		fate = p.Recheck()
-	}
 	var sb strings.Builder
 	switch {
 	case p.Connecting():
