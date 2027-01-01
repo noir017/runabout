@@ -26,6 +26,7 @@
 
 - [ ] 远端文件工具合并 ssh 往返：一条 ssh 里先判断大小和类型，再决定要不要 cat，去掉单独的 ReadHead
   - 为什么：远端 read 每次串行 3 条 ssh（Stat、ReadHead、ReadFile），实测耗时约是同机单条 shell 的 2.5–2.7 倍，p50 3.9s（n=787）；edit/apply_patch 同理
+  - 进展：read 的 `files` 批量读取已经合并成两条 ssh（internal/fleet/batch.go）；单个 read 和 edit/apply_patch 还没改
   - 约束：大小判断必须在远端先做；否则非图片的大文件会按图片原始大小上限整段传回，才在本地被拒
   - 出处：internal/tools/fs.go:100-136，internal/fleet/fs.go:135/165/183
 
