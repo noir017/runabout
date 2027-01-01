@@ -55,11 +55,15 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 		targetDoc = head + shellNote
 	}
 	workdirDoc := t.d.workdirDocFor(p)
+	with := "用它"
+	if t.d.fleetEnabled() { // 没配 fleet.hosts 时没有 servers
+		with = "用它或 servers "
+	}
 	return mcp.ToolDef{
 		Name:  "shell",
 		Title: "执行 shell 命令",
 		Description: fmt.Sprintf(`问到机器上的任何实际情况（进程、容器、服务、日志、磁盘、网络、配置内容），
-都用它或 servers 去查，不要凭印象回答。
+都%s去查，不要凭印象回答。
 
 在机器上执行一条 bash 命令，返回退出码、stdout 与 stderr。%s
 
@@ -75,9 +79,10 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 少数破坏性操作会被拦下：
 - 直接拒绝：rm -rf /、格式化磁盘、写块设备、fork bomb 之类没有正当用途的命令。
 - 需要确认：rm -rf *、清空防火墙、重启机器、curl | bash、读取私钥等。这时会返回一个
-  confirm_token，确认这确实是你要做的事之后，带着同一条命令和该 token 再调用一次即可执行。
+  confirm_token，命令不会执行。
+  %s
 	  token 一次性、限时，且只对签发它的那次调用有效：命令、workdir、target、env、stdin 都要原样不变。`,
-			targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc(p)),
+			with, targetDoc, cfg.Path, workdirDoc, t.timeoutDoc(), t.longJobDoc(), t.outputLimitDoc(p), ConfirmRule),
 		InputSchema: t.d.schemaWithTargetFor(p, map[string]any{
 			"command":           strProp("要执行的 bash 命令"),
 			"workdir":           strProp("工作目录，默认 " + workdirDoc),
@@ -85,8 +90,8 @@ func (t *shellTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 			"stdin":             strProp("写入命令标准输入的内容"),
 			"env":               map[string]any{"type": "object", "description": "追加的环境变量；远端机器上会 export 后执行", "additionalProperties": map[string]any{"type": "string"}},
 			"run_in_background": boolProp("丢到后台运行，立即返回进程 id"),
-			"label":             strProp("后台任务的备注名，便于在 shell_list 里辨认"),
-			"confirm_token":     strProp("二次确认令牌：仅当上一次调用因高风险被拦下时填入"),
+			"label":             strProp("后台任务的备注名；shell_output、shell_kill 找不到进程 id 时会列出现有任务，靠它辨认是哪个"),
+			"confirm_token":     strProp("二次确认令牌：上一次调用因高风险被拦下、且用户已经同意时才填；没人可问时不要填"),
 		}, "command"),
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "执行 shell 命令",
@@ -134,13 +139,9 @@ func (t *shellTool) outputLimitDoc(p mcp.Principal) string {
 	if cfg.MaxSpillBytes <= 0 || !t.d.localUsableFor(p) {
 		return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节会保留头尾、省略中间。", cfg.MaxOutputBytes)
 	}
-	keep := "只保留头尾"
-	if cfg.PreviewBytes > 0 && cfg.PreviewBytes < cfg.MaxOutputBytes {
-		keep = fmt.Sprintf("只返回头尾共 %d 字节的预览", cfg.PreviewBytes)
-	}
-	return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节时%s，完整输出自动落盘到本机临时文件（单文件上限 %s）并返回路径；"+
+	return fmt.Sprintf("输出（stdout 与 stderr 合计）超过 %d 字节时只返回头尾共 %d 字节，完整输出自动落盘到本机临时文件（单文件上限 %s）并返回路径；"+
 		"要看其余部分直接用 read/search 查该文件，不用重跑命令。",
-		cfg.MaxOutputBytes, keep, formatHumanBytes(cfg.MaxSpillBytes))
+		cfg.MaxOutputBytes, t.d.previewBytes(p, false), formatHumanBytes(cfg.MaxSpillBytes))
 }
 
 func (t *shellTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallToolResult, error) {
@@ -209,6 +210,11 @@ func referencedEnv(script string, env map[string]string) string {
 	return "\n\n命令引用到的 env：\n" + strings.Join(lines, "\n")
 }
 
+// ConfirmRule 是拿到 confirm_token 之后该怎么做。服务说明、工具说明、被拦时的返回都用这一份：
+// 各写各的话，说法对不上，模型会挑最省事的那条照做。
+const ConfirmRule = "对话里有人时，先说明这条命令会做什么、有什么后果，用户同意后再带 confirm_token 重发；" +
+	"没人可问时（例如在做别人派的子任务），不要带令牌重发，换成范围更小、更明确的命令，或者不做并在回复里说明。"
+
 // gateRequest 是一次待判定的执行。
 type gateRequest struct {
 	tool    string // 发起执行的工具名，进审计与令牌指纹
@@ -259,9 +265,9 @@ func (d *Deps) policyGate(cc *mcp.CallContext, r gateRequest) *mcp.CallToolResul
 		tok, ttl := d.Confirm.Issue(fp, cc.Principal.Subject, firstRuleID(verdict))
 		d.Audit.PolicyTarget(cc.Principal, cc.SessionID, tool, auditTarget(target), "confirm_required",
 			firstRuleID(verdict), command, workdir, "")
-		return mcp.ToolError("%s%s\n\n命令尚未执行。如果确认要继续，%s，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）\n\n"+
-			"如果不确定，请先向用户说明这条命令会做什么、影响哪些数据，得到同意后再执行。",
-			verdict.Explain(), r.note, r.retry, tok, ttl)
+		return mcp.ToolError("%s%s\n\n命令尚未执行。%s\n\n"+
+			"用户同意后，%s，并带上：\n  confirm_token = %s\n（有效期 %s，仅可使用一次）",
+			verdict.Explain(), r.note, ConfirmRule, r.retry, tok, ttl)
 	}
 	return nil
 }

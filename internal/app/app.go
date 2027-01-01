@@ -34,7 +34,7 @@ const fleetInstructions = `你连着用户的一组服务器，机器列表见�
 用户问到任何机器的状态、服务、日志、配置、网络、磁盘时：先调工具拿到真实数据再回答，
 不要只给命令让用户自己去跑。不知道在哪台机器上：先调 servers。
 
-危险命令会被拦下并返回 confirm_token：先向用户说明后果，用户同意后再带上 token 重发。
+危险命令会被拦下并返回 confirm_token，命令不会执行。` + tools.ConfirmRule + `
 
 改远端文件用 edit（改一处）或 apply_patch（多处、多文件），它们只动指定的地方，不会覆盖没读过的内容。`
 
@@ -49,9 +49,8 @@ const singleInstructions = `这是一台 Linux 服务器上的基础工具集，
 建议的工作方式：先用 glob / search 摸清情况，用 read 确认要改的内容，
 再用 edit 或 apply_patch 落改动，最后用 shell 跑测试或重启服务验证。
 
-关于安全拦截：绝大多数命令直接执行。少数破坏性操作会被拦下并返回 confirm_token，
-这时应当先向用户说明这条命令会做什么、有什么后果，得到同意后再带 token 重发。
-不要在用户没表态的情况下自己确认。`
+关于安全拦截：绝大多数命令直接执行。少数破坏性操作会被拦下并返回 confirm_token，命令不会执行。
+` + tools.ConfirmRule
 
 func serverInstructions(f *fleet.Fleet) string {
 	if !f.Enabled() {
