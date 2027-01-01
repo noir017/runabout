@@ -100,6 +100,7 @@ func TestShellHandedOffOutlivesMaxTimeout(t *testing.T) {
 	if strings.Contains(out, "为限") {
 		t.Errorf("转后台结果不应再说总时长上限:\n%s", out)
 	}
+	d.Cfg.Tools.Shell.MaxTimeout = time.Minute // shell_output 一次最多等多久也归它管
 	out, _ = call(t, &shellOutputTool{d: d}, map[string]any{"process_id": id, "wait_ms": 5000})
 	if !strings.Contains(out, "跑完了") || !strings.Contains(out, "exit_code=0") {
 		t.Errorf("转后台的进程应跑过 max_timeout 正常结束:\n%s", out)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/noir017/runabout/internal/fleet"
 	"github.com/noir017/runabout/internal/mcp"
+	"github.com/noir017/runabout/internal/policy"
 )
 
 // ---------- read ----------
@@ -29,6 +30,8 @@ type readArgs struct {
 	Offset int    `json:"offset"`
 	Limit  int    `json:"limit"`
 	Raw    bool   `json:"raw"`
+	// Files 是一次读多段，每项是一个 readItem；逐项解析，写错一项不影响其他项。
+	Files []json.RawMessage `json:"files"`
 	// ImageURL 仅在服务端启用 tools.fs.image_url 时出现在 schema 里。
 	ImageURL bool `json:"image_url"`
 }
@@ -44,10 +47,15 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 		remoteDoc = "\n- 远端图片同样直接返回图像；读不到时先用 shell 确认路径和权限。"
 	}
 	props := map[string]any{
-		"path":   strProp("文件路径，绝对或相对（相对于默认工作目录）"),
+		"path":   strProp("文件路径，绝对或相对（相对于默认工作目录）；只读一段时用它，和 files 二选一"),
 		"offset": intProp("起始行号，从 1 开始", 1, 0),
 		"limit":  intProp("最多读取多少行", 1, 0),
 		"raw":    boolProp("不输出行号"),
+		"files": arrProp(fmt.Sprintf("一次读多段，最多 %d 段；给了它就不要再给外层的 path、offset、limit", maxReadParts), schema(map[string]any{
+			"path":   strProp("文件路径，同一个文件可以出现多次"),
+			"offset": intProp("起始行号，从 1 开始", 1, 0),
+			"limit":  intProp("最多读取多少行", 1, 0),
+		}, "path")),
 	}
 	urlDoc := ""
 	if t.d.Media != nil {
@@ -63,6 +71,9 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 		Title: "读取文件",
 		Description: fmt.Sprintf(`读取文件内容，默认带行号输出（形如 "  12\t代码"），便于随后用 edit / apply_patch 精确改动（抄原文时去掉行号）。
 
+- 要看几个文件、或同一个文件的几段时，用 files 一次读完，不要一段一段地调用，例如
+  files=[{"path":"a.go","offset":10,"limit":80},{"path":"a.go","offset":300,"limit":40},{"path":"b.go"}]。
+  各段互不影响，读不了的那段会单独说明；合计同样受下面的字节上限约束，没给全的会列出接着读的参数；图片要用 path 单独读。
 - 默认从第 1 行起最多 %d 行，单次最多返回约 %d 字节（按整行截断）；大文件请用 offset/limit 分段读。
 - 单行超过 %d 字符会被截断。
 - raw=true 时不加行号，适合需要原样内容的场景。
@@ -71,7 +82,7 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file；管道、设备等特殊文件不读。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
 			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
-		InputSchema: t.d.schemaWithTargetFor(p, props, "path"),
+		InputSchema: t.d.schemaWithTargetFor(p, props),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    mcp.Ptr(true),
 			IdempotentHint:  mcp.Ptr(true),
@@ -93,32 +104,20 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 	if err != nil {
 		return mcp.ToolError("%s", err.Error()), nil
 	}
+	if len(a.Files) > 0 {
+		return t.readFiles(cc, target, a), nil
+	}
+	if a.Path == "" {
+		return mcp.ToolError("没有说要读什么：读一段给 path，读多段给 files"), nil
+	}
 	fsys, guard := t.d.fsFor(target)
-	abs, err := resolveReadPath(t.d, target, guard, a.Path)
-	if err != nil {
-		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "read", auditTarget(target), "denied", "path-deny", a.Path, "", err.Error())
-		return mcp.ToolError("%s", err.Error()), nil
+	abs, problem := t.resolvePath(cc, target, guard, a.Path)
+	if problem != "" {
+		return mcp.ToolError("%s", problem), nil
 	}
 	st, err := fsys.Stat(cc.Ctx, abs)
-	if denied := checkRealPath(target, guard, st, false); denied != nil {
-		t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "read", auditTarget(target), "denied", "path-deny", a.Path, "", denied.Error())
-		return mcp.ToolError("%s", denied.Error()), nil
-	}
-	if err != nil {
-		if isConnectError(err) {
-			return mcp.ToolError("%s", targetError(target.name, err)), nil
-		}
-		msg := fmt.Sprintf("%s无法访问 %s：%v", label(target), abs, err)
-		if hint := missingFileHint(cc.Ctx, t.d, target, guard, abs, err); hint != "" {
-			msg += "\n" + hint
-		}
-		return mcp.ToolError("%s", msg), nil
-	}
-	if st.IsDir {
-		return mcp.ToolError("%s%s 是目录，请用 list_dir", label(target), abs), nil
-	}
-	if st.Special != "" {
-		return mcp.ToolError("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special), nil
+	if problem := t.statProblem(cc, target, guard, a.Path, abs, st, err, true); problem != "" {
+		return mcp.ToolError("%s", problem), nil
 	}
 	fs := t.d.Cfg.Tools.FS
 	head, headErr := fsys.ReadHead(cc.Ctx, abs, 512)
@@ -188,6 +187,46 @@ func (t *readTool) Call(cc *mcp.CallContext, raw json.RawMessage) (*mcp.CallTool
 		header.WriteString("\n注意：image_url 只对图片生效，本次已忽略")
 	}
 	return mcp.Text(header.String() + "\n\n" + text).WithStructured(meta), nil
+}
+
+// resolvePath 解析路径并按写法查黑名单（本机会先解开软链）。不让读时记一条审计，返回原因。
+func (t *readTool) resolvePath(cc *mcp.CallContext, target targetInfo, guard *policy.PathGuard, p string) (abs, problem string) {
+	abs, err := resolveReadPath(t.d, target, guard, p)
+	if err != nil {
+		return "", t.denied(cc, target, p, err)
+	}
+	return abs, ""
+}
+
+// statProblem 看过状态之后说明这个文件为什么不能读，能读返回空；st、err 是 Stat 的结果。
+// 远端到这一步才知道软链指向哪，所以黑名单要再查一次。hint 表示找不到时去找名字相近的。
+func (t *readTool) statProblem(cc *mcp.CallContext, target targetInfo, guard *policy.PathGuard, given, abs string, st fleet.FileInfo, err error, hint bool) string {
+	if denied := checkRealPath(target, guard, st, false); denied != nil {
+		return t.denied(cc, target, given, denied)
+	}
+	switch {
+	case err != nil && isConnectError(err):
+		return targetError(target.name, err)
+	case err != nil:
+		msg := fmt.Sprintf("%s无法访问 %s：%v", label(target), abs, err)
+		if hint {
+			if h := missingFileHint(cc.Ctx, t.d, target, guard, abs, err); h != "" {
+				msg += "\n" + h
+			}
+		}
+		return msg
+	case st.IsDir:
+		return fmt.Sprintf("%s%s 是目录，请用 list_dir", label(target), abs)
+	case st.Special != "":
+		return fmt.Sprintf("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special)
+	}
+	return ""
+}
+
+// denied 给被黑名单拦下的路径记一条审计，返回拒绝的原因。
+func (t *readTool) denied(cc *mcp.CallContext, target targetInfo, given string, err error) string {
+	t.d.Audit.PolicyTarget(cc.Principal, cc.SessionID, "read", auditTarget(target), "denied", "path-deny", given, "", err.Error())
+	return err.Error()
 }
 
 // readPart 分段读超过 max_read_bytes 的文件：只取要的那几行，不把整个文件读进来。
