@@ -57,7 +57,7 @@ ChatGPT / Claude Code / 其他 MCP 客户端
 
 这种拆分是有意设计的：
 
-- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），只返回头尾共 `tools.shell.preview_bytes`（默认 8000 字节）的预览和文件路径，其余用 `read` / `search` 查；没能落盘，或凭据用不了本机、读不到落盘文件（例如纯远端网关）而不落盘时，头尾仍给足 `max_output_bytes`。落盘文件再大也能用 `read` 带 `offset`/`limit` 分段读，任务还在跑时不会被清理。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
+- `shell` 处理本质上以命令为主的操作。输出（stdout 与 stderr 合计）在 `tools.shell.max_output_bytes`（默认 16000 字节）以内原样返回；超过时完整输出自动落盘到本机 `/tmp/runabout-output/`（单文件上限 `tools.shell.max_spill_bytes`，默认 10 MiB，设 `0` 关闭），返回头尾和文件路径，头尾合计仍给到 `max_output_bytes`，其余用 `read` / `search` 查；想少返回一些就设 `tools.shell.preview_bytes`；没能落盘，或凭据用不了本机、读不到落盘文件（例如纯远端网关）而不落盘时，不看 `preview_bytes`，头尾给足 `max_output_bytes`。落盘文件再大也能用 `read` 带 `offset`/`limit` 分段读，任务还在跑时不会被清理。前台命令超时时，`tools.shell.background_on_timeout`（默认开启）会自动把它转成后台进程继续跑（后台槽位已满时才杀掉），并返回 8 位十六进制 `process_id`（支持写唯一前缀）；转后台的进程与 `run_in_background=true` 一样不受 `max_timeout` 限制。调用方另有能在后台跑命令、跑完再唤醒它的服务时，用 `tools.shell.long_job_hint` 一句话写明：`shell` 说明里关于长命令的那条、后台启动与超时转后台的返回都会改为指向它，`run_in_background` 只留给本轮里边跑边看输出的情况。
 - `shell_output` + `shell_kill` 补全长任务的生命周期管理；`shell_output` 带 `only_new=true` 与 `wait_ms` 时，一旦有新输出（短暂稳定后）就会提前返回，不必等满整个等待时间。单次最长等 `tools.shell.max_timeout`，和前台命令的上限相同；等待中客户端断开或取消，任务照常运行，没给出去的输出下次 `only_new` 还能读到。两者都只看得到凭据有权访问的机器上的任务（`allowed_targets`）。对远端机器，`shell_kill`、超时和客户端断开都会到那台机器上终止命令，不只是断开 ssh；没能确认时会写明可能还在运行，并给出远端进程号。超时前一直没连上的命令按"没有执行"返回，不转成后台任务。
 - `read` 可以给单个 `path`（配 `offset`/`limit`），也可以给 `files`：最多 20 段 `{path, offset, limit}`，同一个文件可以出现多次。每段走和单个读取相同的路径策略与审计，某段失败不影响其他段；合计受 `tools.fs.max_output_bytes` 约束，没给全的会列成可以直接照抄的 `files` 参数。图片只能用 `path` 单独读。远端机器上一批不论几段都只连两次 ssh，有文件找不到时再多一次去找名字相近的。
 - `read` + `edit` / `apply_patch` 提供比无限制写文件更安全的编辑流程：`edit` 贴合多数非 OpenAI 模型的训练格式，`apply_patch` 覆盖多处、多文件、重命名和删除的原子改动。
@@ -158,7 +158,7 @@ upstreams:
 - 只暴露白名单内的工具。对外工具集合由配置固定，上游宕机时 `tools/list` 仍然稳定。
 - 工具定义有体积上限：`tools/list` 单页 4 MiB、所有分页累计 32 MiB；每个工具的 name、title、description 和 `inputSchema` 在解码时立即检查（128 B / 1 KiB / 64 KiB / 256 KiB）。白名单内的工具超限时只跳过本次刷新：沿用上一版定义（没有上一版则用占位定义），其余工具照常更新，每个坏工具只记一条 warn，不会让整次刷新失败。
 - `tools/call` 原样转发，上游结果原样返回，包括 runabout 不认识的内容块与字段。
-- 单次返回超过 `max_output_bytes`（默认 100000 字节，图片和音频不算）时，完整内容按 `shell` 的同一套规则落盘，只返回头尾共 `tools.shell.preview_bytes` 字节和文件路径；`structuredContent` 之类放不下的字段整个去掉，另存一份并说明。调用方读不到本机文件、或关了落盘时，头尾给足上限。
+- 单次返回超过 `max_output_bytes`（默认 100000 字节，图片和音频不算）时，完整内容按 `shell` 的同一套规则落盘，只返回头尾共 `tools.shell.preview_bytes` 字节（默认与 `tools.shell.max_output_bytes` 相同）和文件路径；`structuredContent` 之类放不下的字段整个去掉，另存一份并说明。调用方读不到本机文件、或关了落盘时，头尾给足上限。
 - `max_output_bytes` 是新字段，旧版本遇到会启动失败：先换新版再加，回退前先删掉它。不写就用默认值。
 - 上游不可达只让对应工具返回错误，不影响 runabout 自身的工具。没拿到结果时，报错会写明请求有没有发出去：没发出的可以重试，已发出的可能已经执行，要先查结果。
 - 透传调用和其他工具一样进审计日志，工具名为加了前缀后的名字。
@@ -180,7 +180,7 @@ project_mcp:
 - 从 `workdir` 往上找 `.mcp.json`，到 git 根目录或白名单根目录为止；符号链接解析后仍须落在白名单内。只读 runabout 所在机器上的文件，凭据不能使用本机（`expose_local: false` 或不在 target 白名单）时整个工具拒绝调用。
 - 支持 Streamable HTTP（含 `headers`）和 stdio（`command`/`args`/`env`/`cwd`）。值里的 `${VAR}`、`${VAR:-默认值}` 从 runabout 进程环境展开，`tools.shell.env_strip_prefixes` 前缀的变量不展开。
 - 连接按服务缓存，`.mcp.json` 里它的配置一改，下次调用就重建，改令牌不用重启；正在跑的调用不受影响。
-- stdio 服务启动前，命令行按 shell 的同一套规则检查：deny 级直接拒绝，confirm 级返回一次性 `confirm_token`，原样重发并带上令牌才启动。`env` 不参与检查，也不进审计，但改了它令牌就作废。
+- stdio 服务启动前，命令行按 shell 的同一套规则检查：deny 级直接拒绝，confirm 级返回一次性 `confirm_token`，用户同意后原样重发并带上令牌才启动。`env` 不参与检查，也不进审计，但改了它令牌就作废。
 - 令牌只在 runabout 内存里，`servers` 只显示服务名、传输方式和脱敏后的地址。
 
 ## 安全模型
@@ -194,7 +194,7 @@ runabout 不是沙箱，而是**包在真实 Linux 进程外层的策略与访�
 3. **进程身份与 OS / 容器权限** — 命令以运行 runabout 的 Unix 用户身份执行，操作系统和容器边界始终是最终防线。
 4. **Shell 策略** — 拒绝危险命令模式，或要求确认后执行。
 5. **路径保护** — 文件工具限制敏感路径的读取和写入（软链按真实位置算，远端也是）。`server.data_dir`、配置文件及其备份（`<配置文件>.*`、`<配置文件>~`）、同目录的 `.env*` 以及 `/proc/*/environ` 始终在内。
-6. **确认令牌** — 高风险操作通过一次性确认令牌显式放行。令牌绑定那一次调用：命令、工作目录、目标机器、`env` 和 `stdin`。
+6. **确认令牌** — 高风险操作通过一次性确认令牌显式放行。令牌绑定那一次调用：命令、工作目录、目标机器、`env` 和 `stdin`。给 agent 的规则是：先说明后果，用户同意后再带令牌重发；没人可问时不自己确认，换成范围更小的命令，或者不做并说明。
 7. **审计日志** — 将工具调用与策略判定记录为 JSONL 供事后排查。每次工具调用恰好一条 `tool_call`，被客户端断开（`client_gone`）、取消（`canceled`）、停机（`shutdown`）打断的，和崩溃时没跑完的（`interrupted`，下次启动时补写）也有。记的是实际落到的机器或上游；后台任务结束时另记一条 `process_end`。参数超过 `audit.max_args` 时保留开头、结尾和整体的 SHA-256；`audit.log_args: false` 时不写命令原文，只留长度、策略记录里的命令 SHA-256 和报错首行。
 
 启用上游透传后还有三条边界需要注意：

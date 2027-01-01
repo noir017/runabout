@@ -27,7 +27,8 @@ func (t *projectMCPTool) Definition() mcp.ToolDef {
 			"- list：列出指定 server 的工具名与单行简介；不带 query 时先附上该服务的使用说明（服务端握手时给出），用 query 按关键字过滤时不附；\n" +
 			"- schema：查看指定 server 下某个 tool 的完整参数 schema 与详细说明；\n" +
 			"- call：调用指定 server 的 tool，传入 arguments（JSON 对象）。\n" +
-			"只读 runabout 所在机器上的 .mcp.json；stdio 服务启动前按 shell 的同一套规则检查命令。",
+			"只读 runabout 所在机器上的 .mcp.json；stdio 服务启动前按 shell 的同一套规则检查命令，" +
+			"需要确认时返回 confirm_token：" + ConfirmRule,
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -59,7 +60,7 @@ func (t *projectMCPTool) Definition() mcp.ToolDef {
 				},
 				"confirm_token": map[string]any{
 					"type":        "string",
-					"description": "stdio 服务的启动命令需要二次确认时返回的一次性令牌；原样重发同一请求时带上",
+					"description": "stdio 服务的启动命令需要二次确认时返回的一次性令牌；用户同意后原样重发同一请求时才填，没人可问时不要填",
 				},
 			},
 			"required": []string{"action"},

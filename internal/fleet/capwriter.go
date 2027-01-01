@@ -18,6 +18,8 @@ import (
 type CapWriter struct {
 	limit  int
 	binary bool
+	// tailCap 是末尾最多留多少字节，默认是上限减去开头那一半，见 keepFullTail。
+	tailCap int
 
 	spillCfg SpillConfig
 
@@ -41,7 +43,7 @@ func NewCapWriter(limit int) *CapWriter {
 	if limit <= 0 {
 		limit = DefaultMaxOutputBytes
 	}
-	return &CapWriter{limit: limit}
+	return &CapWriter{limit: limit, tailCap: limit - limit/2}
 }
 
 // NewCapWriterWithSpill 返回带超限自动落盘能力的文本收集器。
@@ -62,6 +64,10 @@ func NewCapWriterBinary(limit int) *CapWriter {
 	w.binary = true
 	return w
 }
+
+// keepFullTail 让末尾留足 limit 字节，用于会从中途的游标读起的输出（后台任务的 only_new）：
+// 那时开头一半早已交付过，末尾只留一半的话，新增再多也只拿得出半个上限。须在写入之前调用。
+func (w *CapWriter) keepFullTail() { w.tailCap = w.limit }
 
 // newCapWriter 按调用方是否声明二进制输出选择收集器。
 func newCapWriter(limit int, binary bool, spill SpillConfig) *CapWriter {
@@ -100,10 +106,9 @@ func (w *CapWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return written, nil
 	}
-	tailCap := w.limit - headCap
 	w.tail = append(w.tail, p...)
-	if len(w.tail) > tailCap {
-		w.tail = w.tail[len(w.tail)-tailCap:]
+	if len(w.tail) > w.tailCap {
+		w.tail = w.tail[len(w.tail)-w.tailCap:]
 	}
 	return written, nil
 }
@@ -238,8 +243,7 @@ func (w *CapWriter) Since(off int) (text string, skipped, next int) {
 }
 
 func (w *CapWriter) sinceLocked(off int) (string, int, int) {
-	headPart, tailPart, skipped, next := w.partsLocked(off)
-	return renderOutput(headPart, tailPart, skipped, w.total), skipped, next
+	return w.clipLocked(off, w.limit)
 }
 
 // Preview 和 Since 一样从 off 读起，但这段输出超过收集器上限、且完整内容已经落盘时，
@@ -441,7 +445,7 @@ func (w *CapWriter) linesLocked() int64 {
 func (w *CapWriter) Truncated() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.total > len(w.head)+len(w.tail)
+	return w.total > w.limit
 }
 
 // SpillInfo 返回当前落盘状态快照。未触发落盘或降级失败时 Path 为空。

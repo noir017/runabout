@@ -112,8 +112,9 @@ tools:
     default_workdir: "/workspace"
     # 单次命令的输出（stdout 与 stderr 合计）在这个字节数以内原样返回，超过才截断。
     max_output_bytes: 16000
-    # 超限且完整输出已落盘时，只返回头尾共这么多字节的预览；设 0 则仍返回 max_output_bytes。
-    preview_bytes: 8000
+    # 超限且完整输出已落盘时，返回头尾共多少字节。不写（或写 0）就和 max_output_bytes 一样多；
+    # 想省上下文可以调小，代价是模型更常要再去打开落盘文件。
+    # preview_bytes: 8000
     # 超限输出自动落盘到本机临时文件（/tmp/runabout-output）的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
     max_spill_bytes: 10485760
     max_background: 16
@@ -338,7 +339,7 @@ upstreams: []
 
 # 可选：按项目目录的 .mcp.json 动态代理项目级 MCP（默认关闭），对外只多一个 project_mcp 工具。
 # 值里的 ${VAR} / ${VAR:-默认值} 从 runabout 环境展开（env_strip_prefixes 前缀的变量除外）；
-# stdio 服务启动前按 shell 规则检查命令，confirm 级要带 confirm_token 重发。
+# stdio 服务启动前按 shell 规则检查命令，confirm 级要用户同意后带 confirm_token 重发。
 project_mcp:
   enabled: false
   allowed_roots: []                    # 启用时必填，只读这些目录树下的 .mcp.json

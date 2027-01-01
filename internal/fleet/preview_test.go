@@ -173,3 +173,25 @@ func TestRunSharesOutputLimitAcrossStreams(t *testing.T) {
 		t.Fatalf("PreviewBytes=0 时两个流应各按上限截断: %+v", res)
 	}
 }
+
+// 后台任务从中途的游标读新增部分：开头一半早交付过，末尾要留足整个上限，也不能超过它。
+func TestKeepFullTailGivesWholeLimitFromCursor(t *testing.T) {
+	w := NewCapWriter(100)
+	w.keepFullTail()
+	_, _ = w.Write([]byte(strings.Repeat("a", 90)))
+	if out, _, _ := w.Since(0); w.Truncated() || len(out) != 90 {
+		t.Fatalf("没超限应原样返回: %q", out)
+	}
+	_, _ = w.Write([]byte(strings.Repeat("b", 100)))
+	if out, skipped, next := w.Since(90); out != strings.Repeat("b", 100) || skipped != 0 || next != 190 {
+		t.Fatalf("新增正好等于上限应原样返回: %q skipped=%d next=%d", out, skipped, next)
+	}
+	out, skipped, _ := w.Since(0)
+	if got := kept(t, out); got != strings.Repeat("a", 50)+strings.Repeat("b", 50) || skipped != 90 || !w.Truncated() {
+		t.Fatalf("从头读应是头尾各一半: %q skipped=%d", out, skipped)
+	}
+	_, _ = w.Write([]byte(strings.Repeat("c", 300)))
+	if out, skipped, next := w.Since(190); kept(t, out) != strings.Repeat("c", 100) || skipped != 200 || next != 490 {
+		t.Fatalf("新增超限应给足上限: %q skipped=%d next=%d", out, skipped, next)
+	}
+}

@@ -15,7 +15,8 @@
   - 为什么：现在只有推 v* tag 才第一次跑测试，main 上的提交没有自动把关；v0.1.0 发版就因测试环境缺 rg 失败（0f8b6bf 才修）
   - 出处：.github/workflows/release.yml:13-15；docker.yml 只有 workflow_dispatch
 
-- [ ] 修掉指向不存在工具的提示：read 遇到目录时不再说「请用 list_dir」，shell 的 label 描述不再提 shell_list
+- [x] 修掉指向不存在工具的提示：read 遇到目录时不再说「请用 list_dir」，shell 的 label 描述不再提 shell_list
+  - 已完成：另有单机模式下 shell 说明提到没开放的 servers，一并改掉；加了测试防止再写错
   - 为什么：list_dir 和 shell_list 没注册到 MCP，模型照提示调用只会失败
   - 出处：internal/tools/fs.go:111、internal/tools/shell.go:85、internal/tools/base.go:51
 
@@ -57,7 +58,7 @@
   - search 回退提示「glob、context_lines 等参数可能不生效」已过时（search.go:444、DESIGN.md:383）
   - ~~README 中英文的包列表补上 upstream、imaging、media、globmatch、idgen~~ 已完成（e810879）
   - DESIGN.md 补上 `tools.shell.long_job_hint`：3213d70 只改了 README 和 config 示例，DESIGN 的 shell 一节（`background_on_timeout` 那段）没提
-  - skills/runabout-troubleshoot/SKILL.md:150 去掉 write、list_dir
+  - ~~skills/runabout-troubleshoot/SKILL.md:150 去掉 write、list_dir~~ 已完成
   - deploy/.env.example:7、deploy/docker-compose*.yml、skills/runabout-deploy/SKILL.md:88/90 的版本默认值不再写 0.1.0
   - configs/config.example.yaml 补上 server.read_timeout、server.write_timeout、auth.issuer、tool_annotations.open_world
   - 为什么：文档与代码对不上，会误导部署和排障

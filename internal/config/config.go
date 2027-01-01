@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -312,9 +313,8 @@ type ShellCfg struct {
 	DefaultWorkdir string        `yaml:"default_workdir"`
 	// MaxOutputBytes 以内的输出（stdout 与 stderr 合计）原样返回，超过才截断。
 	MaxOutputBytes int `yaml:"max_output_bytes"`
-	// PreviewBytes 是输出超限且已落盘时返回的头尾预览字节数：完整内容能从文件里查，不必再把
-	// MaxOutputBytes 那么多塞进调用方的上下文。设 0 关闭预览，超限时仍返回 MaxOutputBytes；
-	// 没能落盘时同样如此。
+	// PreviewBytes 是输出超限且已落盘时返回的头尾合计字节数，不写就和 MaxOutputBytes 一样多，
+	// 设 0 也是。想省上下文可以调小，代价是模型更常要再去打开落盘文件；没能落盘时不缩。
 	PreviewBytes int `yaml:"preview_bytes"`
 	// MaxSpillBytes 是超限输出自动落盘的单个文件硬上限（默认 10 MiB）；设 0 关闭落盘。
 	MaxSpillBytes int64 `yaml:"max_spill_bytes"`
@@ -467,7 +467,7 @@ func Default() *Config {
 				DefaultTimeout: 120 * time.Second,
 				MaxTimeout:     time.Hour,
 				MaxOutputBytes: 16_000,
-				PreviewBytes:   8_000,
+				PreviewBytes:   math.MaxInt, // 没写就跟随 MaxOutputBytes，Normalize 里收到它那么大
 				MaxSpillBytes:  10 << 20,
 				MaxBackground:  16,
 				// 网页端常不传 timeout_ms，被默认超时杀掉的长命令只能从头再跑一遍。

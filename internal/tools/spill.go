@@ -21,8 +21,8 @@ func (d *Deps) spillConfig(p mcp.Principal, prefix string) fleet.SpillConfig {
 	}
 }
 
-// previewBytes 返回 shell 输出超限后返回给调用方的字节数。没配预览，或调用方读不到本机
-// 的落盘文件时，省掉的内容找不回来，照 max_output_bytes 给足。
+// previewBytes 返回 shell 输出超限后返回给调用方的字节数，默认就是 max_output_bytes，
+// preview_bytes 配小了才缩。调用方读不到本机的落盘文件时，省掉的内容找不回来，不缩。
 func (d *Deps) previewBytes(p mcp.Principal, remote bool) int {
 	cfg := d.Cfg.Tools.Shell
 	if cfg.PreviewBytes <= 0 || (remote && !d.localUsableFor(p)) {

@@ -79,7 +79,8 @@ func (t *readTool) DefinitionFor(p mcp.Principal) mcp.ToolDef {
 - raw=true 时不加行号，适合需要原样内容的场景。
 - 图片（png/jpg/gif/webp/bmp）会以图像形式返回；长边超过 %d 像素或处理后超过 %s 时自动缩小并转成 JPEG。%s%s
 - 服务端启用视觉描述时，图片后还会附一段文字说明。
-- 其他二进制文件会被拒绝，请改用 shell 里的 xxd/file；管道、设备等特殊文件不读。
+- 其他二进制文件会被拒绝，请改用 shell 里的 file、od -c；管道、设备等特殊文件不读。
+- 目录读不了：看里面有什么用 shell 的 ls，按文件名找用 glob。
 - 少数凭据类文件（私钥、云凭据等）被策略禁止读取，会返回明确错误。`,
 			fs.DefaultLines, fs.MaxOutputBytes, fs.MaxLineChars, fs.ImageMaxEdge, humanBytes(int64(fs.MaxImageBytes)), remoteDoc, urlDoc),
 		InputSchema: t.d.schemaWithTargetFor(p, props),
@@ -216,7 +217,7 @@ func (t *readTool) statProblem(cc *mcp.CallContext, target targetInfo, guard *po
 		}
 		return msg
 	case st.IsDir:
-		return fmt.Sprintf("%s%s 是目录，请用 list_dir", label(target), abs)
+		return fmt.Sprintf("%s%s 是目录，read 读不了；看里面有什么用 shell 的 ls，按文件名找用 glob", label(target), abs)
 	case st.Special != "":
 		return fmt.Sprintf("%s%s 是%s，不是普通文件，没有内容可读", label(target), abs, st.Special)
 	}
@@ -331,8 +332,8 @@ func binaryNote(target targetInfo, abs string, size int64, data []byte) string {
 		return fmt.Sprintf("%s%s（%s）不是 UTF-8 文本，像是 GBK 编码。请用 shell 转码后查看：iconv -f GB18030 -t UTF-8 -- %s",
 			label(target), abs, humanBytes(size), fleet.QuotePath(abs))
 	}
-	return fmt.Sprintf("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s / xxd %s | head",
-		label(target), abs, humanBytes(size), abs, abs)
+	return fmt.Sprintf("%s%s 看起来是二进制文件（%s）。如需查看请用 shell：file %s；od -c %s | head",
+		label(target), abs, humanBytes(size), fleet.QuotePath(abs), fleet.QuotePath(abs))
 }
 
 // looksLikeGBK 报告 data 的开头是不是全由 ASCII 文本和 GBK 双字节组成。
