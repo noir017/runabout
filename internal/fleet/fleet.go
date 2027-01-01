@@ -41,7 +41,7 @@ type Spec struct {
 	Stdin          string
 	MaxOutputBytes int
 	// PreviewBytes 只对 Run 有效：> 0 时 MaxOutputBytes 管的是 stdout 与 stderr 的合计，
-	// 合计超限就把返回内容缩到头尾共 PreviewBytes，完整内容留在落盘文件里；没能落盘时
+	// 合计超限就只返回头尾共 PreviewBytes，完整内容留在落盘文件里；没能落盘时
 	// 不缩，仍给足 MaxOutputBytes。0 表示两个流各自按 MaxOutputBytes 截断。
 	PreviewBytes int
 	// Spill 控制超限输出自动落盘；MaxBytes <= 0 时不落盘。Binary 为 true 时始终不落盘。

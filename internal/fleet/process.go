@@ -39,6 +39,7 @@ func newOutputs(spec Spec, merge bool) outputs {
 	limit := spec.MaxOutputBytes
 	if merge {
 		out := newCapWriter(limit, spec.Binary, spec.Spill)
+		out.keepFullTail()
 		return outputs{stdout: out, stderr: out, combined: out, outTo: out}
 	}
 	stdoutSpill, stderrSpill := spec.Spill, spec.Spill
@@ -55,6 +56,7 @@ func newOutputs(spec Spec, merge bool) outputs {
 	o.outTo, o.errTo = o.stdout, o.stderr
 	if spec.Detach != nil {
 		o.combined = newCapWriter(limit, spec.Binary, spec.Spill)
+		o.combined.keepFullTail()
 		o.outTo, o.errTo = teeWriter{o.stdout, o.combined}, teeWriter{o.stderr, o.combined}
 	}
 	return o

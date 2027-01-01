@@ -166,3 +166,53 @@ func TestReadByteLimitPagesThroughWholeFile(t *testing.T) {
 		t.Errorf("行数截断不应提字节上限:\n%s", out)
 	}
 }
+
+// 默认配置下超限时头尾合计给到 max_output_bytes：只超一点的输出不能反而少一半。
+func TestOverLimitKeepsFullBudget(t *testing.T) {
+	d, _ := newTestDeps(t)
+	t.Cleanup(d.Procs.KillAll)
+	sh, shOut := &shellTool{d: d}, &shellOutputTool{d: d}
+	limit := d.Cfg.Tools.Shell.MaxOutputBytes
+	if doc := sh.outputLimitDoc(mcp.Principal{}); !strings.Contains(doc, fmt.Sprintf("超过 %d 字节时只返回头尾共 %d 字节", limit, limit)) {
+		t.Errorf("说明里的数字不对: %s", doc)
+	}
+	gen := func(n int, ch string) string { return fmt.Sprintf("head -c %d /dev/zero | tr '\\0' %s", n, ch) }
+
+	for _, n := range []int{limit, limit + 1, limit * 10} {
+		res, out := callWithResult(t, sh, map[string]any{"command": gen(n, "Q")})
+		path, _ := structuredMap(t, res)["stdout_spill_path"].(string)
+		if got := strings.Count(out, "Q"); got != limit || (path != "") != (n > limit) {
+			t.Errorf("输出 %d 字节：返回 %d，落盘 %q", n, got, path)
+		}
+		if path != "" {
+			if data, err := os.ReadFile(path); err != nil || len(data) != n {
+				t.Errorf("落盘应是完整的 %d 字节: %d %v", n, len(data), err)
+			}
+		}
+	}
+	_, out := callWithResult(t, sh, map[string]any{"command": gen(limit, "Q") + "; " + gen(limit, "Z") + " >&2"})
+	if q, z := strings.Count(out, "Q"), strings.Count(out, "Z"); q+z != limit || q != z {
+		t.Errorf("两个流应平分 %d 字节，得到 %d + %d", limit, q, z)
+	}
+
+	// 后台任务：整体读、只读新增都一样给足。
+	flag := filepath.Join(t.TempDir(), "go")
+	start, isErr := call(t, sh, map[string]any{"run_in_background": true,
+		"command": gen(limit*2, "Q") + "; until [ -e " + flag + " ]; do sleep 0.05; done; " + gen(limit*3, "Z")})
+	if isErr {
+		t.Fatal(start)
+	}
+	id := procIDOf(start)
+	if _, out := callWithResult(t, shOut, map[string]any{"process_id": id, "only_new": true, "wait_ms": 10000}); strings.Count(out, "Q") != limit {
+		t.Errorf("第一次 only_new 应给足 %d 字节，得到 %d", limit, strings.Count(out, "Q"))
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, out := callWithResult(t, shOut, map[string]any{"process_id": id, "only_new": true, "wait_ms": 10000}); strings.Count(out, "Z") != limit {
+		t.Errorf("之后的 only_new 也应给足 %d 字节，得到 %d", limit, strings.Count(out, "Z"))
+	}
+	if _, out := callWithResult(t, shOut, map[string]any{"process_id": id, "wait_ms": 10000}); strings.Count(out, "Q")+strings.Count(out, "Z") != limit {
+		t.Errorf("整体读应给足 %d 字节", limit)
+	}
+}

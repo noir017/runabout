@@ -189,7 +189,7 @@ func TestUpstreamResultDefaultLimit(t *testing.T) {
 	if in := result(100_000); d.capUpstream(mcp.Principal{}, in, 0) != in {
 		t.Error("正好 100000 字节应原样返回")
 	}
-	if out := resultText(d.capUpstream(mcp.Principal{}, result(100_001), 0)); len(out) > 9000 || !strings.Contains(out, "落盘至") {
+	if out := resultText(d.capUpstream(mcp.Principal{}, result(100_001), 0)); len(out) > 17_000 || !strings.Contains(out, "落盘至") {
 		t.Errorf("超过应只给预览: %d 字节", len(out))
 	}
 }
