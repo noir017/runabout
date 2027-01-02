@@ -11,7 +11,8 @@
   - 为什么：最新 Release v0.2.3 不含 rg 读够即停和远端 grep 回退的修复；main 上 go test 已全绿
   - 出处：`git log v0.2.3..main`
 
-- [ ] 加 push/PR 触发的 CI：go vet + go test -race，环境里装好 rg
+- [x] 加 push/PR 触发的 CI：go vet + go test -race，环境里装好 rg
+  - 已完成：`ci.yml` 推任意分支和提 PR 时跑，格式、vet、交叉编译一组，带 `-race` 的测试按包分 5 组并发；发版先过同一套检查
   - 为什么：现在只有推 v* tag 才第一次跑测试，main 上的提交没有自动把关；v0.1.0 发版就因测试环境缺 rg 失败（0f8b6bf 才修）
   - 出处：.github/workflows/release.yml:13-15；docker.yml 只有 workflow_dispatch
 

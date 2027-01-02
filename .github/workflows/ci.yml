@@ -1,0 +1,75 @@
+# 推代码或提 PR 时检查：格式、go vet、交叉编译，以及带竞态检测的全部测试。
+#
+# 测试按包分成几组，各用一台 runner 同时跑；慢的包单独一组。
+# rest 组跑「其余所有包」，新加的包会自动落进去，不会漏测。
+# 发版（release.yml）也调用这里，全部通过才编译发布。
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Format
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "没有 gofmt：" && echo "$out" && exit 1; fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Cross build
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o /dev/null ./cmd/runabout
+          done
+
+  test:
+    name: Test (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [tools, app, fleet, upstream, rest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      # 测试里远端搜索默认用 rg（镜像里有），runner 上没有就补装。
+      - name: Install ripgrep
+        run: command -v rg || { sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep; }
+
+      - name: Test
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          if [ "$GROUP" = rest ]; then
+            pkgs="$(go list ./... | grep -vE '/internal/(tools|app|fleet|upstream)$')"
+          else
+            pkgs="./internal/$GROUP"
+          fi
+          go test -race $pkgs
