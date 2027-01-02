@@ -1,6 +1,6 @@
 # 推代码或提 PR 时检查：格式、go vet、交叉编译，以及带竞态检测的全部测试。
 #
-# 测试按包分成几组，各用一台 runner 同时跑；慢的包单独一组。
+# 测试按包分成几组，各用一台 runner 同时跑；慢的包单独一组，最慢的 tools 再拆 3 组。
 # rest 组跑「其余所有包」，新加的包会自动落进去，不会漏测。
 # 发版（release.yml）也调用这里，全部通过才编译发布。
 
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [tools, app, fleet, upstream, rest]
+        group: [tools-1, tools-2, tools-3, app, fleet, upstream, rest]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -67,9 +67,15 @@ jobs:
           GROUP: ${{ matrix.group }}
         run: |
           set -euo pipefail
-          if [ "$GROUP" = rest ]; then
-            pkgs="$(go list ./... | grep -vE '/internal/(tools|app|fleet|upstream)$')"
-          else
-            pkgs="./internal/$GROUP"
-          fi
-          go test -race $pkgs
+          case "$GROUP" in
+            tools-*)
+              # 这个包最慢，按测试名轮流分到 3 组；名单现列，新加的测试不会漏。
+              go test -race -c -o tools.test ./internal/tools
+              (cd internal/tools && ../../tools.test -test.list .) > list.txt
+              names="$(awk -v n="${GROUP#tools-}" 'NR % 3 == n % 3' list.txt | paste -sd '|')"
+              echo "本组 $(tr '|' '\n' <<< "$names" | wc -l) 个，全包 $(wc -l < list.txt) 个"
+              go test -race -run "^($names)\$" ./internal/tools
+              ;;
+            rest) go test -race $(go list ./... | grep -vE '/internal/(tools|app|fleet|upstream)$') ;;
+            *) go test -race "./internal/$GROUP" ;;
+          esac
